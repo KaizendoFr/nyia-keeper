@@ -12,7 +12,7 @@ When invoked, help the user create a Docker overlay Dockerfile for their Nyia Ke
 Ask the user (skip if already provided via arguments):
 1. **What to install**: packages, tools, languages, libraries
 2. **Scope**: user-global (all projects) or project-specific (this project only)
-3. **Assistant**: which assistant (claude, codex, gemini, opencode, vibe) — or all
+3. **Assistant**: which assistant (claude, codex, opencode, vibe) — or all
 
 ## B) Overlay File Locations
 
@@ -32,7 +32,7 @@ If both exist, user overlay is applied first, then project overlay builds on top
 ```dockerfile
 # Overlay: {description}
 # Scope: {user-global | project-specific}
-# Works with: claude, gemini, codex, opencode, vibe
+# Works with: claude, codex, opencode, vibe
 
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}

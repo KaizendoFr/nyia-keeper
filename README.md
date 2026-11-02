@@ -10,7 +10,7 @@ vibes.
 This isn't VM-grade escape isolation — Docker's own Sandboxes do microVMs if that's what you need. Nyia
 is about **controlling what the AI sees and can touch on your machine**, with opinionated safe defaults.
 
-> A personal project, shared as-is. I build it for myself and use it daily — Claude Code and Gemini day
+> A personal project, shared as-is. I build it for myself and use it daily — Claude Code day
 > to day (also Codex, opencode, vibe).
 
 <!-- Demo GIFs rendered from docs/demo/*.tape (Plan 311); ship to the public repo via dist/runtime. -->
@@ -27,7 +27,7 @@ is about **controlling what the AI sees and can touch on your machine**, with op
   plan and context kept in the repo, so the next session resumes exactly where the last one stopped.
 
   ![The reviewed workflow ships in the box: nyia-claude --list-skills shows plan-review, implement-plan, code-review, make-a-plan and more](docs/demo/nyia-workflow.gif)
-- **One setup across assistants.** Claude Code and Gemini day to day; Codex/opencode/vibe when you want them.
+- **One setup across assistants.** Claude Code, Codex, opencode or vibe: use whichever you like day to day, the setup stays the same.
 
   ![One setup, many stacks: nyia list shows the assistants and nyia-claude --list-flavors shows python, node, php, react and rust overlays](docs/demo/nyia-flavors.gif)
 

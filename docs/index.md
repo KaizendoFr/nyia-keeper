@@ -1,6 +1,6 @@
 # Nyia Keeper
 
-**Run powerful AI coding CLIs in a box.** Claude, Gemini, Codex, OpenCode, and Vibe each run in a
+**Run powerful AI coding CLIs in a box.** Claude, Codex, OpenCode, and Vibe each run in a
 Docker container that sees your project — and nothing else on your machine.
 
 [Get started in 2 minutes →](QUICKSTART.md){ .md-button .md-button--primary }

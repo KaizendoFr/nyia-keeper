@@ -18,6 +18,9 @@ if [[ -n "${_NYIA_EGRESS_FIREWALL_LOADED:-}" ]]; then
     return 0 2>/dev/null || true
 fi
 _NYIA_EGRESS_FIREWALL_LOADED=1
+# Plan 376: project-side confs are read through the P1 wrapper.
+declare -f nyia_safe_read_project_conf >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
 
 # Private / special-use destinations that are DENIED by default (review: full set,
 # not just RFC1918). Allowlist entries are accepted before this drop.
@@ -87,6 +90,23 @@ _egress_validate_entry() {
     return 0
 }
 
+# _nyia_egress_read_project_list <project> <file> — a project-side list, never through a link. WHY two
+# paths: this file also ships alone in the egress image, whose init runs as root over the project mount
+# before any session starts and has no shared lib. There a check-then-read is enough: nothing else runs.
+_nyia_egress_read_project_list() {
+    local cur="$1" rel="${2#"$1"/}"
+    if declare -f nyia_safe_read_project_conf >/dev/null 2>&1; then
+        nyia_safe_read_project_conf "$2"
+        return
+    fi
+    while [[ "$rel" == */* ]]; do
+        cur+="/${rel%%/*}"
+        [[ ! -L "$cur" ]] || return 1
+        rel="${rel#*/}"
+    done
+    [[ ! -L "$2" && -f "$2" ]] && cat -- "$2"
+}
+
 # load_egress_allowlist <project_path>
 # Merge layered allowlists (global -> project -> project-private), validate each
 # entry, and print the accepted "proto host port" lines. Comments (#) and blanks are
@@ -102,9 +122,13 @@ load_egress_allowlist() {
     )
 
     local count=0
-    local f line proto host port
+    local f line proto host port text
     for f in "${files[@]}"; do
         [[ -n "$f" && -f "$f" ]] || continue
+        # Plan 376 R2: a project-side list is container-writable, so it is read no-follow.
+        if [[ "$f" == "$config_home/network-allow.conf" ]]; then text="$(cat -- "$f")"
+        else text="$(_nyia_egress_read_project_list "$project_path" "$f")" || continue
+        fi
         while IFS= read -r line || [[ -n "$line" ]]; do
             # Strip comments and surrounding whitespace.
             line="${line%%#*}"
@@ -130,7 +154,7 @@ load_egress_allowlist() {
                 echo "egress: too many allowlist entries (max $NYIA_EGRESS_MAX_ENTRIES)" >&2; return 1
             fi
             printf '%s %s %s\n' "$proto" "$host" "$port"
-        done < "$f"
+        done <<<"$text"
     done
     return 0
 }

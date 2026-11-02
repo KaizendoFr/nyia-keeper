@@ -39,7 +39,7 @@ get_agent_dirs() {
             ;;
     esac
 
-    # Project-shared agents (universal, all assistants except codex/gemini)
+    # Project-shared agents (universal, all assistants except codex)
     if [[ -n "$project_dir" ]]; then
         shared_dir="$project_path/.nyiakeeper/shared/agents"
     fi
@@ -106,12 +106,6 @@ list_agents() {
         echo "    description = \"My custom agent\""
         echo ""
         echo "  To switch agents in a Codex session, use the /agent command."
-        return 0
-    fi
-
-    # Gemini: not supported
-    if [[ "$assistant_cli" == "gemini" ]]; then
-        echo "  Agent persona selection is not yet supported for Gemini."
         return 0
     fi
 

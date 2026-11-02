@@ -17,7 +17,7 @@ _nyia() {
     _init_completion || return
 
     # Top-level subcommands
-    local commands="config exclusions profile git-history plans todo update list status clean completions rollback logo help"
+    local commands="config exclusions mesh profile git-history plans todo update list status clean completions rollback logo help"
 
     # Global flags
     local global_flags="--help --verbose --version --path"
@@ -46,11 +46,20 @@ _nyia() {
                 esac
             fi
             ;;
+        mesh)
+            # Plan 313a: cross-assistant review mesh (host-side conveniences only).
+            if [[ "$cword" -eq 2 ]]; then
+                COMPREPLY=($(compgen -W "post status log verify gate gate-verify help" -- "$cur"))
+            fi
+            ;;
         exclusions)
             if [[ "$cword" -eq 2 ]]; then
                 COMPREPLY=($(compgen -W "list test status patterns lockdown help" -- "$cur"))
             elif [[ "$cword" -ge 3 ]]; then
                 case "${words[2]}" in
+                    list)
+                        COMPREPLY=($(compgen -W "--recreate --deep --help" -- "$cur"))
+                        ;;
                     lockdown)
                         COMPREPLY=($(compgen -W "--force --workspace" -- "$cur"))
                         ;;
@@ -104,6 +113,13 @@ _nyia_assistant() {
         --status
         --login --force
         --shell
+        --reviewer
+        --reviewer-strict
+        --reviewer-image
+        --reviewer-flavor
+        --mesh-worker
+        --mesh-max-tasks
+        --mesh-max-minutes
         --mcp-auth
         --image
         --profile
@@ -118,9 +134,10 @@ _nyia_assistant() {
         --work-branch -w
         --create
         --disable-exclusions
+        --hide
         --skip-checks
         --rag --rag-verbose
-        --workspace-init
+        --workspace-init --workspace-edit
         --build-custom-image --egress --no-cache
         --setup --set-api-key
     "
@@ -144,7 +161,7 @@ _nyia_assistant() {
 complete -F _nyia nyia
 
 # Register for all known assistant commands
-for _nyia_asst in nyia-claude nyia-gemini nyia-codex nyia-opencode nyia-vibe; do
+for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-vibe; do
     complete -F _nyia_assistant "$_nyia_asst"
 done
 unset _nyia_asst

@@ -42,6 +42,17 @@ export VERBOSE="false"
 export LOGIN_ONLY="false"
 export CHECK_REQUIREMENTS="false"  # Moved outside DEV_BUILD - needed in runtime
 export SKIP_CHECKS="false"
+# Plan 313a: headless mesh-reviewer flags (empty bounds -> the worker uses its lib defaults).
+export MESH_WORKER="false"
+export MESH_MAX_TASKS=""
+export MESH_MAX_MINUTES=""
+# Plan 313f: re-initialised on every parse so a value inherited from a parent wrapper's environment
+# (the principal launches peers as child processes) can never leak into a peer's own launch.
+MESH_REVIEWERS=""
+MESH_REVIEWER_STRICT="false"
+MESH_REVIEWER_IMAGES=""      # space-separated <cli>=<image> pairs (--reviewer-image)
+MESH_REVIEWER_FLAVORS=""     # space-separated <cli>=<flavor> pairs (--reviewer-flavor)
+MESH_LAST_REVIEWER=""        # the --reviewer the next --reviewer-image/--reviewer-flavor binds to
 export SHELL_MODE="false"
 export SET_API_KEY="false"
 export SETUP_MODE="false"
@@ -63,12 +74,16 @@ export LIST_SKILLS="false"
 
 # Workspace init (Plan 199)
 export WORKSPACE_INIT="false"
+export WORKSPACE_EDIT="false"
 
 # Command approval mode (Plan 145)
 export NYIA_COMMAND_MODE_CLI=""
 
 # Mount exclusions flags (simplified)
 export DISABLE_EXCLUSIONS="false"
+
+# Plan 356: --hide = hide_footprint=local for this launch (wins over config). Empty = use config.
+export NYIA_HIDE_FOOTPRINT_CLI=""
 
 # === FLAVOR VALIDATION ===
 # Validates flavor against lib/flavors.list
@@ -191,11 +206,13 @@ get_assistant_arg_desc() {
         "--mcp-auth") echo "Authenticate an OAuth MCP server (opencode, native Linux only)" ;;
         "--set-api-key") echo "Helper to set OpenAI API key for team plan users" ;;
         "--disable-exclusions") echo "Disable mount exclusions for this session" ;;
+        "--hide") echo "Keep Nyia's ignore rules out of the tracked .gitignore for this launch (hide_footprint=local)" ;;
         "--prompt,-p") echo "Explicit user prompt (deprecated flag, use interactive mode)" ;;
         "--agent") echo "Select agent persona for this session (e.g., reviewer, planner)" ;;
         "--list-agents") echo "List available agent personas for this assistant" ;;
         "--list-skills") echo "List available skills for this assistant" ;;
         "--workspace-init") echo "Create workspace.conf template for multi-repository mode" ;;
+        "--workspace-edit") echo "Edit workspace.conf safely and record your approval" ;;
         "--command-mode") echo "Set command approval mode for this session (safe or full)" ;;
         "--rag") echo "Enable RAG codebase search (requires Ollama + NYIA_RAG_MODEL in config)" ;;
         "--rag-verbose") echo "Enable verbose debug logging for RAG indexing" ;;
@@ -205,7 +222,7 @@ get_assistant_arg_desc() {
 
 # Get all assistant arguments (for iteration)
 get_assistant_args() {
-    echo "--image --profile --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --agent --list-agents --list-skills --workspace-init --rag --rag-verbose"
+    echo "--image --profile --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --agent --list-agents --list-skills --workspace-init --rag --rag-verbose"
 }
 
 # Get description for dispatcher arguments
@@ -215,6 +232,7 @@ get_dispatcher_arg_desc() {
         "list") echo "List available assistants (add --compact for one-line output)" ;;
         "status") echo "Show global Nyia Keeper status" ;;
         "exclusions") echo "Manage mount exclusions for security" ;;
+        "mesh") echo "Cross-assistant review mesh (post, status, log)" ;;
         "profile") echo "Manage profiles: list, create (auth-only account, or --persona for its own content)" ;;
         "plans") echo "Manage the plan store: migrate flat plans to per-plan directories, show layout" ;;
         "todo") echo "Print the generated plan inventory (--write to refresh .nyiakeeper/todo.md)" ;;
@@ -229,7 +247,7 @@ get_dispatcher_arg_desc() {
 
 # Get all dispatcher arguments (for iteration)
 get_dispatcher_args() {
-    echo "config list status exclusions profile plans todo git-history update rollback completions logo"
+    echo "config list status exclusions mesh profile plans todo git-history update rollback completions logo"
 }
 
 # === HELP SYSTEM ===
@@ -254,7 +272,7 @@ EOF
 
 Assistant Access (use direct commands):
   nyia-claude                                    # Start Claude session
-  nyia-gemini                                   # Start Gemini session
+  nyia-codex                                     # Start Codex session
   nyia-opencode                                 # Start OpenCode session
 
 Global Options:
@@ -274,7 +292,7 @@ Examples:
   $script_name clean                            # Clean old images
   
   nyia-claude                                    # Start Claude session
-  nyia-gemini --build --dev                    # Build Gemini dev image
+  nyia-codex --build --dev                     # Build Codex dev image
 
 For assistant-specific help: nyia-<assistant> --help
 EOF
@@ -407,9 +425,10 @@ Command Approval Mode:
 
 Workspace Mode (Multi-Repository):
   --workspace-init         # Create workspace.conf template (recommended first step)
+  --workspace-edit         # Edit workspace.conf; validates, then records your approval
   Create .nyiakeeper/workspace.conf with: <path> <ro|rw> (one per line)
   RW repos: full git guards, branch sync; RO repos: read-only, no git needed
-  Workspace is auto-detected; repos mounted at /project/{hash}/repos/
+  Workspace is auto-detected; repos mounted at /workspace-repos/<name>-<hash>
   RAG disabled in workspace mode (multi-repo indexing not yet supported)
 
 Flavors:
@@ -423,6 +442,29 @@ Power User:
   --no-cache               # Force rebuild without cache
 EOF
 
+    # Plan 313a: the mesh flags are PARSED (see the --mesh-worker case) and each has a description in
+    # get_assistant_arg_desc, but they were never listed here — so `--help` never showed them. That is
+    # the same defect ccac9ee fixed for --mcp-auth, and it is worse than cosmetic: a flag that works
+    # and cannot be discovered is indistinguishable from one that does not exist. TESTBOOK-mesh.md
+    # used `--help | grep mesh-worker` as its "am I on a dev build?" probe, which could never pass.
+    cat << EOF
+
+Mesh / auto-review:
+  --reviewer <nyia-cli>    # Launch a headless reviewer peer with this session, e.g. --reviewer nyia-codex
+                           #   (nyia-codex | nyia-claude; the bare name works too; repeatable; Plan 313f)
+  --reviewer-image <ref>   # Image for the PRECEDING --reviewer (same meaning as --image)
+  --reviewer-flavor <name> # Flavor for the PRECEDING --reviewer (same meaning as --flavor, custom flavors included)
+                           #   Default: the reviewer's own default image; if you pass --image for the
+                           #   session, the reviewer follows it (nyiakeeper/claude:X -> nyiakeeper/codex:X)
+  --reviewer-strict        # Abort unless every --reviewer peer comes up (default: strict only when N=1)
+                           #   Every --reviewer session also starts the local plan sentinel
+                           #   (Shieldstral: no network, ~4 GB RAM, image nyiakeeper/sentinel) so the
+                           #   session can gate a plan: /nyia-plan-review gate <N>. No sentinel, no session.
+  --mesh-worker            # Run headless as a cross-assistant mesh reviewer (Plan 313a)
+  --mesh-max-tasks <n>     # Stop after n tasks (bounds one worker run)
+  --mesh-max-minutes <n>   # Stop after n minutes (bounds one worker run; --reviewer passes it to peers)
+EOF
+
     # Add prompt customization help
     show_prompt_customization_help "$assistant_name"
 
@@ -430,6 +472,7 @@ EOF
 
 Configuration:
   --disable-exclusions     # Disable mount exclusions
+  --hide                   # Hide Nyia's footprint: ignore rules in .git/info/exclude (this launch)
   --image <tag>           # Use specific image
   --profile <name>        # Named profile: separate account (auth-only keeps your content)
   --check-requirements    # Check system requirements
@@ -506,7 +549,7 @@ parse_dispatcher_args() {
             exclusion)  COMMAND="exclusions";  shift; REMAINING_ARGS=("$@"); return 0 ;;   # singular aliases → canonical (334)
             plan)       COMMAND="plans";       shift; REMAINING_ARGS=("$@"); return 0 ;;
             completion) COMMAND="completions"; shift; REMAINING_ARGS=("$@"); return 0 ;;
-            config|list|status|clean|exclusions|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
+            config|list|status|clean|exclusions|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
                 COMMAND="$1"
                 shift
                 REMAINING_ARGS=("$@")
@@ -641,6 +684,77 @@ parse_assistant_args() {
                 SKIP_CHECKS="true"
                 shift
                 ;;
+            # Plan 313a/313f: the mesh flags. Their @DEV_BUILD gate was lifted 2026-10-08
+            # (313f/decisions.md D-20261008-313F-CALL-UNGATE) once the 313d sentinel landed — the gate's
+            # stated reason was "a fail-closed mesh cannot do its job", and --reviewer cannot launch a
+            # peer on an installed build while --mesh-worker is stripped from it.
+            --mesh-worker)
+                # Plan 313a: launch this container as a headless mesh reviewer (poll loop) instead of
+                # the interactive TUI. The entrypoint branches on NYIA_MESH_WORKER.
+                MESH_WORKER="true"
+                shift
+                ;;
+            --mesh-max-tasks)
+                if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "Error: --mesh-max-tasks requires a positive integer" >&2; return 1
+                fi
+                MESH_MAX_TASKS="$2"
+                shift 2
+                ;;
+            --mesh-max-minutes)
+                if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "Error: --mesh-max-minutes requires a positive integer" >&2; return 1
+                fi
+                MESH_MAX_MINUTES="$2"
+                shift 2
+                ;;
+            --reviewer)
+                # Plan 313f: repeatable. The VALUE is a human-typed assistant name — the only source a
+                # peer launch may ever come from (R7). Accepts `codex` or `nyia-codex`; validated again
+                # (V1 set, != principal, de-dup) by reviewer_validate_set at launch.
+                if [[ -z "${2:-}" || "$2" == -* || ! "$2" =~ ^(nyia-)?[a-z][a-z0-9-]{0,31}$ ]]; then
+                    echo "Error: --reviewer requires an assistant name (e.g. --reviewer codex)" >&2; return 1
+                fi
+                MESH_REVIEWERS="${MESH_REVIEWERS:+$MESH_REVIEWERS }${2#nyia-}"
+                MESH_LAST_REVIEWER="${2#nyia-}"
+                shift 2
+                ;;
+            --reviewer-image|--reviewer-flavor)
+                # Plan 313f: the image (or flavor) of the reviewer named by the PRECEDING --reviewer.
+                # Passed through verbatim to that peer's own --image / --flavor, so it means exactly
+                # what it means on a normal launch (a tag, a repo:tag, a registry ref, a flavor, a
+                # custom pseudo-flavor). Human-typed only, like every other input of the launcher.
+                local _rv_opt="$1" _rv_val="${2:-}"
+                if [[ -z "$MESH_LAST_REVIEWER" ]]; then
+                    echo "Error: $_rv_opt must follow the --reviewer it applies to (e.g. --reviewer nyia-codex $_rv_opt <value>)" >&2; return 1
+                fi
+                if [[ -z "$_rv_val" || "$_rv_val" == -* ]]; then
+                    echo "Error: $_rv_opt requires a value" >&2; return 1
+                fi
+                if [[ " $MESH_REVIEWER_IMAGES $MESH_REVIEWER_FLAVORS " == *" ${MESH_LAST_REVIEWER}="* ]]; then
+                    echo "Error: reviewer '$MESH_LAST_REVIEWER' already has an image or flavor — give one of --reviewer-image / --reviewer-flavor, once" >&2; return 1
+                fi
+                if [[ "$_rv_opt" == "--reviewer-image" ]]; then
+                    # Same charset validate_image_name accepts; the peer's own launch validates again.
+                    if [[ ! "$_rv_val" =~ ^[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?$ ]]; then
+                        echo "Error: --reviewer-image: invalid image reference: $_rv_val" >&2; return 1
+                    fi
+                    MESH_REVIEWER_IMAGES="${MESH_REVIEWER_IMAGES:+$MESH_REVIEWER_IMAGES }${MESH_LAST_REVIEWER}=${_rv_val}"
+                else
+                    # Charset first: validate_flavor greps the flavor list with the value as a PATTERN,
+                    # so `.*` passed it, and the pairs are later iterated unquoted (code review r2 SF-6).
+                    if [[ ! "$_rv_val" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]]; then
+                        echo "Error: --reviewer-flavor: invalid flavor name: $_rv_val" >&2; return 1
+                    fi
+                    validate_flavor "$_rv_val" || return 1
+                    MESH_REVIEWER_FLAVORS="${MESH_REVIEWER_FLAVORS:+$MESH_REVIEWER_FLAVORS }${MESH_LAST_REVIEWER}=${_rv_val}"
+                fi
+                shift 2
+                ;;
+            --reviewer-strict)
+                MESH_REVIEWER_STRICT="true"
+                shift
+                ;;
             --shell)
                 SHELL_MODE="true"
                 shift
@@ -665,6 +779,10 @@ parse_assistant_args() {
             --disable-exclusions|--disable-exclusion)
                 export DISABLE_EXCLUSIONS="true"
                 export ENABLE_MOUNT_EXCLUSIONS="false"
+                shift
+                ;;
+            --hide)
+                export NYIA_HIDE_FOOTPRINT_CLI="local"
                 shift
                 ;;
             --base-branch)
@@ -728,6 +846,10 @@ parse_assistant_args() {
                 ;;
             --workspace-init)
                 export WORKSPACE_INIT="true"
+                shift
+                ;;
+            --workspace-edit)
+                export WORKSPACE_EDIT="true"
                 shift
                 ;;
             --command-mode)
@@ -800,7 +922,7 @@ parse_assistant_args() {
                 done
                 
                 # Check for common dispatcher commands used incorrectly
-                if [[ "$1" == "exclusions" || "$1" == "profile" || "$1" == "config" || "$1" == "list" || "$1" == "status" || "$1" == "clean" ]]; then
+                if [[ "$1" == "exclusions" || "$1" == "mesh" || "$1" == "profile" || "$1" == "config" || "$1" == "list" || "$1" == "status" || "$1" == "clean" ]]; then
                     echo "Error: '$1' is a system command, not an assistant command" >&2
                     echo "" >&2
                     echo "For system commands, use the dispatcher:" >&2
@@ -809,11 +931,26 @@ parse_assistant_args() {
                     echo "" >&2
                     echo "For assistant usage:" >&2
                     echo "  nyia-claude                       # Interactive mode" >&2
-                    echo "  nyia-gemini                       # Interactive mode" >&2
+                    echo "  nyia-codex                        # Interactive mode" >&2
                     echo "  nyia-opencode --help              # Show assistant help" >&2
                     exit 1
                 fi
                 
+                # An undashed token that matches a known flag is almost certainly a missing "--"
+                # (e.g. `nyia-claude list-images` -> `--list-images`). Suggest it rather than
+                # falling through to the generic "direct text prompt" rejection below.
+                local _known _flag
+                for _known in $(get_assistant_args); do
+                    _flag="${_known%%,*}"
+                    if [[ "--$1" == "$_flag" ]]; then
+                        echo "Error: '$1' is not a command - did you mean '--$1'?" >&2
+                        echo "" >&2
+                        echo "Try:  nyia-${ASSISTANT_NAME:-<assistant>} --$1" >&2
+                        echo "" >&2
+                        exit 1
+                    fi
+                done
+
                 # Reject direct text arguments - use interactive mode
                 echo "Error: Direct text prompts not supported" >&2
                 echo "" >&2
@@ -840,6 +977,14 @@ parse_args() {
     export VERBOSE="false"
     export LOGIN_ONLY="false"
     export SKIP_CHECKS="false"
+    export MESH_WORKER="false"
+    export MESH_MAX_TASKS=""
+    export MESH_MAX_MINUTES=""
+    # Plan 313f: reset per PARSE, not only per file load. The file-level initialisation alone left
+    # these set across two parses in one process — my own SF-3 fix claimed "re-initialised on every
+    # parse" and was not; the test that says so now exists (test_mesh_flags.bats).
+    MESH_REVIEWERS=""; MESH_REVIEWER_STRICT="false"
+    MESH_REVIEWER_IMAGES=""; MESH_REVIEWER_FLAVORS=""; MESH_LAST_REVIEWER=""
     export SHELL_MODE="false"
     export SET_API_KEY="false"
     export SETUP_MODE="false"
@@ -848,7 +993,9 @@ parse_args() {
     export LIST_AGENTS="false"
     export LIST_SKILLS="false"
     export WORKSPACE_INIT="false"
+    export WORKSPACE_EDIT="false"
     export DISABLE_EXCLUSIONS="false"
+    export NYIA_HIDE_FOOTPRINT_CLI=""
     export PROJECT_PATH=""
     export FLAVOR=""
     export BASE_BRANCH=""
@@ -901,7 +1048,7 @@ validate_args() {
 
 
     # Info-only flags bypass build validation (they exit before any build runs)
-    if [[ "$LIST_FLAVORS" == "true" || "$SHOW_STATUS" == "true" || "$LIST_IMAGES" == "true" || "$SHOW_HELP" == "true" || "$LIST_AGENTS" == "true" || "$LIST_SKILLS" == "true" || "$WORKSPACE_INIT" == "true" ]]; then
+    if [[ "$LIST_FLAVORS" == "true" || "$SHOW_STATUS" == "true" || "$LIST_IMAGES" == "true" || "$SHOW_HELP" == "true" || "$LIST_AGENTS" == "true" || "$LIST_SKILLS" == "true" || "$WORKSPACE_INIT" == "true" || "$WORKSPACE_EDIT" == "true" ]]; then
         return 0
     fi
 

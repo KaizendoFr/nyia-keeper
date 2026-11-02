@@ -1,6 +1,6 @@
 # Why Nyia Keeper
 
-Nyia Keeper runs AI coding assistants (Claude, Gemini, Codex, OpenCode, Vibe) inside a Docker
+Nyia Keeper runs AI coding assistants (Claude, Codex, OpenCode, Vibe) inside a Docker
 container that sees your project — and nothing else on your machine. It exists for three reasons,
 in the order I built them.
 

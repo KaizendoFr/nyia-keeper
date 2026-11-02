@@ -23,10 +23,54 @@ unset _NYIA_BASH_REEXEC
 
 # Standard bash 4.0+ features used throughout
 
+# Plan 375: all host git goes through nyia_host_git. Missing library = no git at all, never raw
+# git (status 3 is the wrapper's own "git was not run"). Candidate pair: dev tree, installed layout.
+_nyia_hg_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/host-git.sh"
+[[ -f "$_nyia_hg_lib" ]] || _nyia_hg_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/nyiakeeper/host-git.sh"
+# shellcheck source=/dev/null
+if ! source "$_nyia_hg_lib" 2>/dev/null; then
+    echo "Nyia Keeper: $_nyia_hg_lib is missing; git operations are disabled. Reinstall Nyia Keeper." >&2
+    nyia_host_git() { return 3; }
+    nyia_host_git_skipped() { return 0; }
+    nyia_git_launch_gate() { return 1; }
+    nyia_git_protect_mounts() { return 1; }
+fi
+
+# Plan 400: missing library = no launch, as above: the check on planted hooks must not vanish silently.
+_nyia_aht_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/assistant-hook-trust.sh"
+[[ -f "$_nyia_aht_lib" ]] || _nyia_aht_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/nyiakeeper/assistant-hook-trust.sh"
+# shellcheck source=/dev/null
+if ! source "$_nyia_aht_lib" 2>/dev/null; then
+    echo "Nyia Keeper: $_nyia_aht_lib is missing; sessions are disabled. Reinstall Nyia Keeper." >&2
+    nyia_assistant_hook_gate() { return 1; }
+    nyia_assistant_hook_gate_shared() { return 1; }
+    nyia_assistant_hook_session_end() { return 0; }
+fi
+
 # === MOUNT EXCLUSIONS INTEGRATION ===
 # Load mount exclusions library if available
 
+# A SOURCE CHECKOUT NEVER LOADS THE INSTALLED RELEASE'S LIBRARIES.
+#
+# The @DEV_BUILD / @RUNTIME_BUILD markers are comments: preprocess-runtime.sh strips one side for the
+# shipped build, but in a source checkout BOTH blocks below execute. Every runtime block sources a
+# file under ~/.local — the INSTALLED release. Two fixes were tried in order:
+#   1. (1f713b6) source the installed copy FIRST so the checkout's copy, sourced last, wins. Right for
+#      plain function files, WRONG for load-guarded ones: the installed version-policy.sh /
+#      workspace.sh set their `_…_LOADED` guard and the checkout's copy then returns immediately —
+#      the installed code wins after all (code review round 2, SF-3, reproduced).
+#   2. (this) do not source the installed copies at all in a checkout. Order and guards stop mattering.
+# "In a checkout" is decided from the FILESYSTEM next to this file — never from an environment
+# variable, which a shipped build could inherit — using the same marker build_docker_image() uses.
+# The assignment is unconditional, so a pre-set value in the environment is overwritten.
+_NYIA_SOURCE_CHECKOUT=""
+_nyia_cf_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")"
+if [[ -f "$_nyia_cf_dir/../docker/base/Dockerfile" && -f "$_nyia_cf_dir/../scripts/preprocess-runtime.sh" ]]; then
+    _NYIA_SOURCE_CHECKOUT=1
+fi
+
 # Runtime configuration (always present in dist)
+if [[ -z "$_NYIA_SOURCE_CHECKOUT" ]]; then
 _exclusions_lib="$HOME/.local/lib/nyiakeeper/mount-exclusions.sh"
 if [[ -f "$_exclusions_lib" ]]; then
     source "$_exclusions_lib"
@@ -35,17 +79,27 @@ _workspace_lib="$HOME/.local/lib/nyiakeeper/workspace.sh"
 if [[ -f "$_workspace_lib" ]]; then
     source "$_workspace_lib"
 fi
+fi
 # Runtime doesn't need mount-exclusions.conf - that's a dev feature
 
-# Development override (removed in dist)
-
-# Load shared utility functions (runtime path)
-if [[ -f "$HOME/.local/bin/common/shared.sh" ]]; then
+# Load shared utility functions (runtime path).
+#
+# ⚠️ ORDER IS LOAD-BEARING: this block must stay ABOVE the development override below. The build
+# markers are comments, so in a SOURCE checkout both blocks run. This one used to sit AFTER the dev
+# block, so on any machine that also had a released nyia installed, the installed
+# ~/.local/bin/common/shared.sh was sourced LAST and silently replaced every dev function with the
+# released one — the dev tree then defaulted to the published registry image pinned to the INSTALLED
+# version (measured 2026-10-08: ghcr.io/…/nyiakeeper-codex:v0.1.0-beta.12 from a dev checkout), which
+# is why `--image` was needed on every launch. Runtime first, dev second = the dev copy wins; this is
+# the same order the mount-exclusions and input-validation pairs in this file already use.
+if [[ -z "$_NYIA_SOURCE_CHECKOUT" && -f "$HOME/.local/bin/common/shared.sh" ]]; then
     source "$HOME/.local/bin/common/shared.sh"
 fi
 
+# Development override (removed in dist)
+
 # Load input validation functions for security
-if [[ -f "$HOME/.local/lib/nyiakeeper/input-validation.sh" ]]; then
+if [[ -z "$_NYIA_SOURCE_CHECKOUT" && -f "$HOME/.local/lib/nyiakeeper/input-validation.sh" ]]; then
     source "$HOME/.local/lib/nyiakeeper/input-validation.sh"
 fi
 
@@ -104,6 +158,32 @@ _resolve_egress_docker_context() {
 # never the spoofable "-egress" tag string, before granting NET_ADMIN.
 readonly NYIA_EGRESS_INIT_PATH="/usr/local/bin/egress-firewall-init.sh"
 readonly NYIA_EGRESS_MIN_FW_VERSION=1   # refuse a variant whose firewall predates fixes
+
+# Plan 393 R9 (D-dflt R9, shared with 392): the per-session config contract between this launcher and
+# the image (session-config.sh, the exec chokepoint, staging, cleanup). The base image carries
+# LABEL org.nyia.session-config=<int>; a launch refuses an image below this number (an old image would
+# still write AI files into the project, or miss the session wiring).
+#   1: plan 393, per-session config, staging and upgrade cleanup in the container.
+#   2: plan 392, the image delivers the Nyia prompt itself; the host no longer links it at the root.
+#   3: plan 375, the placeholder guard runs through the image's hooks path; the old entrypoint wrote it
+#      into .git/hooks, which is now read-only, so an old image would commit placeholders unguarded.
+#   4: plan 391, workspace members left the project's path: an old entrypoint would not find them, skip
+#      their git protection, and start CLIs not allowed to work there.
+readonly NYIA_SESSION_CONFIG_REQUIRED=4
+
+# nyia_image_session_capability <image> <min> — 0 iff the image's org.nyia.session-config label is an
+# integer >= min. Anything else (older, absent, malformed, inspect failure) refuses, naming the fixes.
+nyia_image_session_capability() {
+    local image="$1" min="$2" label
+    label=$(docker image inspect --format '{{ index .Config.Labels "org.nyia.session-config" }}' "$image" 2>/dev/null) || label=""
+    if [[ "$label" =~ ^[0-9]{1,6}$ ]] && (( 10#$label >= min )); then
+        return 0
+    fi
+    print_error "Image '$image' is too old for this Nyia (session-config ${label:-none}, need >= $min)."
+    print_error "Rebuild or update it: nyia-<assistant> --build (dev), nyia update (release),"
+    print_error "and rebuild any overlay image built FROM an older one."
+    return 1
+}
 
 # is_egress_hardened_image <image> — true iff <image> carries the org.nyia.egress label,
 # its entrypoint is the egress init, and its firewall-version >= the minimum. Returns
@@ -505,20 +585,24 @@ ensure_prompts_directory() {
     fi
 }
 
-# Ensure project-level prompts directory exists with templates
+# Ensure project-level prompts directory exists with templates.
+# Plan 373 FINAL review MF2: this runs on EVERY launch and .nyiakeeper/prompts/ lies in
+# the container-writable project, so it may be a planted link (a linked prompts/ made
+# the host write six templates into a directory the container chose). The no-follow
+# mkdir refuses a link at any level; the seeders write through the safe writer.
 ensure_project_prompts_directory() {
     local project_path="$1"
     local project_prompts_dir="$project_path/.nyiakeeper/prompts"
 
-    # Always ensure directory exists
-    ensure_directory_exists "$project_prompts_dir"
-
-    # Generate project-specific templates if README is missing
-    if [[ ! -f "$project_prompts_dir/README.md" ]]; then
+    # Seed only when the README is truly absent (`! -f` is also true for a dangling link).
+    if _shared_need_safe_writer \
+       && nyia_safe_mkdir_under "$project_path" ".nyiakeeper/prompts" \
+       && _shared_is_absent "$project_prompts_dir/README.md"; then
         generate_project_prompts_templates "$project_prompts_dir"
     fi
 
-    # Auto-create shared/private structure for all projects (Plan 180)
+    # Auto-create shared/private structure for all projects (Plan 180). Independent of the
+    # prompts dir: it guards its own writes (Plan 373 SF-2).
     init_shared_structure "$project_path" "quiet"
 }
 
@@ -572,7 +656,6 @@ ensure_nyia_gitignore() {
         # Assistant runtime dirs live OUTSIDE .nyiakeeper/ (credentials, session state) — ignore separately
         ".claude/"
         ".codex/"
-        ".gemini/"
         ".opencode/"
         ".vibe/"
     )
@@ -628,6 +711,18 @@ ensure_whatsup_seen_in_gitignore() {
 
 # Initialize .nyiakeeper/shared/ and .nyiakeeper/private/ project structure
 # Auto-adds .nyiakeeper/private/ to .gitignore if not already present (Plan 201)
+# Placeholder README of a shared subdir. Plan 393: skills and agents are staged inside the container
+# for each session (docker/shared/session-stage.sh); prompts and config are still read at launch.
+_shared_readme_text() {
+    local subdir="$1"
+    printf '# Shared %s\n\nPlace %s here to share them with your team via project git.\n' "${subdir^}" "$subdir"
+    case "$subdir" in
+        skills|agents) printf '%s\n' "They are staged for each session, never copied into the project;" \
+                                     "vibe and codex get no shared agents." ;;
+        *)             printf '%s\n' "These are propagated to each assistant at launch." ;;
+    esac
+}
+
 # Usage: init_shared_structure <project_path> [quiet]
 #   quiet mode: create dirs silently (used by auto-init in ensure_project_prompts_directory)
 #   verbose mode (default): print summary and gitignore guidance
@@ -638,45 +733,51 @@ init_shared_structure() {
     local private_base="$project_path/.nyiakeeper/private"
 
     local created=0
+    _shared_need_safe_writer || return 1
 
-    # Create shared directories with README placeholders
+    # Create shared directories with README placeholders. Plan 373 review SF-2: no-follow
+    # mkdir per level and nyia_safe_write_under, so a linked shared/ or a dangling README
+    # is refused instead of being created in its target.
     for subdir in skills agents prompts config; do
         local dir="$shared_base/$subdir"
-        if [[ ! -d "$dir" ]]; then
-            mkdir -p "$dir"
+        if [[ ! -d "$dir" || -L "$dir" ]]; then
+            nyia_safe_mkdir_under "$project_path" ".nyiakeeper/shared/$subdir" || return 1
             created=$((created + 1))
         fi
-        if [[ ! -f "$dir/README.md" ]]; then
-            cat > "$dir/README.md" << EOF
-# Shared ${subdir^}
-
-Place ${subdir} here to share them with your team via project git.
-These are propagated to each assistant at launch.
-EOF
+        if _shared_is_absent "$dir/README.md"; then
+            _shared_readme_text "$subdir" \
+                | nyia_safe_write_under "$project_path" ".nyiakeeper/shared/$subdir/README.md" || return 1
         fi
     done
 
     # Create private directory (empty)
-    if [[ ! -d "$private_base" ]]; then
-        mkdir -p "$private_base"
+    if [[ ! -d "$private_base" || -L "$private_base" ]]; then
+        nyia_safe_mkdir_under "$project_path" ".nyiakeeper/private" || return 1
         created=$((created + 1))
     fi
 
     # Create whatsup news entries directory (Plan 258)
     # Entries are committed (team news); .seen.json read state is gitignored.
     local whatsup_entries="$project_path/.nyiakeeper/whatsup/entries"
-    if [[ ! -d "$whatsup_entries" ]]; then
-        mkdir -p "$whatsup_entries"
+    if [[ ! -d "$whatsup_entries" || -L "$whatsup_entries" ]]; then
+        nyia_safe_mkdir_under "$project_path" ".nyiakeeper/whatsup/entries" || return 1
         created=$((created + 1))
     fi
 
     # Auto-add Nyia private/session/runtime entries to .gitignore (Plan 248)
     # Only runs when PROJECT_PATH is inside a git work tree — .gitignore has no meaning
     # outside git repos (Plan 236 invariant).
-    if git -C "$project_path" rev-parse --is-inside-work-tree &>/dev/null; then
-        ensure_nyia_gitignore "$project_path"
-        # Per-machine whatsup read state — must not be committed (Plan 258)
-        ensure_whatsup_seen_in_gitignore "$project_path"
+    # Plan 356: the hide_footprint mode decides WHERE the rules go (one write-once block in .gitignore,
+    # or a translated block in .git/info/exclude). The legacy per-line writers stay as the fallback when
+    # the policy lib cannot be loaded, so the protection never silently disappears.
+    if nyia_host_git "$project_path" rev-parse --is-inside-work-tree &>/dev/null; then
+        if _nyia_need_footprint_lib 2>/dev/null; then
+            nyia_apply_gitignore_policy "$project_path"
+        else
+            ensure_nyia_gitignore "$project_path"
+            # Per-machine whatsup read state — must not be committed (Plan 258)
+            ensure_whatsup_seen_in_gitignore "$project_path"
+        fi
     fi
 
     # In quiet mode, skip all output (used by auto-init)
@@ -721,7 +822,7 @@ Nyia Keeper uses a layered prompt system. Your custom prompts are merged with th
 1. **Protected System Constraints** (cannot be overridden)
 2. **Universal Base Prompt** (shared by all assistants)
 3. **Your Base Customizations** (`base-overrides.md`) ← YOU CUSTOMIZE HERE
-4. **Assistant-Specific System Prompts** (claude, gemini, etc.)
+4. **Assistant-Specific System Prompts** (claude, codex, etc.)
 5. **Your Assistant Customizations** (`{assistant}-overrides.md`) ← YOU CUSTOMIZE HERE
 6. **Project-Specific Overrides** (in project's `.nyiakeeper/prompts/`)
 7. **Protected System Enforcement** (cannot be overridden)
@@ -737,7 +838,6 @@ Nyia Keeper uses a layered prompt system. Your custom prompts are merged with th
 
 ### Assistant-Specific Customizations
 - **`claude-overrides.md`** - Customize Claude's behavior
-- **`gemini-overrides.md`** - Customize Gemini's behavior
 - **`opencode-overrides.md`** - Customize OpenCode's behavior
 - **`codex-overrides.md`** - Customize Codex's behavior
 
@@ -819,19 +919,21 @@ EOF
     # Create example files if they don't exist
     create_prompt_example_file "$prompts_dir/base-overrides.md.example" "Universal Base" "all assistants"
     create_prompt_example_file "$prompts_dir/claude-overrides.md.example" "Claude" "Claude assistant"
-    create_prompt_example_file "$prompts_dir/gemini-overrides.md.example" "Gemini" "Gemini assistant"
     create_prompt_example_file "$prompts_dir/opencode-overrides.md.example" "OpenCode" "OpenCode assistant"
     create_prompt_example_file "$prompts_dir/codex-overrides.md.example" "Codex" "Codex assistant"
 }
 
 # Generate project-level prompts directory with templates and README
+# Plan 373 FINAL review MF2: <prompts_dir> is under the project's .nyiakeeper/, so each
+# file is written by the no-follow writer (parents checked from the project root) and only
+# when nothing, not even a dangling link, holds its name.
 generate_project_prompts_templates() {
     local prompts_dir="$1"
 
     # Create README.md if it doesn't exist
     local readme_file="$prompts_dir/README.md"
-    if [[ ! -f "$readme_file" ]]; then
-        cat > "$readme_file" << 'EOF'
+    if _shared_is_absent "$readme_file"; then
+        nyia_safe_write_control_path "$readme_file" << 'EOF' || return 1
 # Project-Level Prompt Customization
 
 This directory allows you to customize prompts specifically for this project.
@@ -852,7 +954,6 @@ Project prompts override global prompts and are applied in this order:
 
 ### Assistant-Specific Project Customizations
 - **`claude-project.md`** - Claude customizations for this project
-- **`gemini-project.md`** - Gemini customizations for this project
 - **`opencode-project.md`** - OpenCode customizations for this project
 - **`codex-project.md`** - Codex customizations for this project
 
@@ -884,7 +985,6 @@ EOF
     # Create example files if they don't exist
     create_project_prompt_example_file "$prompts_dir/project-overrides.md.example" "Project" "all assistants in this project"
     create_project_prompt_example_file "$prompts_dir/claude-project.md.example" "Claude Project" "Claude assistant in this project"
-    create_project_prompt_example_file "$prompts_dir/gemini-project.md.example" "Gemini Project" "Gemini assistant in this project"
     create_project_prompt_example_file "$prompts_dir/opencode-project.md.example" "OpenCode Project" "OpenCode assistant in this project"
     create_project_prompt_example_file "$prompts_dir/codex-project.md.example" "Codex Project" "Codex assistant in this project"
 }
@@ -895,8 +995,9 @@ create_project_prompt_example_file() {
     local prompt_type="$2"
     local scope="$3"
 
-    if [[ ! -f "$file_path" ]]; then
-        cat > "$file_path" << EOF
+    # Plan 373 FINAL review MF2: no-follow write, never through a planted link.
+    if _shared_is_absent "$file_path"; then
+        nyia_safe_write_control_path "$file_path" << EOF
 # ${prompt_type} Customization
 
 ## Project-Specific Instructions for ${scope}
@@ -996,6 +1097,47 @@ EOF
     fi
 }
 
+# Plan 369a R9 (owner decision 2026-10-14): refuse a project — or a workspace repository — that is the
+# user's home directory, CONTAINS the Nyia Keeper home, or lies inside it. Mounting it would put every assistant's login
+# folder and the whole mesh spool (<nyia home>/mesh) inside the container. Plain refusal, no override.
+# Paths are compared after realpath, component-wise (".../nyiakeeper-work" does not contain
+# ".../nyiakeeper"). $1 path, $2 what it is (for the message). Returns 0 when the path is acceptable.
+# macOS (APFS default) and Windows filesystems are case-insensitive: path compares must fold case there.
+_nyia_fs_case_insensitive() {
+    case "$(uname -s 2>/dev/null)" in Darwin*|CYGWIN*|MINGW*|MSYS*) return 0 ;; *) return 1 ;; esac
+}
+
+refuse_project_containing_nyia_home() {
+    local path="$1" what="${2:-project}" rpath rhome rnyia nyia_home
+    if [[ -z "$path" ]] || ! rpath=$(realpath "$path" 2>/dev/null) || [[ ! -d "$rpath" ]]; then
+        print_error "Cannot resolve the $what directory: ${path:-<empty>}"
+        return 1
+    fi
+    rhome=$(realpath "$HOME" 2>/dev/null) || rhome="$HOME"
+    nyia_home="${NYIAKEEPER_HOME:-$(get_nyiakeeper_home 2>/dev/null)}"
+    rnyia=$(realpath "$nyia_home" 2>/dev/null) || rnyia="$nyia_home"
+    local cpath="$rpath" chome="$rhome" cnyia="$rnyia"
+    if _nyia_fs_case_insensitive; then   # APFS: realpath keeps the case the caller typed
+        cpath=$(printf '%s' "$rpath" | tr '[:upper:]' '[:lower:]')
+        chome=$(printf '%s' "$rhome" | tr '[:upper:]' '[:lower:]')
+        cnyia=$(printf '%s' "$rnyia" | tr '[:upper:]' '[:lower:]')
+    fi
+    if [[ "$cpath" == "$chome" || "$chome" == "${cpath%/}/"* ]]; then
+        # The home itself, or any directory above it (/home, /): both would mount the whole home.
+        print_error "Refusing to run with your home directory (or a directory containing it) as the $what: $rpath"
+    elif [[ -n "$cnyia" && ( "$cnyia" == "$cpath" || "$cnyia" == "${cpath%/}/"* ) ]]; then
+        print_error "Refusing to run: the $what $rpath contains the Nyia Keeper home ($rnyia)"
+    elif [[ -n "$cnyia" && "$cpath" == "${cnyia%/}/"* ]]; then
+        # Inside the Nyia home = inside its data, login or mesh folders (Plan 369a review M1).
+        print_error "Refusing to run: the $what $rpath lies inside the Nyia Keeper home ($rnyia)"
+    else
+        return 0
+    fi
+    print_info "Mounting it would expose every assistant's login folder and the review mesh to the container."
+    print_info "Launch from the project's own directory instead."
+    return 1
+}
+
 get_nyiakeeper_home() {
     # 1. Environment variable override (highest priority)
     if [[ -n "$NYIAKEEPER_HOME" ]]; then
@@ -1034,7 +1176,8 @@ get_nyiakeeper_home() {
     esac
     
     # MIGRATION-COMPAT: source migration helpers
-    source "$HOME/.local/lib/nyiakeeper/migration-compat.sh" 2>/dev/null
+    # Runtime first, dev LAST (the dev copy must win in a source checkout — see the shared.sh note).
+    [[ -n "${_NYIA_SOURCE_CHECKOUT:-}" ]] || source "$HOME/.local/lib/nyiakeeper/migration-compat.sh" 2>/dev/null
 
     # MIGRATION-COMPAT: macOS Library → ~/.config migration (remove after v0.2.x)
     if [[ "$(uname -s)" == Darwin* ]] && declare -f migrate_macos_library_path &>/dev/null; then
@@ -1378,6 +1521,7 @@ _skill_target_replaceable() {
     [[ -d "$t" && -f "$t/.nyia-builtin" ]]
 }
 
+
 propagate_user_skills() {
     local assistant_cli="$1"
     local nyiakeeper_home="$2"
@@ -1399,6 +1543,7 @@ propagate_user_skills() {
     if declare -F remove_stale_shipped_skills >/dev/null 2>&1; then
         remove_stale_shipped_skills "$nyiakeeper_home" "" 0 1 >&2 || true
     fi
+
 
     # Silent no-op if user hasn't created a skills directory
     if [[ ! -d "$source_dir" ]]; then
@@ -1447,14 +1592,14 @@ propagate_user_skills() {
 # Propagate user agents from central $NYIAKEEPER_HOME/agents/ to
 # the launching assistant's config agent directory (host-side, before Docker).
 # Per-launch copy with no-clobber semantics.
-# Skips Codex and Gemini (config-based agents, not file-based).
+# Skips Codex (config-based agents, not file-based).
 propagate_user_agents() {
     local assistant_cli="$1"
     local nyiakeeper_home="$2"
 
-    # Codex and Gemini use config-based agents, not file-based
+    # Codex uses config-based agents, not file-based
     case "$assistant_cli" in
-        codex|gemini) return 0 ;;
+        codex) return 0 ;;
     esac
 
     # Source per the active profile's MODE (Plan 288): global for auth-only, the
@@ -1498,108 +1643,14 @@ propagate_user_agents() {
     fi
 }
 
-# Propagate project-shared skills from .nyiakeeper/shared/skills/ to
-# the launching assistant's project-level skill directory.
-# Per-launch copy with no-clobber semantics.
-propagate_shared_skills() {
-    local assistant_cli="$1"
-    local project_path="$2"
-
-    local source_dir="$project_path/.nyiakeeper/shared/skills"
-    local target_dir="$project_path/.$assistant_cli/skills"
-
-    # Silent no-op if shared skills directory doesn't exist
-    if [[ ! -d "$source_dir" ]]; then
-        return 0
-    fi
-
-    local copied=0
-    local skipped=0
-
-    for skill_dir in "$source_dir"/*/; do
-        # Skip if glob didn't match (no subdirectories)
-        [[ -d "$skill_dir" ]] || continue
-
-        local skill_name=$(basename "$skill_dir")
-
-        # Only copy directories containing SKILL.md
-        if [[ ! -f "$skill_dir/SKILL.md" ]]; then
-            print_verbose "Skipping shared skill '$skill_name': no SKILL.md"
-            continue
-        fi
-
-        # Plan 337: a shipped built-in at the target (marker) yields to the shared override; user-owned is kept
-        if ! _skill_target_replaceable "$target_dir/$skill_name"; then
-            print_verbose "Shared skill '$skill_name' already exists at target (user-owned), skipping"
-            skipped=$((skipped + 1))
-            continue
-        fi
-        rm -rf "$target_dir/$skill_name"
-
-        # Copy skill directory to assistant project dir
-        mkdir -p "$target_dir"
-        cp -r "$skill_dir" "$target_dir/$skill_name"
-        rm -rf "$target_dir/$skill_name/.nyia-builtin"  # 337: an override is user-owned even if cloned from a built-in (-rf: a planted DIR must not abort the launch)
-        print_verbose "Propagated shared skill '$skill_name' to .$assistant_cli"
-        copied=$((copied + 1))
-    done
-
-    if [[ $copied -gt 0 ]]; then
-        print_verbose "Propagated $copied shared skill(s) to .$assistant_cli ($skipped already existed)"
-    fi
-}
-
-# Propagate project-shared agents from .nyiakeeper/shared/agents/ to
-# the launching assistant's project-level agent directory.
-# Universal: copies to ALL assistants. Skips codex/gemini (config-based).
-# Per-launch copy with no-clobber semantics.
-propagate_shared_agents() {
-    local assistant_cli="$1"
-    local project_path="$2"
-
-    # Codex and Gemini use config-based agents, not file-based
-    case "$assistant_cli" in
-        codex|gemini) return 0 ;;
-    esac
-
-    local source_dir="$project_path/.nyiakeeper/shared/agents"
-    local target_dir="$project_path/.$assistant_cli/agents"
-
-    # Silent no-op if shared agents directory doesn't exist
-    if [[ ! -d "$source_dir" ]]; then
-        return 0
-    fi
-
-    local copied=0
-    local skipped=0
-
-    for agent_file in "$source_dir"/*; do
-        # Skip if glob didn't match (empty directory)
-        [[ -e "$agent_file" ]] || continue
-
-        # Only copy regular files, skip dotfiles and directories
-        local filename=$(basename "$agent_file")
-        [[ "$filename" == .* ]] && continue
-        [[ -f "$agent_file" ]] || continue
-
-        # No-clobber: skip if target already exists
-        if [[ -f "$target_dir/$filename" ]]; then
-            print_verbose "Shared agent '$filename' already exists at target, skipping"
-            skipped=$((skipped + 1))
-            continue
-        fi
-
-        # Copy agent file to assistant project dir
-        mkdir -p "$target_dir"
-        cp "$agent_file" "$target_dir/$filename"
-        print_verbose "Propagated shared agent '$filename' to .$assistant_cli"
-        copied=$((copied + 1))
-    done
-
-    if [[ $copied -gt 0 ]]; then
-        print_verbose "Propagated $copied shared agent(s) to .$assistant_cli ($skipped already existed)"
-    fi
-}
+# === PROJECT-SHARED PROPAGATION (phase-A code review MF-2) ===
+# WHY: both ends live in the rw project mount. A linked .<assistant> or .../skills sent
+# container-authored skills into the host's ~/.claude/skills (VERIFIED: a skill there
+# reaches the host's own assistant, or every project via the Nyia home); a linked source
+# sent host files into the project. So every directory on both sides must be real (no
+# link), the item is staged with `cp -RP` (links are copied as links, never followed)
+# into a host-private temp and refused if it holds any link or special file, and each
+# side is entered as a pinned working directory, so a swap mid-copy cannot redirect it.
 
 # Resolve team directory from user config.
 # Returns the validated path on stdout if available, empty string otherwise.
@@ -1787,7 +1838,7 @@ propagate_team_skills() {
 
 # Propagate team agents from $NYIA_TEAM_DIR/agents/ to the assistant's
 # global config agent directory ($NYIAKEEPER_HOME/$assistant/agents/).
-# Universal: copies to ALL file-based assistants. Skips codex/gemini.
+# Universal: copies to ALL file-based assistants. Skips codex.
 # Called AFTER propagate_user_agents() so user agents win (no-clobber).
 # Per-launch copy with no-clobber semantics.
 propagate_team_agents() {
@@ -1795,9 +1846,9 @@ propagate_team_agents() {
     local team_dir="$2"
     local nyiakeeper_home="$3"
 
-    # Codex and Gemini use config-based agents, not file-based
+    # Codex uses config-based agents, not file-based
     case "$assistant_cli" in
-        codex|gemini) return 0 ;;
+        codex) return 0 ;;
     esac
 
     local source_dir="$team_dir/agents"
@@ -1930,13 +1981,13 @@ set_installed_version() {
 # Returns 0 if commits exist, 1 if empty repo (unborn branch)
 has_commits() {
     local project_path="${1:-$(pwd)}"
-    git -C "$project_path" rev-parse HEAD >/dev/null 2>&1
+    nyia_host_git "$project_path" rev-parse HEAD >/dev/null 2>&1
 }
 
 get_current_branch() {
     local project_path="${1:-$(pwd)}"
-    if git -C "$project_path" rev-parse --git-dir > /dev/null 2>&1; then
-        git -C "$project_path" branch --show-current 2>/dev/null || echo "HEAD"
+    if nyia_host_git "$project_path" rev-parse --git-dir > /dev/null 2>&1; then
+        nyia_host_git "$project_path" branch --show-current 2>/dev/null || echo "HEAD"
     else
         echo "no-git"
     fi
@@ -2016,28 +2067,30 @@ find_best_image() {
 }
 
 # === OUTPUT & UI ===
+# WHY printf %s, not echo -e: messages name paths and config values a container can plant, and these
+# printers run after nyia_escape_text. echo -e turned its \xHH back into a raw terminal sequence.
 print_status() {
-    echo -e "\033[0;34m🔧 $1\033[0m"
+    printf '\033[0;34m🔧 %s\033[0m\n' "$1"
 }
 
 print_success() {
-    echo -e "\033[0;32m✅ $1\033[0m"
+    printf '\033[0;32m✅ %s\033[0m\n' "$1"
 }
 
 print_error() {
-    echo -e "\033[0;31m❌ $1\033[0m"
+    printf '\033[0;31m❌ %s\033[0m\n' "$1" >&2
 }
 
 print_warning() {
-    echo -e "\033[1;33m⚠️  $1\033[0m"
+    printf '\033[1;33m⚠️  %s\033[0m\n' "$1" >&2
 }
 
 print_fix() {
-    echo -e "\033[0;36m💡 Fix: $1\033[0m"
+    printf '\033[0;36m💡 Fix: %s\033[0m\n' "$1"
 }
 
 print_info() {
-    echo -e "\033[0;37m📍 $1\033[0m"
+    printf '\033[0;37m📍 %s\033[0m\n' "$1"
 }
 
 # Print a deprecation warning for legacy paths (non-verbose: always visible on stderr)
@@ -2057,7 +2110,7 @@ print_deprecation() {
     fi
     _DEPRECATION_SHOWN["$old_path"]=1
 
-    echo -e "\033[33m⚠️  DEPRECATED: $old_path → use $new_path instead.\033[0m" >&2
+    printf '\033[33m⚠️  DEPRECATED: %s → use %s instead.\033[0m\n' "$old_path" "$new_path" >&2
     echo -e "\033[33m   Run scripts/migrate-to-shared-structure.sh to migrate.\033[0m" >&2
 }
 
@@ -2096,7 +2149,11 @@ check_git_available() {
 }
 
 check_git_repository() {
-    if ! git rev-parse --git-dir >/dev/null 2>&1; then
+    local rc=0
+    nyia_host_git "$PWD" rev-parse --git-dir >/dev/null 2>&1 || rc=$?
+    # 3 = a repo Nyia will not run git in; the launch gate has already told the user why.
+    [[ "$rc" -eq 3 ]] && return 0
+    if [[ "$rc" -ne 0 ]]; then
         print_error "Not in a Git repository"
         print_warning "AI assistants can modify files - Git required for safety!"
         print_fix "Initialize Git repository:"
@@ -2191,7 +2248,15 @@ check_user_mapping() {
 }
 
 check_git_clean_state() {
-    if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
+    local out rc=0
+    out="$(nyia_clean_state_status "$PWD")" || rc=$?
+    # A check that could not run says nothing, so it never reads as clean (Plan 375 R1).
+    if [[ "$rc" -ne 0 ]]; then
+        print_warning "Could not check for uncommitted changes in $PWD (git status: $rc)"
+        print_fix "Run git status there and commit your changes before AI assistance"
+        return 0
+    fi
+    if [[ -n "$out" ]]; then
         print_warning "Uncommitted changes detected"
         print_info "Recommended: Commit changes before AI assistance"
         print_fix "Commit changes:"
@@ -2312,6 +2377,28 @@ show_requirements_check() {
 }
 
 # === PROMPT COMPOSITION ===
+# _output_emoji_line <project_path> — Plan 394 R6: print one of TWO FIXED lines. The config value only
+# selects a line and never reaches the prompt: a session can write the project nyia.conf (review M4).
+_output_emoji_line() {
+    local project_path="$1" value=""
+    if ! declare -f resolve_config_value_raw >/dev/null 2>&1; then
+        local _pol_dev="$script_dir/../lib/command-policy.sh"
+        local _pol_inst="$HOME/.local/lib/nyiakeeper/command-policy.sh"
+        [[ -f "$_pol_dev" ]] && source "$_pol_dev"
+        [[ ! -f "$_pol_dev" && -f "$_pol_inst" ]] && source "$_pol_inst"
+    fi
+    declare -f resolve_config_value_raw >/dev/null 2>&1 &&
+        value="$(resolve_config_value_raw "NYIA_OUTPUT_EMOJI" "" "$project_path" 2>/dev/null)"
+    case "$value" in
+        on) echo "Emoji setting: Unicode emojis are on. Use them sparingly, and never as the only carrier of a fact." ;;
+        off) echo "Emoji setting: Unicode emojis are off. ASCII emoticons such as ;) stay allowed." ;;
+        *)
+            print_warning "output_emoji in nyia.conf is not off or on; using off"
+            echo "Emoji setting: Unicode emojis are off. ASCII emoticons such as ;) stay allowed."
+            ;;
+    esac
+}
+
 compose_project_prompt() {
     local assistant_type="$1"
     local project_path="$2"
@@ -2338,6 +2425,15 @@ compose_project_prompt() {
         final_prompt+="$(cat "$nyia_prompts/protected/universal-prefix.md")"$'\n\n'
     else
         print_error "Critical: Missing protected prefix"
+        return 1
+    fi
+
+    # 1b. Output style (Plan 394): base behaviour, placed before every overridable section
+    if [[ -f "$nyia_prompts/protected/output-style.md" ]]; then
+        final_prompt+="$(cat "$nyia_prompts/protected/output-style.md")"$'\n'
+        final_prompt+="$(_output_emoji_line "$project_path")"$'\n\n'
+    else
+        print_error "Critical: Missing protected output style"
         return 1
     fi
 
@@ -2415,6 +2511,11 @@ compose_project_prompt() {
         final_prompt+="$(cat "$project_prompts/${assistant_type}-project.md")"$'\n\n'
     fi
     
+    # 7b. Workspace members (Plan 391 R18): they are outside the working directory now.
+    if declare -f nyia_workspace_prompt_section >/dev/null 2>&1; then
+        final_prompt+="$(nyia_workspace_prompt_section)"
+    fi
+
     # 8. Protected suffix (enforcement)
     if [[ -f "$nyia_prompts/protected/universal-suffix.md" ]]; then
         final_prompt+="$(cat "$nyia_prompts/protected/universal-suffix.md")"$'\n\n'
@@ -2438,7 +2539,6 @@ get_prompt_filename() {
     local assistant_cli="$1"
     case "$assistant_cli" in
         claude) echo "CLAUDE.md" ;;
-        gemini) echo "GEMINI.md" ;;
         codex) echo "AGENTS.md" ;;
         opencode) echo "OPENCODE.md" ;;
         vibe) echo "VIBE.md" ;;
@@ -2446,54 +2546,25 @@ get_prompt_filename() {
     esac
 }
 
-# Runtime-safe git exclusions helper (needed for end users)
-check_git_exclusions() {
-    local project_path="$1"
-    local prompt_filename="$2"
-    
-    # Skip if not a git repository
-    if [[ ! -d "$project_path/.git" ]]; then
-        return 0
-    fi
-    
-    local exclude_file="$project_path/.git/info/exclude"
-    
-    # Ensure exclude file exists
-    mkdir -p "$(dirname "$exclude_file")"
-    touch "$exclude_file"
-    
-    # Check if this specific file is already excluded
-    if grep -q "^$prompt_filename$" "$exclude_file" 2>/dev/null; then
-        return 0  # Already excluded
-    fi
-    
-    # Ask user about this specific file
-    echo ""
-    print_info "Nyia Keeper Setup: Git Exclusions"
-    echo "Nyia Keeper will create a symlink to generated prompt file:"
-    echo "  $prompt_filename -> .nyiakeeper/[assistant]/$prompt_filename"
-    echo ""
-    echo "This symlink allows the assistant to find its prompt."
-    echo "Would you like to exclude $prompt_filename from git tracking?"
-    echo "(Uses .git/info/exclude - local only, never committed)"
-    echo ""
-    # Interactive: prompt as before. Non-interactive (script/CI/pipe, no TTY): take the
-    # [Y/n] default (exclude) — same as pressing Enter — instead of hanging on an
-    # unanswerable prompt. Interactive behavior is unchanged. (Plan 284)
-    if [[ -t 0 ]]; then
-        read -p "Exclude $prompt_filename from git? [Y/n]: " response
-    else
-        response=""
-        print_info "Non-interactive: using the default (exclude $prompt_filename from git tracking)"
-    fi
+# _nyia_need_footprint_lib — load lib/footprint-policy.sh (Plan 356) from the source tree or the
+# installed copy. Fails when neither exists; callers then keep the legacy behaviour.
+_nyia_need_footprint_lib() {
+    declare -f nyia_apply_gitignore_policy >/dev/null 2>&1 && return 0
+    local c
+    for c in "${script_dir:-}/../lib/footprint-policy.sh" "$HOME/.local/lib/nyiakeeper/footprint-policy.sh"; do
+        # shellcheck source=/dev/null  # dev tree or installed copy, chosen at run time
+        [[ -f "$c" ]] && source "$c" && declare -f nyia_apply_gitignore_policy >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
 
-    # Add this file to exclusions
-    if [[ ! "$response" =~ ^[Nn]$ ]]; then
-        echo "$prompt_filename" >> "$exclude_file"
-        print_success "Added $prompt_filename to .git/info/exclude"
-    else
-        print_info "Skipped git exclusion for $prompt_filename"
-    fi
+# nyia_launch_prune_md_exclusion <project> — Plan 392 R2/R5d: no prompt name is added to the exclude
+# file any more (no root link); an older launch's names go once their root link is gone (the container
+# removes it, session-cleanup.sh). Also names, once per launch, the bare pre-356 prompt lines (report).
+nyia_launch_prune_md_exclusion() {
+    _nyia_need_footprint_lib 2>/dev/null || return 0
+    nyia_prune_md_exclusion "$1" || true
+    nyia_warn_legacy_md_lines "$1" || true
 }
 
 
@@ -2520,24 +2591,60 @@ generate_assistant_prompts() {
         return 1
     fi
     
-    # Handle project-level symlinks and files for ALL assistants (including Codex)
-    local symlink_path="$project_path/$prompt_filename"
-    
-    # Remove existing symlink or file if it exists
-    if [[ -L "$symlink_path" ]] || [[ -f "$symlink_path" ]]; then
-        rm -f "$symlink_path"
+    # Plan 392 R1: nothing at the project root. The image hands this file to the CLI per session
+    # (docker/shared/session-config.sh nyia_session_prompt); the user's own CLAUDE.md/AGENTS.md is never
+    # looked at here and still loads natively.
+
+    # Write prompt content to the actual file location.
+    # Plan 373 R0 + phase-A review MF-1: never through a container-planted link, at the
+    # leaf OR at a parent (.nyiakeeper/<assistant> -> ~/.claude was VERIFIED to overwrite
+    # the host's own CLAUDE.md). The prompt inlines container-writable project prompts,
+    # so following a link here lets a container instruct the host's assistant.
+    local prompt_rel=".nyiakeeper/$assistant_cli/$prompt_filename"
+    local prompt_file="$project_path/$prompt_rel"
+    # Dev tree: ../lib/; installed layout: ../lib/nyiakeeper/ (candidate pair).
+    if ! declare -f nyia_safe_write_under >/dev/null 2>&1; then
+        _nyia_xcu="$script_dir/../lib/exclusions-cache-utils.sh"
+        [[ -f "$_nyia_xcu" ]] || _nyia_xcu="$script_dir/../lib/nyiakeeper/exclusions-cache-utils.sh"
+        source "$_nyia_xcu"
     fi
-    
-    # Create relative symlink to the context directory
-    ln -s ".nyiakeeper/$assistant_cli/$prompt_filename" "$symlink_path"
-    
-    # Write prompt content to the actual file location
-    local prompt_file="$project_path/.nyiakeeper/$assistant_cli/$prompt_filename"
-    echo "$prompt_content" > "$prompt_file"
+    if ! printf '%s\n' "$prompt_content" | nyia_safe_write_under "$project_path" "$prompt_rel"; then
+        print_error "Refusing to write $prompt_file (a symlink, or a symlinked or non-directory parent)"
+        return 1
+    fi
     
     local file_size=$(wc -c < "$prompt_file")
     print_success "Generated $prompt_filename ($file_size chars)"
-    
+
+    local problem
+    if ! problem=$(nyia_prompt_delivery_problem "$assistant_cli" "$prompt_file"); then
+        print_warning "$assistant_name will start WITHOUT the Nyia prompt (and its rules) this session: $prompt_rel: $problem"
+    fi
+    return 0
+}
+
+# Plan 392 (review of part 2, SF3): the image refuses a prompt file it cannot use (session-config.sh
+# _nyia_session_prompt_file, session-prompt.py) and the session then starts WITHOUT the Nyia prompt;
+# its one stderr line is easy to miss once the TUI takes the screen. The same rules, checked on the
+# host right after the write, so the user is told BEFORE the container starts. <cli> <file>: prints
+# the reason and returns 1 when delivery would fail. Never fatal (the caller only warns).
+nyia_prompt_delivery_problem() {
+    local cli="$1" file="$2" size
+    case "$cli" in claude|codex|opencode|vibe) ;; *) return 0 ;; esac
+    if [[ -L "$file" || -L "${file%/*}" || -L "${file%/*/*}" ]]; then
+        echo "it or a parent directory is a link"; return 1
+    fi
+    [[ -f "$file" ]] || { echo "missing or not a regular file"; return 1; }
+    [[ "$cli" == vibe ]] && return 0                       # size and UTF-8: only the image checks them (vibe-hooks.sh)
+    size=$(wc -c < "$file" 2>/dev/null | tr -d ' ')
+    [[ "$size" =~ ^[0-9]+$ ]] || { echo "unreadable"; return 1; }
+    (( size > 0 )) || { echo "empty"; return 1; }
+    (( size <= 262144 )) || { echo "$((size / 1024)) KiB, over the 256 KiB limit"; return 1; }
+    # codex: "developer_instructions=" + 2 quotes = 25 bytes before any escape; 120 KiB per argv word
+    if [[ "$cli" == codex ]] && (( size + 25 > 122880 )); then echo "over 120 KiB once encoded for codex"; return 1; fi
+    if command -v iconv >/dev/null 2>&1 && ! iconv -f UTF-8 -t UTF-8 < "$file" >/dev/null 2>&1; then
+        echo "not valid UTF-8"; return 1
+    fi
     return 0
 }
 
@@ -2565,22 +2672,37 @@ determine_overlay_base_image() {
     fi
 }
 
+# _resolve_custom_base_id <base_image> — print the local image Id of the custom base,
+# pulling it once when it is not present locally. Non-zero when it still cannot be read.
+_resolve_custom_base_id() {
+    local base_image="$1" base_id
+    base_id=$(docker image inspect --format '{{.Id}}' "$base_image" 2>/dev/null) || base_id=""
+    if [[ -z "$base_id" ]]; then
+        # stdout is the Id: progress and pull output go to stderr
+        print_info "Base image not present locally, pulling: $base_image" >&2
+        docker pull "$base_image" >&2 || return 1
+        base_id=$(docker image inspect --format '{{.Id}}' "$base_image" 2>/dev/null) || base_id=""
+    fi
+    _is_valid_image_id "$base_id" || return 1
+    echo "$base_id"
+}
+
 # Custom image building for end-users (power user feature)
 build_custom_image() {
     local assistant_name="$1"
 
     local base_image
 
-    # Determine base image (priority: override > flavor > default).
-    # Reuse the run-path image helpers so the custom-overlay base follows the SAME
-    # registry + channel-aware tag rules as normal image selection (Plan 269). This
-    # fixes the bug where a hardcoded ":latest" base mismatched the host's channel
-    # (e.g. an alpha host building FROM the stale stable ":latest" image).
-    if [[ -n "${FLAVOR:-}" ]]; then
-        base_image="$(get_flavor_image_name "$assistant_name" "$FLAVOR" "false")"
+    # Determine base image (priority: override > flavor > default). The rule lives in
+    # resolve_custom_base_image (shared.sh, Plan 339) so the launch-time stale-base check
+    # resolves exactly the same ref. It reuses the run-path image helpers, so the base
+    # follows the same registry + channel-aware tag rules as normal selection (Plan 269).
+    if ! base_image=$(resolve_custom_base_image "$assistant_name" "${FLAVOR:-}"); then
+        print_error "Cannot determine the base image for custom image building"
+        return 1
+    fi
+    if [[ -z "${BASE_IMAGE_OVERRIDE:-}" && -n "${FLAVOR:-}" ]]; then
         print_info "Using flavor '${FLAVOR}' as base"
-    else
-        base_image="$(get_image_name "$assistant_name")"
     fi
     
     # Check for Docker
@@ -2639,8 +2761,18 @@ build_custom_image() {
 
     local build_context="${PROJECT_PATH}"
     
-    print_info "Building custom image: $custom_image_name"
-    print_info "Base image: $base_image"
+    print_info "Building custom image: $custom_image_name (base: $base_image)"
+
+    # Record which base this image is built from (Plan 339): the launch compares the label
+    # with the base's CURRENT Id and warns when it moved. A base we cannot read is pulled
+    # first; still unreadable -> fail, never an unlabeled image (that would silently disable
+    # the warning, D-3396).
+    local base_id
+    if ! base_id=$(_resolve_custom_base_id "$base_image"); then
+        print_error "Cannot read the base image $base_image (not present locally and the pull failed)"
+        print_info "Build or pull the base first, then retry --build-custom-image"
+        return 1
+    fi
     
     # Create temporary Dockerfile that combines overlays
     local temp_dockerfile=$(mktemp /tmp/nyia-custom-build.XXXXXX.dockerfile)
@@ -2673,7 +2805,10 @@ build_custom_image() {
     local no_cache_flag=""
     [[ "${NO_CACHE:-false}" == "true" ]] && no_cache_flag="--no-cache"
     print_info "Building image (this may take a while)..."
-    if docker build $no_cache_flag -t "$custom_image_name" -f "$temp_dockerfile" "$build_context"; then
+    if docker build $no_cache_flag \
+            --label "${NYIA_CUSTOM_BASE_REF_LABEL}=${base_image}" \
+            --label "${NYIA_CUSTOM_BASE_ID_LABEL}=${base_id}" \
+            -t "$custom_image_name" -f "$temp_dockerfile" "$build_context"; then
         print_success "Custom image built successfully: $custom_image_name"
 
         # Egress-hardened OUTERMOST layer (Plan 283): with --egress, wrap the overlay we
@@ -2735,58 +2870,60 @@ check_docker_image() {
 # Arguments:
 #   $1 - Project path (optional, defaults to current directory)
 # Returns docker -e arguments for all exported variables
-get_creds_env_args() {
-    local project_path="${1:-$(pwd)}"
-    # Check private path first, fall back to legacy path
-    local creds_file="$project_path/.nyiakeeper/private/creds/env"
-    local _using_legacy_creds=false
-    if [[ ! -f "$creds_file" ]]; then
-        creds_file="$project_path/.nyiakeeper/creds/env"
-        _using_legacy_creds=true
-    fi
-    local env_args=()
+# _nyia_creds_warn <message> — both readers run at each launch, and the same file must not warn
+# twice. A variable, not a file: get_creds_env_args runs in a subshell of the launcher that read first.
+_nyia_creds_warn() {
+    [[ "${_NYIA_CREDS_READ_ONCE:-}" == 1 ]] || print_warning "$1"
+}
 
-    if [[ -f "$creds_file" ]]; then
-        if [[ "$_using_legacy_creds" == "true" ]]; then
-            print_deprecation ".nyiakeeper/creds/" ".nyiakeeper/private/creds/"
+# _nyia_creds_body <project> <rel> — sets NYIA_CREDS_BODY. 0 read, 1 absent, 2 refused and warned.
+# WHY no-follow: a container can plant this path as a link, and the launcher would then read a host
+# file and forward its credential-shaped lines into the box (Plan 342, reproduced).
+_nyia_creds_body() {
+    local f="$1/$2"
+    NYIA_CREDS_BODY=""
+    [[ -e "$f" || -L "$f" ]] || return 1
+    if declare -f nyia_safe_read_control_under >/dev/null 2>&1 \
+            && NYIA_CREDS_BODY="$(nyia_safe_read_control_under "$1" "$2" 2>/dev/null)"; then
+        return 0
+    fi
+    _nyia_creds_warn "Ignoring $f: it is a link, has a linked parent, has a second hard link, or is over 64 KiB. Its credentials are not used. Fix: replace it with a regular file of its own in $1/.nyiakeeper/private/creds/env."
+    return 2
+}
+
+# read_project_creds_env <project> — the ONE creds/env reader. Fills NYIA_CREDS_NAMES and
+# NYIA_CREDS_VALUES (arrays, not stdout, so warnings and values stay apart and the guard above
+# survives). SECURITY (Plan 310): literal parse + allowlist; never `source`, no eval, no expansion.
+read_project_creds_env() {
+    local project="$1" src=".nyiakeeper/private/creds/env" line name value
+    NYIA_CREDS_NAMES=(); NYIA_CREDS_VALUES=()
+    if ! _nyia_creds_body "$project" "$src"; then
+        src=".nyiakeeper/creds/env"
+        if ! _nyia_creds_body "$project" "$src"; then
+            print_verbose "No credentials file found"
+            _NYIA_CREDS_READ_ONCE=1
+            return 0
         fi
-        print_verbose "Loading environment variables from $creds_file"
-        
-        # Parse .creds/env and pass all exported variables (|| [[ -n ]] handles a missing final newline)
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            line="${line%$'\r'}"        # tolerate CRLF (WSL2 / Windows editors)
-            # Skip comments and empty lines
-            [[ "$line" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "${line// }" ]] && continue
-            
-            # Extract export statements with their values
-            if [[ "$line" =~ ^[[:space:]]*export[[:space:]]+([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
-                local var_name="${BASH_REMATCH[1]}"
-                local var_value="${BASH_REMATCH[2]}"
-
-                # DEFAULT-DENY (Plan 310): a project's creds/env is untrusted; only credential-shaped
-                # names may reach the container. Rejects LD_PRELOAD/NODE_OPTIONS/PATH/NYIA_*/... .
-                if ! is_allowed_creds_var "$var_name"; then
-                    # stderr: this fn's stdout is its return value (consumed via process-sub)
-                    print_warning "Ignoring non-credential variable '${var_name}' from ${creds_file} (not passed to the container)" >&2
-                    continue
-                fi
-
-                # Remove surrounding quotes if present
-                var_value="${var_value#\"}"
-                var_value="${var_value%\"}"
-                var_value="${var_value#\'}"
-                var_value="${var_value%\'}"
-
-                # Add to environment arguments
-                env_args+=(-e "${var_name}=${var_value}")
-                print_verbose "Adding ${var_name} to container environment"
-            fi
-        done < "$creds_file"
-    else
-        print_verbose "No credentials file found at $creds_file"
+        [[ "${_NYIA_CREDS_READ_ONCE:-}" == 1 ]] || print_deprecation ".nyiakeeper/creds/" ".nyiakeeper/private/creds/"
     fi
-    
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"        # tolerate CRLF (WSL2 / Windows editors)
+        [[ "$line" =~ ^[[:space:]]*export[[:space:]]+([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
+        name="${BASH_REMATCH[1]}"; value="${BASH_REMATCH[2]}"
+        is_allowed_creds_var "$name" || { _nyia_creds_warn "Ignoring non-credential variable '${name}' from $project/$src (not passed to the container)"; continue; }
+        value="${value#\"}"; value="${value%\"}"; value="${value#\'}"; value="${value%\'}"
+        NYIA_CREDS_NAMES+=("$name"); NYIA_CREDS_VALUES+=("$value")
+    done <<<"$NYIA_CREDS_BODY"
+    _NYIA_CREDS_READ_ONCE=1
+}
+
+get_creds_env_args() {
+    local project_path="${1:-$(pwd)}" i env_args=()
+    read_project_creds_env "$project_path"
+    for i in "${!NYIA_CREDS_NAMES[@]}"; do
+        env_args+=(-e "${NYIA_CREDS_NAMES[i]}=${NYIA_CREDS_VALUES[i]}")
+        print_verbose "Adding ${NYIA_CREDS_NAMES[i]} to container environment"
+    done
     printf '%s\n' "${env_args[@]}"
 }
 
@@ -2881,34 +3018,23 @@ create_docker_env_file() {
 
     print_verbose "Creating Docker environment file (secure): $env_file"
     
-    # Add credentials from creds/env file (private path first, legacy fallback)
-    local creds_file="$project_path/.nyiakeeper/private/creds/env"
-    local _using_legacy_creds=false
-    if [[ ! -f "$creds_file" ]]; then
-        creds_file="$project_path/.nyiakeeper/creds/env"
-        _using_legacy_creds=true
-    fi
-    if [[ -f "$creds_file" ]]; then
-        if [[ "$_using_legacy_creds" == "true" ]]; then
-            print_deprecation ".nyiakeeper/creds/" ".nyiakeeper/private/creds/"
+    # Add credentials from creds/env file (private path first, legacy fallback). Plan 342: the
+    # shared reader decides what exists; a -f test here would follow a planted link.
+    # get_creds_env_args prints its argv one element per line: "-e" then "VAR=value" (Plan 310
+    # shape). Consume them as PAIRS — the previous single-line `-e VAR=value` regex matched
+    # nothing, so creds/env credentials silently never reached the container (found by Plan 340).
+    local _flag _kv
+    while IFS= read -r _flag; do
+        if [[ "$_flag" =~ ^-e[[:space:]]+(.+)$ ]]; then          # tolerate a one-line producer
+            _kv="${BASH_REMATCH[1]}"
+        elif [[ "$_flag" == "-e" ]] && IFS= read -r _kv; then
+            :
+        else
+            continue
         fi
-        print_verbose "Loading credentials from $creds_file"
-        # get_creds_env_args prints its argv one element per line: "-e" then "VAR=value" (Plan 310
-        # shape). Consume them as PAIRS — the previous single-line `-e VAR=value` regex matched
-        # nothing, so creds/env credentials silently never reached the container (found by Plan 340).
-        local _flag _kv
-        while IFS= read -r _flag; do
-            if [[ "$_flag" =~ ^-e[[:space:]]+(.+)$ ]]; then          # tolerate a one-line producer
-                _kv="${BASH_REMATCH[1]}"
-            elif [[ "$_flag" == "-e" ]] && IFS= read -r _kv; then
-                :
-            else
-                continue
-            fi
-            echo "$_kv" >> "$env_file"
-            print_verbose "Added credential: ${_kv%%=*}"
-        done < <(get_creds_env_args "$project_path")
-    fi
+        echo "$_kv" >> "$env_file"
+        print_verbose "Added credential: ${_kv%%=*}"
+    done < <(get_creds_env_args "$project_path")
     
     # Source config file to get variables like GOOGLE_CLOUD_PROJECT and the
     # file-based API key + AUTH_METHOD. This file is profiled (Plan 286): the
@@ -2963,7 +3089,7 @@ if [[ "${VERBOSE:-}" == "true" ]] || [[ "${NYIA_DEBUG:-}" == "true" ]]; then
 fi
 
 # Export important config variables
-for var_name in GOOGLE_CLOUD_PROJECT ANTHROPIC_API_KEY GEMINI_API_KEY MISTRAL_API_KEY; do
+for var_name in GOOGLE_CLOUD_PROJECT ANTHROPIC_API_KEY MISTRAL_API_KEY; do
     if [[ -n "${!var_name:-}" ]]; then
         if [[ "$var_name" == "GOOGLE_CLOUD_PROJECT" && "${!var_name}" == "your-project-name" ]]; then
             continue
@@ -3038,8 +3164,11 @@ EOF
 get_all_env_args() {
     local project_path="${1:-$(pwd)}"
     
-    # Create env file and return --env-file argument
-    local env_file=$(create_docker_env_file "$project_path")
+    # Create env file and return --env-file argument.
+    # Declare and assign separately: `local x=$(...)` returns local's status (always 0), which
+    # would discard create_docker_env_file's security-check failure (Plan 350 R6).
+    local env_file
+    env_file=$(create_docker_env_file "$project_path") || return 1
     echo "--env-file"
     echo "$env_file"
 }
@@ -3090,43 +3219,6 @@ check_credentials() {
             # No pre-flight credentials needed - handles auth internally
             print_verbose "No pre-flight credential check needed for $cli"
             return 0
-            ;;
-        gemini)
-            # Method 1: OAuth file exists (most common after interactive auth)
-            local oauth_file="$cfg_dir/oauth_creds.json"
-            print_verbose "Checking OAuth file: $oauth_file"
-            if [[ -f "$oauth_file" ]]; then
-                print_verbose "OAuth file exists, size: $(stat -c%s "$oauth_file" 2>/dev/null || echo 'unknown')"
-                if [[ -s "$oauth_file" ]]; then
-                    print_verbose "OAuth file has content - credentials found"
-                    return 0
-                else
-                    print_verbose "OAuth file is empty"
-                fi
-            else
-                print_verbose "OAuth file does not exist"
-            fi
-            
-            # Method 2: API key provided
-            print_verbose "Checking GEMINI_API_KEY: ${GEMINI_API_KEY:+SET}"
-            if [[ -n "${GEMINI_API_KEY}" ]]; then
-                print_verbose "Found GEMINI_API_KEY"
-                return 0
-            fi
-            
-            # Method 3: Vertex AI (both required)
-            local google_cloud_project="${GOOGLE_CLOUD_PROJECT:-}"
-            if [[ "$google_cloud_project" == "your-project-name" ]]; then
-                google_cloud_project=""
-            fi
-            print_verbose "Checking Vertex AI: GOOGLE_CLOUD_PROJECT=${google_cloud_project:+SET}, GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS:+SET}"
-            if [[ -n "$google_cloud_project" && -n "${GOOGLE_APPLICATION_CREDENTIALS}" && -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]]; then
-                print_verbose "Found Vertex AI credentials"
-                return 0
-            fi
-            
-            print_verbose "No Gemini credentials found"
-            return 1
             ;;
         codex)
             # Codex can work with env var OR auth.json
@@ -3199,94 +3291,6 @@ check_credentials() {
     esac
 }
 
-gemini_credentials_present_unverified() {
-    local cfg_dir="$1"
-
-    if [[ -s "$cfg_dir/oauth_creds.json" || -s "$cfg_dir/google_accounts.json" ]]; then
-        return 0
-    fi
-
-    if [[ -n "${GEMINI_API_KEY:-}" ]]; then
-        return 0
-    fi
-
-    local google_cloud_project="${GOOGLE_CLOUD_PROJECT:-}"
-    if [[ "$google_cloud_project" == "your-project-name" ]]; then
-        google_cloud_project=""
-    fi
-    if [[ -n "$google_cloud_project" && -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]]; then
-        return 0
-    fi
-
-    return 1
-}
-
-print_gemini_unverified_credentials_message() {
-    local cfg_dir="$1"
-
-    if gemini_credentials_present_unverified "$cfg_dir"; then
-        print_info "Gemini credential files found but not verified; starting authentication to refresh them."
-    else
-        print_credential_failure_message "gemini" "login"
-    fi
-}
-
-prepare_gemini_force_login_backup() {
-    local cfg_dir="$1"
-    local -a known_auth_files=("oauth_creds.json" "google_accounts.json")
-    local has_auth_files=false
-    local auth_file
-
-    for auth_file in "${known_auth_files[@]}"; do
-        if [[ -e "$cfg_dir/$auth_file" ]]; then
-            has_auth_files=true
-            break
-        fi
-    done
-
-    if [[ "$has_auth_files" != "true" ]]; then
-        print_verbose "No Gemini auth files to move for force login"
-        return 0
-    fi
-
-    local timestamp="${NYIA_GEMINI_FORCE_BACKUP_TIMESTAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
-    local backup_dir="$cfg_dir/force-login-backup-$timestamp"
-
-    if [[ -e "$backup_dir" ]]; then
-        print_error "Gemini force-login backup already exists: $backup_dir"
-        print_info "Choose a different backup timestamp or move the existing backup before retrying."
-        return 1
-    fi
-
-    if ! mkdir -m 700 "$backup_dir"; then
-        print_error "Failed to create Gemini force-login backup directory: $backup_dir"
-        return 1
-    fi
-    chmod 700 "$backup_dir" 2>/dev/null || true
-
-    local -a moved_files=()
-    for auth_file in "${known_auth_files[@]}"; do
-        if [[ -e "$cfg_dir/$auth_file" ]]; then
-            if mv "$cfg_dir/$auth_file" "$backup_dir/$auth_file"; then
-                moved_files+=("$auth_file")
-            else
-                print_error "Failed to move Gemini auth file for backup: $auth_file"
-                local moved_file
-                for moved_file in "${moved_files[@]}"; do
-                    mv "$backup_dir/$moved_file" "$cfg_dir/$moved_file" 2>/dev/null || true
-                done
-                rmdir "$backup_dir" 2>/dev/null || true
-                return 1
-            fi
-        fi
-    done
-
-    print_info "Moved stale Gemini auth files to: $backup_dir"
-    print_info "Restore with:"
-    print_info "  mv \"$backup_dir\"/* \"$cfg_dir\"/"
-    return 0
-}
-
 # Plan 274: decide whether a provider's login CLI accepts the generic
 # `--device-code` flag. Historically this flag was appended for any config with
 # AUTH_METHOD=device_code, but no current provider's login command supports it
@@ -3331,6 +3335,8 @@ nyia_mcp_auth_preflight() {
         return 1
     fi
 
+    nyia_mcp_auth_name_is_valid "${MCP_AUTH_NAME:-}" || return 1
+
     if uses_docker_desktop; then
         print_error "--mcp-auth requires native Linux; it is not supported on Docker Desktop (macOS / WSL2)." >&2
         print_error "  Why: OpenCode binds its OAuth callback to 127.0.0.1:19876 inside the container, and" >&2
@@ -3368,9 +3374,20 @@ nyia_mcp_auth_preflight() {
         return 1
     fi
 
-    nyia_mcp_auth_config_preflight "$project_path" "${MCP_AUTH_NAME:-}"
-
+    # Plan 382: the config advice runs later, from the --mcp-auth launch site, once the
+    # profile-aware global config dir is resolved (it reads the global layer too).
     return 0
+}
+
+# Plan 382 R3b: the server name reaches `bash -c "opencode mcp auth <name>"`, so only plain names pass.
+# No name is valid (OpenCode then offers a picker). The first character is a letter or digit so a
+# name is never read as an option (--help). LC_ALL=C: a UTF-8 collating locale makes [A-Za-z]
+# match letters such as é.
+nyia_mcp_auth_name_is_valid() {
+    local name="${1:-}" LC_ALL=C
+    [[ -z "$name" || "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && return 0
+    print_error "--mcp-auth: invalid MCP server name (letters, digits, '.', '_', '-'; starts with a letter or digit; at most 64)." >&2
+    return 1
 }
 
 # Plan 358 step 9: the config lint never runs on this path.
@@ -3384,16 +3401,31 @@ nyia_mcp_auth_preflight() {
 # All output is STDERR — the launch path captures stdout in $( ).
 MCP_OAUTH_CALLBACK_URI="http://127.0.0.1:19876/mcp/oauth/callback"
 
-# The project-side config layers OpenCode loads, in its own load order (read from its DEBUG log).
-# The global layer is deliberately out of scope here: at preflight time the mounted config dir is not
-# yet resolved, and guessing its host path would produce confident nonsense.
+# The config layers OpenCode loads, in its own load order (read from its DEBUG log): the global layer
+# (the mounted config dir; Plan 382) then the project's. The generated config.json is Nyia's own and
+# is skipped. The container can write every one of these paths, so a layer is read only when it is a
+# plain regular file in a non-link directory and at most _MCP_LAYER_MAX_BYTES: a planted link must not
+# make the host read (and send to curl) some other file.
+_MCP_LAYER_MAX_BYTES=262144
 _mcp_config_layers() {
-    local project_path="$1" f
-    for f in "$project_path/opencode.json" "$project_path/opencode.jsonc" \
-             "$project_path/.opencode/opencode.json" "$project_path/.opencode/opencode.jsonc"; do
-        [[ -f "$f" ]] && printf '%s\n' "$f"
+    local project_path="$1" global_dir="${2:-}" f files=()
+    [[ -n "$global_dir" ]] && files+=("$global_dir/opencode.json" "$global_dir/opencode.jsonc")
+    files+=("$project_path/opencode.json" "$project_path/opencode.jsonc" \
+            "$project_path/.opencode/opencode.json" "$project_path/.opencode/opencode.jsonc")
+    for f in "${files[@]}"; do
+        _mcp_layer_is_readable "$f" && printf '%s\n' "$f"
     done
     return 0
+}
+
+_mcp_layer_is_readable() {
+    local f="$1" size
+    # Only .opencode/ is checked as a directory: the project root or the global dir may legitimately
+    # be reached through a link (a symlinked checkout), and the container cannot swap either.
+    [[ -f "$f" && ! -L "$f" ]] || return 1
+    [[ "$(basename "$(dirname "$f")")" != ".opencode" || ! -L "$(dirname "$f")" ]] || return 1
+    size=$(wc -c <"$f" 2>/dev/null) || return 1
+    [[ "$size" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] && (( size <= _MCP_LAYER_MAX_BYTES ))
 }
 
 # 0 = parses, 1 = does NOT parse, 2 = no tool available to judge (never report a problem on 2).
@@ -3447,10 +3479,11 @@ _mcp_as_lacks_dcr() {
     return 0
 }
 
+# nyia_mcp_auth_config_preflight <project_path> [server_name] [global_config_dir]
 nyia_mcp_auth_config_preflight() {
-    local project_path="${1:-$(pwd)}" server_name="${2:-}"
+    local project_path="${1:-$(pwd)}" server_name="${2:-}" global_dir="${3:-}"
     local layers=() f
-    while IFS= read -r f; do [[ -n "$f" ]] && layers+=("$f"); done < <(_mcp_config_layers "$project_path")
+    while IFS= read -r f; do [[ -n "$f" ]] && layers+=("$f"); done < <(_mcp_config_layers "$project_path" "$global_dir")
 
     # (a) LOUD: an unparseable layer is ignored silently by OpenCode, which looks exactly like
     # "nothing configured" — the single most misleading failure on this path.
@@ -3471,7 +3504,7 @@ nyia_mcp_auth_config_preflight() {
     local any_remote=false
     for f in "${layers[@]}"; do _mcp_declares_remote "$f" && any_remote=true; done
     if [[ "$any_remote" != "true" ]]; then
-        _mcp_print_config_example "$server_name" >&2
+        _mcp_print_config_example "$server_name" "$global_dir" >&2
         return 0
     fi
 
@@ -3494,13 +3527,29 @@ nyia_mcp_auth_config_preflight() {
     return 0
 }
 
+# Plan 382 R3: OpenCode prints the URL only when it needs a login. With stored credentials it asks
+# "Re-authenticate?" or refreshes silently, and a user expecting a URL reads that as broken.
+# The launcher never reads the token store (mcp-auth.json) to tell which case applies.
+nyia_mcp_auth_print_reauth_hint() {
+    local name="${1:-<name>}"
+    print_status "OpenCode prints an authorization URL when the server needs a login — open it in your own browser." >&2
+    print_status "  If it prints none, the server already has credentials: answer Yes to Re-authenticate, or run" >&2
+    print_status "  'opencode mcp logout $name' in nyia-opencode --shell, then retry." >&2
+    return 0
+}
+
 # The example MUST be a complete document. OpenCode's own hint prints a bare "mcp": {...} fragment,
 # and pasting that literally is what produced an invalid config in the first place (Plan 358,
 # D-20261004-UPSTREAM-HINT). `opencode mcp add --url` is offered first because it writes valid JSON
 # and avoids hand-authoring altogether.
 _mcp_print_config_example() {
-    local name="${1:-my-server}"
-    print_warning "No remote MCP server is declared in this project's OpenCode config."
+    local name="${1:-my-server}" global_dir="${2:-}"
+    if [[ -n "$global_dir" ]]; then
+        print_warning "No remote MCP server is declared in this project's OpenCode config or in your global one"
+        print_warning "  ($global_dir/opencode.json)."
+    else
+        print_warning "No remote MCP server is declared in this project's OpenCode config."
+    fi
     print_warning "  Easiest fix, inside the box — it writes valid JSON for you:"
     print_warning "    opencode mcp add --url https://example.com/mcp $name"
     print_warning "  Or write ./opencode.json as a COMPLETE document (not just the \"mcp\" fragment):"
@@ -3540,7 +3589,7 @@ normalize_claude_auth_method() {
 
 # Plan 274: back up live Claude credential files before a forced reauth so a
 # stale `.credentials.json` (e.g. one causing repeated 401s) can no longer be
-# reported as "already authenticated". Mirrors the Gemini force-login contract:
+# reported as "already authenticated". The contract:
 # a 0700 timestamped backup dir, atomic move of known auth files, rollback on
 # failure, and restore guidance. Never prints credential contents.
 prepare_claude_force_login_backup() {
@@ -3600,7 +3649,7 @@ prepare_claude_force_login_backup() {
 
 # Print appropriate message when credentials are missing
 # Arguments:
-#   $1 - assistant_cli (e.g., "claude", "gemini")
+#   $1 - assistant_cli (e.g., "claude", "codex")
 #   $2 - context: "login" or "run" (default: "run")
 print_credential_failure_message() {
     local assistant_cli="$1"
@@ -3630,6 +3679,34 @@ generate_container_name() {
     echo "nyiakeeper-${assistant_name}-${project_basename}-$(date +%s)"
 }
 
+# _gh_private_shallow_dir <repo> [avoid_dir]... — nyia_git_shallow_dir (the host-private run
+# dir), loading the safe-path library first (dev tree, then the installed layout).
+_gh_private_shallow_dir() {
+    if ! declare -f nyia_git_shallow_dir >/dev/null 2>&1; then
+        local _xcu="$script_dir/../lib/exclusions-cache-utils.sh"
+        [[ -f "$_xcu" ]] || _xcu="$script_dir/../lib/nyiakeeper/exclusions-cache-utils.sh"
+        # shellcheck source=/dev/null  # dev tree or installed copy, chosen at run time
+        source "$_xcu" 2>/dev/null || true
+    fi
+    if ! declare -f nyia_git_shallow_dir >/dev/null 2>&1 || ! nyia_git_shallow_dir "$@"; then
+        print_error "git history cutoff: no host-private dir for the protected .git. FAIL-CLOSED."
+        return 1
+    fi
+}
+
+# isolate_node_modules_tmpfs <container_path> — node flavor only: a container-only tmpfs
+# over <container_path>/node_modules (prevents cross-platform native binary conflicts,
+# linux/amd64 vs host arch; mode 1777 lets the node user, uid 1000, write). Any mount
+# already at that destination is dropped first: a `node_modules/` exclusion puts a dir
+# stub there, and Docker refuses two mounts at one path. The tmpfs hides the host dir
+# just as well.
+isolate_node_modules_tmpfs() {
+    [[ "${FLAVOR:-}" == "node" ]] || return 0
+    _volume_args_drop_destination "$1/node_modules"
+    VOLUME_ARGS+=("--mount" "type=tmpfs,destination=$1/node_modules,tmpfs-mode=1777")
+    print_verbose "Isolating node_modules with tmpfs mount (flavor: ${FLAVOR})"
+}
+
 # apply_git_history_cutoff_mount <project_path> <container_path> <assistant_cli>
 # When the git_history_cutoff config key is set, build a protected shallow `.git`
 # and append the over-mount to the global VOLUME_ARGS so the container sees only
@@ -3640,6 +3717,7 @@ apply_git_history_cutoff_mount() {
     local project_path="$1"
     local container_path="$2"
     local assistant_cli="$3"
+    NYIA_PRIVATE_MOUNT_SOURCES=()   # global: read by nyia_check_private_mount_sources
 
     # Source the libs on demand (dev source tree → installed layout), same probing
     # pattern used for command-policy elsewhere in this file.
@@ -3668,7 +3746,8 @@ apply_git_history_cutoff_mount() {
     fi
 
     # Workspace mode: each member repo has its own cutoff — handle per repo (Plan 278c).
-    if [[ "${WORKSPACE_MODE:-}" == "true" ]] || [[ -f "$project_path/.nyiakeeper/workspace.conf" ]]; then
+    # Plan 376: a launch decided in the gate; only a caller outside a launch asks the conf.
+    if [[ "${WORKSPACE_MODE:-}" == "true" ]] || { [[ -z "${WORKSPACE_MODE:-}" ]] && nyia_workspace_trusted "$project_path"; }; then
         apply_git_history_cutoff_mounts_workspace "$project_path" "$container_path" "$assistant_cli"
         return $?
     fi
@@ -3677,7 +3756,10 @@ apply_git_history_cutoff_mount() {
     cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "$assistant_cli" "$project_path")
     [[ -z "$cutoff" ]] && return 0  # feature off — full history (today's behavior)
 
-    local shallow_dir="$project_path/.nyiakeeper/git-shallow"
+    # Plan 373 R3-MF1: the shallow is a bind source, and Docker follows a linked one; so it
+    # lives in the host-private run dir, never in a dir a container can rename.
+    local shallow_dir
+    shallow_dir="$(_gh_private_shallow_dir "$project_path")" || return 1
     local spec
     if ! spec=$(prepare_git_history_cutoff_mount "$project_path" "$container_path" "$cutoff" "$shallow_dir"); then
         print_error "git history cutoff: could not build protected shallow .git for cutoff '$cutoff'."
@@ -3685,7 +3767,8 @@ apply_git_history_cutoff_mount() {
         return 1
     fi
     if [[ -n "$spec" ]]; then
-        VOLUME_ARGS+=(-v "$spec")
+        nyia_git_bind_shallow "$spec" || return 1
+        NYIA_PRIVATE_MOUNT_SOURCES+=("${spec%%:*}")   # re-checked right before docker run
         # Signal the container that a cutoff is expected. The entrypoint asserts the
         # mounted .git is actually shallow before running the assistant (defense in
         # depth — if the over-mount ever silently fails, the container refuses to run
@@ -3699,8 +3782,7 @@ apply_git_history_cutoff_mount() {
 
 # apply_git_history_cutoff_mounts_workspace <workspace_root> <container_path> <assistant_cli>
 # Per-repo cutoff over-mounts for a workspace (Plan 278c). The ROOT mounts at
-# <container_path>/.git; each git member at <container_path>/repos/<name>-<sha8>/.git
-# (mirroring append_repo_volume_args). FAIL-CLOSED per repo: if any protected repo's
+# <container_path>/.git; each git member at nyia_workspace_member_cpath's path + /.git. FAIL-CLOSED per repo: if any protected repo's
 # shallow can't be built, the launch is refused (that repo cannot be mounted safely).
 # Only the root sets the entrypoint backstop env (it asserts the root's .git only).
 apply_git_history_cutoff_mounts_workspace() {
@@ -3720,26 +3802,26 @@ apply_git_history_cutoff_mounts_workspace() {
         return 0
     fi
 
+    # The run dir must avoid EVERY repo of the workspace (each is mounted; R3-MF1).
     local repo wmode
+    local -a ws_repos=()
     while IFS=$'\t' read -r repo wmode; do
-        [[ -z "$repo" ]] && continue
-
+        [[ -n "$repo" ]] && ws_repos+=("$repo")
+    done < <(workspace_git_repos "$root")
+    for repo in ${ws_repos[@]+"${ws_repos[@]}"}; do
         local cutoff
-        cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "$assistant_cli" "$repo")
+        # Plan 391 R13: a consolidated member has no config of its own; the root's setting applies.
+        local cutoff_scope="$repo"
+        [[ "${NYIA_WS_CONSOLIDATED:-}" != true ]] || cutoff_scope="$root"
+        cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "$assistant_cli" "$cutoff_scope")
         [[ -z "$cutoff" ]] && continue  # this repo is unprotected — full .git (intended)
 
-        # Container path for this repo: root at base; members under repos/<name>-<sha8>.
-        local repo_container
-        if [[ "$repo" == "$root" ]]; then
-            repo_container="$container_path"
-        else
-            local repo_hash repo_name
-            repo_hash=$(echo -n "$repo" | portable_sha256sum | cut -c1-8)
-            repo_name=$(basename "$repo")
-            repo_container="$container_path/repos/${repo_name}-${repo_hash}"
-        fi
+        # Container path for this repo: root at base; members at the one member path.
+        local repo_container="$container_path"
+        [[ "$repo" == "$root" ]] || repo_container="$(nyia_workspace_member_cpath "$repo")"
 
-        local shallow_dir="$repo/.nyiakeeper/git-shallow"
+        local shallow_dir
+        shallow_dir="$(_gh_private_shallow_dir "$repo" "$root" "${ws_repos[@]}")" || return 1
         local spec
         if ! spec=$(prepare_git_history_cutoff_mount "$repo" "$repo_container" "$cutoff" "$shallow_dir"); then
             print_error "git history cutoff: could not build protected shallow .git for repo '$repo' (cutoff '$cutoff')."
@@ -3747,14 +3829,13 @@ apply_git_history_cutoff_mounts_workspace() {
             return 1
         fi
         if [[ -n "$spec" ]]; then
-            VOLUME_ARGS+=(-v "$spec")
-            # Keep this repo's derived shallow out of its own git tracking (Plan 278c).
-            declare -f ensure_nyia_gitignore >/dev/null 2>&1 && ensure_nyia_gitignore "$repo"
+            nyia_git_bind_shallow "$spec" || return 1
+            NYIA_PRIVATE_MOUNT_SOURCES+=("${spec%%:*}")   # re-checked right before docker run
             print_verbose "git history cutoff active for $repo (cutoff: $cutoff)"
             # The entrypoint backstop only validates the root .git; set it for root only.
             [[ "$repo" == "$root" ]] && docker_env_args+=(-e NYIA_GIT_HISTORY_CUTOFF_ACTIVE="true")
         fi
-    done < <(workspace_git_repos "$root")
+    done
     return 0
 }
 
@@ -3774,6 +3855,7 @@ run_debug_shell() {
     local shell_command="${8:-}"
     local -a shell_cmd_args=()
     [[ -n "$shell_command" ]] && shell_cmd_args=(-c "$shell_command")
+    nyia_assistant_hook_gate "$assistant_cli" "$global_config_dir" "$project_path" || return 1
 
     print_verbose "Starting debug shell container $container_name"
     print_verbose "Image: $full_image_name"
@@ -3809,7 +3891,6 @@ run_debug_shell() {
 
     # Prepare environment variables
     local docker_env_args=()
-    docker_env_args+=(-e NYIA_CONTEXT_DIR="${config_dir_name}")
     docker_env_args+=(-e NYIA_ASSISTANT_CLI="${assistant_cli}")
     docker_env_args+=(-e NYIA_PROVIDER="${assistant_cli}")
     docker_env_args+=(-e NYIA_PROJECT_PATH="$container_path")
@@ -3828,6 +3909,8 @@ run_debug_shell() {
         docker_env_args+=(-e NYIA_WORKSPACE_MODE="true")
         docker_env_args+=(-e NYIA_WORKSPACE_REPOS="$(printf '%s\n' "${WORKSPACE_REPOS[@]}")")
         docker_env_args+=(-e NYIA_WORKSPACE_MODES="$(printf '%s\n' "${WORKSPACE_REPO_MODES[@]}")")
+        docker_env_args+=(-e NYIA_WORKSPACE_REPO_CPATHS="$(nyia_workspace_member_cpaths)")
+        nyia_ws_consolidated_env_args
         docker_env_args+=(-e NYIA_WORKSPACE_ROOT_IS_GIT="${WORKSPACE_ROOT_IS_GIT:-false}")
     fi
 
@@ -3844,7 +3927,12 @@ run_debug_shell() {
 
     # Get volume arguments (workspace mode or standard exclusions)
     if declare -f get_workspace_volume_args >/dev/null 2>&1; then
-        get_workspace_volume_args "$project_path" "$container_path"
+        # Plan 373: a refused scan (planted control-path symlink, unsafe root name) aborts the launch.
+        if ! get_workspace_volume_args "$project_path" "$container_path"; then
+            print_error "Refusing to launch: the project mounts could not be built safely (see above)"
+            cleanup_env_file
+            return 1
+        fi
         if [[ "$WORKSPACE_MODE" == "true" ]]; then
             print_verbose "Using workspace mode volume mounting"
         else
@@ -3857,12 +3945,26 @@ run_debug_shell() {
             done
         fi
     elif declare -f create_volume_args >/dev/null 2>&1; then
-        create_volume_args "$project_path" "$container_path"
+        if ! create_volume_args "$project_path" "$container_path"; then
+            print_error "Refusing to launch: the project mounts could not be built safely (see above)"
+            cleanup_env_file
+            return 1
+        fi
         print_verbose "Using mount exclusions system (legacy path)"
         print_verbose "VOLUME_ARGS has ${#VOLUME_ARGS[@]} elements"
     else
-        VOLUME_ARGS=("-v" "$project_path:$container_path:rw")
-        print_verbose "Using direct mount (exclusions not available)"
+        # Plan 373 R12: no exclusion lib = no protected mount. Never fall back to a bare
+        # `-v project:rw` (every secret and control file would be mounted as is).
+        print_error "Refusing to launch: the mount exclusion library is not loaded (lib/mount-exclusions.sh)"
+        cleanup_env_file
+        return 1
+    fi
+
+    # Plan 375 R4: .git, its config and hooks read-only in the box, wherever a mount shows them.
+    if ! nyia_git_protect_mounts; then
+        print_error "Refusing to launch: the .git mounts could not be built safely (see above)"
+        cleanup_env_file
+        return 1
     fi
 
     # Layer the protected shallow .git over the project's .git when a history
@@ -3872,12 +3974,8 @@ run_debug_shell() {
         return 1
     fi
 
-    # Isolate node_modules from host with tmpfs (writable by any user, container-only)
-    # tmpfs mode 1777 ensures node user (uid 1000) can write without ownership issues
-    if [[ "${FLAVOR:-}" == "node" ]]; then
-        VOLUME_ARGS+=("--mount" "type=tmpfs,destination=$container_path/node_modules,tmpfs-mode=1777")
-        print_verbose "Isolating node_modules with tmpfs mount (flavor: ${FLAVOR})"
-    fi
+    # Isolate node_modules from host with tmpfs (node flavor; see the helper)
+    isolate_node_modules_tmpfs "$container_path"
 
     # Try to pull image if using registry.
     # Plan 346: when the ref is the immutable :v<version> tag we resolve cache-first and fall back to
@@ -3950,6 +4048,18 @@ run_debug_shell() {
         return 1
     fi
 
+    # Plan 393 R9: the debug shell runs the same image contract check as a session
+    if ! nyia_image_session_capability "$full_image_name" "$NYIA_SESSION_CONFIG_REQUIRED"; then
+        cleanup_env_file
+        return 1
+    fi
+
+    # Plan 373 R3-MF1: Docker resolves each bind source now; re-check them all (fail closed).
+    if ! nyia_recheck_mount_sources "$project_data_dir" "$global_config_dir"; then
+        cleanup_env_file
+        return 1
+    fi
+
     # Direct bash execution, no entrypoint
     docker run -it --rm \
         $(get_docker_network_args) \
@@ -3970,6 +4080,9 @@ run_debug_shell() {
 
     # Cleanup immediately after Docker run
     cleanup_env_file
+    # Plan 375 R5: before the prompt returns. Each launch path, so --shell too.
+    declare -F nyia_git_session_end_checks >/dev/null 2>&1 && nyia_git_session_end_checks "$project_path"
+    declare -F nyia_assistant_hook_session_end >/dev/null 2>&1 && nyia_assistant_hook_session_end "$project_path"
     git_history_post_session_notice "$project_path"
     trap - EXIT
 }
@@ -3989,7 +4102,8 @@ git_history_post_session_notice() {
     # shellcheck disable=SC1090
     source "$rc_lib"
 
-    local shallow="$project/.nyiakeeper/git-shallow"
+    local shallow
+    shallow="$(_gh_private_shallow_dir "$project" 2>/dev/null)" || return 0
     local pending
     pending="$(detect_pending_shallow_commits "$project" "$shallow")"
     [[ -z "$pending" ]] && return 0
@@ -4047,6 +4161,9 @@ get_canonical_container_path() {
 finish_container_session() {
     local project_path="$1" rc="${2:-0}"
     cleanup_env_file
+    # Plan 375 R5: before the prompt returns. Each launch path, so --shell too.
+    declare -F nyia_git_session_end_checks >/dev/null 2>&1 && nyia_git_session_end_checks "$project_path"
+    declare -F nyia_assistant_hook_session_end >/dev/null 2>&1 && nyia_assistant_hook_session_end "$project_path"
     git_history_post_session_notice "$project_path"
     if declare -F refresh_todo_inventory_quiet >/dev/null 2>&1; then
         refresh_todo_inventory_quiet "$project_path" || true
@@ -4133,6 +4250,35 @@ nyia_warn_image_fallback_once() {   # $1 = wanted ref, $2 = fallback ref
     print_warning "Falling back to the channel image ${2} — it may differ from your installed version."
 }
 
+# Generate one per-(run, reviewer) HMAC key for mechanism #7 (Plan 313f R10).
+#
+# Hex from a CSPRNG, never a timestamp or a PID: this key is the only thing standing between a peer
+# and a forged review attributed to another reviewer, so a guessable one is worse than none (it would
+# look like provenance while providing none). Printed on stdout for a command substitution; the CALLER
+# is responsible for getting it onto a descriptor and dropping its own copy.
+# Plan 381: was this worker started by the --reviewer launcher? NYIA_MESH_PEER is set only by
+# lib/reviewer-launcher.sh, in this host process, for the peers it launches; exactly "1", nothing else.
+_mesh_worker_is_attached_peer() { [[ "${NYIA_MESH_PEER:-}" == "1" ]]; }
+
+_nyia_mesh_generate_run_key() {
+    local k=""
+    if command -v openssl >/dev/null 2>&1; then
+        k=$(openssl rand -hex 32 2>/dev/null)
+    fi
+    if [[ ! "$k" =~ ^[0-9a-f]{64}$ ]] && [[ -r /dev/urandom ]]; then
+        k=$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom 2>/dev/null | head -c 64)
+    fi
+    [[ "$k" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$k"
+}
+
+# Only a codex session that may use its bwrap sandbox needs Docker's seccomp filter off.
+# Any mode but "full" keeps the relaxed profile, so an unknown value never breaks safe mode.
+# WHY a reviewer peer stays relaxed in full mode: it runs `codex exec --sandbox read-only`, which uses bwrap.
+codex_session_needs_relaxed_seccomp() {   # <assistant> <command mode>
+    [[ "$1" == "codex" && ( "$2" != "full" || "${NYIA_MESH_PEER:-}" == 1 ) ]]
+}
+
 run_docker_container() {
     local full_image_name="$1"
     local project_path="$2"
@@ -4143,6 +4289,7 @@ run_docker_container() {
     local config_dir_name="$7"
     local context_dir_name="$8"
     local assistant_cli="$9"
+    nyia_assistant_hook_gate "$assistant_cli" "$global_config_dir" "$project_path" || return 1
     shift 9
     local container_args=("$@")
 
@@ -4153,7 +4300,6 @@ run_docker_container() {
     print_verbose "Running Docker container $container_name"
     print_verbose "Image: $full_image_name"
     print_verbose "Mount config dir: $global_config_dir -> /home/node/${config_dir_name}"
-    print_verbose "Context dir env: $context_dir_name"
     print_verbose "Project mount: $project_path -> $container_path"
 
     # Build container command arguments
@@ -4168,7 +4314,6 @@ run_docker_container() {
 
     # Prepare environment variables
     local docker_env_args=()
-    docker_env_args+=(-e NYIA_CONTEXT_DIR="${context_dir_name}")
     docker_env_args+=(-e NYIA_ASSISTANT_CLI="${assistant_cli}")
     docker_env_args+=(-e NYIA_PROVIDER="${assistant_cli}")
     docker_env_args+=(-e NYIA_PROJECT_PATH="$container_path")
@@ -4203,6 +4348,11 @@ run_docker_container() {
             rm -f "$env_file" 2>/dev/null || true
             print_verbose "Cleaned up env file: $env_file"
         }
+        # Plan 313f: this trap REPLACES any EXIT/INT/TERM handler the --reviewer launcher installed, so
+        # the peer teardown is chained here or Ctrl-C on the principal would orphan the reviewer
+        # containers. Idempotent on the launcher's side; a no-op when nothing was launched.
+        declare -f reviewer_teardown >/dev/null 2>&1 && reviewer_teardown
+        return 0
     }
     trap cleanup_env_file EXIT INT TERM QUIT  # Handle more signals
 
@@ -4225,15 +4375,14 @@ run_docker_container() {
         # container already isolates, and "bypass approvals" vs "disable internal sandbox" are
         # separate layers each vendor says to set together when containerized (Plan 244). ENV-only
         # (ignored by CLIs/versions that don't use them → version-safe), and gated on full mode so
-        # safe/ask keep the CLI's native prompts. Codex is already covered by
-        # --security-opt seccomp=unconfined + --yolo (set elsewhere), so nothing to add for it.
+        # safe/ask keep the CLI's native prompts. Codex needs only --yolo (added by the entrypoint).
         if [[ "${NYIA_COMMAND_MODE:-}" == "full" ]]; then
             case "$assistant_cli" in
                 claude) docker_env_args+=(-e IS_SANDBOX=1) ;;                    # allow bypass as root / skip the one-time accept dialog
-                gemini) docker_env_args+=(-e GEMINI_CLI_TRUST_WORKSPACE=true) ;; # skip the separate folder-trust prompt
             esac
         fi
         print_verbose "Command mode: ${NYIA_COMMAND_MODE} (source: ${NYIA_COMMAND_MODE_SOURCE})"
+        declare -F nyia_codex_safe_mode_notice >/dev/null 2>&1 && nyia_codex_safe_mode_notice "$assistant_cli" "${NYIA_COMMAND_MODE:-safe}"
 
         # Resolve RAG model from config precedence (Plan 252)
         resolve_and_export_rag_model "$assistant_cli" "$project_path"
@@ -4383,6 +4532,8 @@ run_docker_container() {
         docker_env_args+=(-e NYIA_WORKSPACE_MODE="true")
         docker_env_args+=(-e NYIA_WORKSPACE_REPOS="$(printf '%s\n' "${WORKSPACE_REPOS[@]}")")
         docker_env_args+=(-e NYIA_WORKSPACE_MODES="$(printf '%s\n' "${WORKSPACE_REPO_MODES[@]}")")
+        docker_env_args+=(-e NYIA_WORKSPACE_REPO_CPATHS="$(nyia_workspace_member_cpaths)")
+        nyia_ws_consolidated_env_args
         docker_env_args+=(-e NYIA_WORKSPACE_ROOT_IS_GIT="${WORKSPACE_ROOT_IS_GIT:-false}")
     fi
 
@@ -4398,7 +4549,12 @@ run_docker_container() {
     
     # Get volume arguments (workspace mode or standard exclusions)
     if declare -f get_workspace_volume_args >/dev/null 2>&1; then
-        get_workspace_volume_args "$project_path" "$container_path"
+        # Plan 373: a refused scan (planted control-path symlink, unsafe root name) aborts the launch.
+        if ! get_workspace_volume_args "$project_path" "$container_path"; then
+            print_error "Refusing to launch: the project mounts could not be built safely (see above)"
+            cleanup_env_file
+            return 1
+        fi
         if [[ "$WORKSPACE_MODE" == "true" ]]; then
             print_verbose "Using workspace mode volume mounting"
         else
@@ -4411,12 +4567,26 @@ run_docker_container() {
             done
         fi
     elif declare -f create_volume_args >/dev/null 2>&1; then
-        create_volume_args "$project_path" "$container_path"
+        if ! create_volume_args "$project_path" "$container_path"; then
+            print_error "Refusing to launch: the project mounts could not be built safely (see above)"
+            cleanup_env_file
+            return 1
+        fi
         print_verbose "Using mount exclusions system (legacy path)"
         print_verbose "VOLUME_ARGS has ${#VOLUME_ARGS[@]} elements"
     else
-        VOLUME_ARGS=("-v" "$project_path:$container_path:rw")
-        print_verbose "Using direct mount (exclusions not available)"
+        # Plan 373 R12: no exclusion lib = no protected mount. Never fall back to a bare
+        # `-v project:rw` (every secret and control file would be mounted as is).
+        print_error "Refusing to launch: the mount exclusion library is not loaded (lib/mount-exclusions.sh)"
+        cleanup_env_file
+        return 1
+    fi
+
+    # Plan 375 R4: .git, its config and hooks read-only in the box, wherever a mount shows them.
+    if ! nyia_git_protect_mounts; then
+        print_error "Refusing to launch: the .git mounts could not be built safely (see above)"
+        cleanup_env_file
+        return 1
     fi
 
     # Layer the protected shallow .git over the project's .git when a history
@@ -4426,15 +4596,9 @@ run_docker_container() {
         return 1
     fi
 
-    # Isolate node_modules from host with tmpfs (writable by any user, container-only)
-    # Prevents cross-platform native binary conflicts (linux/amd64 vs host arch)
-    # tmpfs mode 1777 ensures node user (uid 1000) can write without ownership issues
-    # Must appear AFTER create_volume_args/get_workspace_volume_args so the
-    # tmpfs shadows the host mount (later mount wins in Docker)
-    if [[ "${FLAVOR:-}" == "node" ]]; then
-        VOLUME_ARGS+=("--mount" "type=tmpfs,destination=$container_path/node_modules,tmpfs-mode=1777")
-        print_verbose "Isolating node_modules with tmpfs mount (flavor: ${FLAVOR})"
-    fi
+    # Isolate node_modules from host with tmpfs (node flavor). Must appear AFTER
+    # create_volume_args/get_workspace_volume_args: it replaces their mount there.
+    isolate_node_modules_tmpfs "$container_path"
 
     print_verbose "Starting Docker container"
     print_verbose "Docker env args: ${docker_env_args[@]}"
@@ -4497,9 +4661,10 @@ run_docker_container() {
 
     # Allow bubblewrap sandbox to create user namespaces inside the container.
     # Codex uses bwrap for sandboxed command execution — it calls clone(CLONE_NEWUSER)
-    # which Docker's default seccomp profile blocks.
+    # which Docker's default seccomp profile blocks. Full mode (--yolo) does not use bwrap,
+    # so it keeps Docker's filter (Plan 400, measured on codex 0.166.0).
     local sandbox_security_args=()
-    if [[ "$assistant_cli" == "codex" ]]; then
+    if codex_session_needs_relaxed_seccomp "$assistant_cli" "${NYIA_COMMAND_MODE:-safe}"; then
         sandbox_security_args=(--security-opt seccomp=unconfined)
         print_verbose "Relaxed seccomp for codex bubblewrap sandbox"
     fi
@@ -4511,10 +4676,114 @@ run_docker_container() {
     # rejects NYIA_*), so it stays unreachable by untrusted repos even on the overlay image.
     [[ -n "${NYIA_E2E_EXEC:-}" ]] && docker_env_args+=(-e NYIA_E2E_EXEC="$NYIA_E2E_EXEC")
 
+    # Plan 313a: headless mesh reviewer — forward the worker flag + bounds on the NORMAL launch path so
+    # unified-entrypoint.sh branches into mesh_inbox_worker_loop instead of the interactive session. nyia's
+    # OWN fixed control vars (gated on the human-typed --mesh-worker; numeric-validated at parse), never
+    # the untrusted creds/env passthrough.
     # Only allocate a TTY when one actually exists — a non-interactive harness / CI has none, and
     # `docker run -t` there fails with "the input device is not a TTY". Interactive use still gets -it.
     local tty_args=(-i)
     [[ -t 0 && -t 1 ]] && tty_args=(-it)
+
+    # Plan 313f R8: --reviewer OWNS enablement. The single variable NYIA_MESH_ENABLED=1 reaches the
+    # principal AND every peer it launches — resolved host-side (the launcher sets it in this process'
+    # environment), never read from the project mount. 313b/313c key their behaviour on it.
+    [[ "${NYIA_MESH_ENABLED:-}" == "1" ]] && docker_env_args+=(-e NYIA_MESH_ENABLED=1)
+    # The reviewers that ACTUALLY came up, for the session's nyia-mesh MCP door (mesh-mcp-config.sh): it may
+    # only address a peer named here. Set by launch_mesh_reviewers from the launcher's own registry —
+    # host memory, never the mount — and shape-checked before it reaches the argv.
+    if [[ "${NYIA_MESH_ENABLED:-}" == "1" && "${NYIA_MESH_REVIEWERS:-}" =~ ^[a-z][a-z0-9-]*(\ [a-z][a-z0-9-]*)*$ ]]; then
+        docker_env_args+=(-e NYIA_MESH_REVIEWERS="$NYIA_MESH_REVIEWERS")
+    fi
+    # Plan 315: set by launch_mesh_reviewers only once the sentinel answered READY on its own pipe.
+    [[ "${NYIA_MESH_ENABLED:-}" == "1" && "${NYIA_MESH_PLAN_SENTINEL:-}" == "1" ]] && docker_env_args+=(-e NYIA_MESH_PLAN_SENTINEL=1)
+
+    # Plan 393 R9: the image that really runs (after the pull, egress and fallback selection). Checked
+    # before the mesh block, so a refused reviewer launch never mints a signing key or opens its fd.
+    if ! nyia_image_session_capability "$full_image_name" "$NYIA_SESSION_CONFIG_REQUIRED"; then
+        cleanup_env_file
+        return 1
+    fi
+
+    local _mesh_stdin_fd=""
+    if [[ "${MESH_WORKER:-false}" == "true" ]]; then
+        # Build identity (A3): a worker whose image carries other mesh code than this host would sign
+        # and file reviews in a format the host may not read. Refused here, before a key exists; an
+        # attached reviewer's refusal reaches the human through the launcher's "did not come up" report.
+        _mesh_worker_image_identity_check "$full_image_name" "$assistant_cli" || return $?
+        docker_env_args+=(-e NYIA_MESH_WORKER=1)
+        [[ -n "${MESH_MAX_TASKS:-}" ]]   && docker_env_args+=(-e MESH_MAX_TASKS="${MESH_MAX_TASKS}")
+        [[ -n "${MESH_MAX_MINUTES:-}" ]] && docker_env_args+=(-e MESH_MAX_MINUTES="${MESH_MAX_MINUTES}")
+        # The idle bound, when the launcher (or the human) set one. Digits only; the worker clamps it
+        # to its own ceiling, so this can lengthen the wait up to that ceiling and no further.
+        [[ "${MESH_IDLE_SECONDS:-}" =~ ^[0-9]{1,5}$ ]] && docker_env_args+=(-e MESH_IDLE_SECONDS="${MESH_IDLE_SECONDS}")
+        # Plan 381: an attached reviewer starts a new bounded run whenever one ends cleanly, so it lives as
+        # long as the session; the launcher's teardown stops it. A hand-launched worker keeps one run.
+        _mesh_worker_is_attached_peer && docker_env_args+=(-e NYIA_MESH_ATTACHED=1)
+
+        # Mechanism #7's KEY CHANNEL (Plan 313f R10; 313f/decisions.md
+        # D-20261005-KEY-CROSSES-ON-STDIN). The per-run signing key crosses into the container on its
+        # STDIN, because that is the only channel that works: measured on the VM, an env var is
+        # recoverable by any child via /proc/$PPID/environ, a bind mount is readable by every peer, a
+        # fresh tmpfs is empty, and a docker secret needs Swarm. Only the FLAG travels in the
+        # environment; the key itself never does.
+        #
+        # The key is produced by `printf` inside a process substitution — a bash BUILTIN, so the
+        # subshell never execs and there is no argv for anyone to read. Verified by scanning every
+        # readable /proc/*/cmdline and /proc/*/environ while the descriptor was open: zero hits.
+        local _mesh_key _mesh_run_id
+        if _mesh_key=$(_nyia_mesh_generate_run_key); then
+            exec {_mesh_stdin_fd}< <(printf '%s\n' "$_mesh_key")
+            # RECORD THE KEY SO A VERIFIER CAN EXIST (Plan 313f R10 + lib/mesh.sh keystore).
+            #
+            # Dropping our only copy here — which is what this did at first — made the signature
+            # WRITE-ONLY: the container that signed was the only process that could ever verify, so a
+            # human reading the artifact had no way to confirm provenance, which is the entire claim
+            # mechanism #7 makes. The key goes to a 0600 file in a 0700 directory under
+            # $XDG_RUNTIME_DIR (or TMPDIR), deliberately NOT on the project mount — that is the
+            # untrusted surface every peer shares, and a key there is a key for everyone.
+            _mesh_run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+            # mesh.sh is not part of the normal launch path, so load it here — both layouts, matching
+            # the convention used for input-validation.sh and migration-compat.sh above.
+            if ! declare -f mesh_keystore_put >/dev/null 2>&1; then
+                # shellcheck disable=SC1090
+                source "$script_dir/../lib/mesh.sh" 2>/dev/null \
+                    || source "$HOME/.local/lib/nyiakeeper/mesh.sh" 2>/dev/null || true
+            fi
+            if declare -f mesh_keystore_put >/dev/null 2>&1 \
+               && mesh_keystore_put "$_mesh_run_id" "$assistant_cli" "$_mesh_key"; then
+                docker_env_args+=(-e NYIA_MESH_RUN_ID="$_mesh_run_id")
+            else
+                _mesh_worker_key_failure "could not record the verification key — reviews would be signed but UNVERIFIABLE" \
+                    || { exec {_mesh_stdin_fd}<&-; return 1; }
+            fi
+            _mesh_key=""                       # now drop our in-memory copy
+            docker_env_args+=(-e NYIA_MESH_EXPECT_KEY=1)
+            # Never -t here: a TTY would swallow the piped key, and a headless worker has no use for one.
+            tty_args=(-i)
+        else
+            _mesh_worker_key_failure "could not generate a run key — the worker would run UNSIGNED" || return 1
+        fi
+        # Reaches mesh.sh in the container, which then refuses to publish a round it could not sign.
+        [[ "${NYIA_MESH_REQUIRE_PROVENANCE:-}" == "1" ]] && docker_env_args+=(-e NYIA_MESH_REQUIRE_PROVENANCE=1)
+    fi
+
+    # (tty_args is declared above the mesh block, which may force -i for the key channel.)
+
+    # Plan 369a: the split spool. Only when --reviewer provisioned it (host env, never the mount): this
+    # container's role mounts, then a backstop over EVERY mount source of this launch.
+    local -a _spool_args=()
+    if [[ "${NYIA_MESH_ENABLED:-}" == "1" && -n "${NYIA_MESH_SPOOL_ROOT:-}" ]]; then
+        _mesh_spool_role_args _spool_args "$assistant_cli" || return 1
+        reviewer_spool_argv_backstop "$NYIA_MESH_SPOOL_ROOT" "${VOLUME_ARGS[@]}" -v "$project_data_dir:/data:rw" \
+            -v "$global_config_dir:/nyia-global:rw" "${credential_mounts[@]}" "${_spool_args[@]}" || return 1
+    fi
+
+    # Plan 373 R3-MF1: Docker resolves each bind source now; re-check them all (fail closed).
+    if ! nyia_recheck_mount_sources "$project_data_dir" "$global_config_dir"; then
+        cleanup_env_file
+        return 1
+    fi
 
     local _drc=0                     # Plan 337: capture the container rc; post-session work must still run
     docker run "${tty_args[@]}" --rm \
@@ -4530,9 +4799,10 @@ run_docker_container() {
         -v "$global_config_dir":/home/node/.${assistant_cli}:rw \
         -v "$global_config_dir":/home/node/.config/${assistant_cli}:rw \
         "${credential_mounts[@]}" \
+        "${_spool_args[@]}" \
         "${docker_env_args[@]}" \
         --name "$container_name" \
-        "$full_image_name" "${final_args[@]}" || _drc=$?
+        "$full_image_name" "${final_args[@]}" <&"${_mesh_stdin_fd:-0}" || _drc=$?
 
     # Cleanup + inventory regen immediately after Docker run, whatever the rc (Plan 337)
     finish_container_session "$project_path" "$_drc"
@@ -4640,6 +4910,7 @@ login_assistant() {
     if ! global_config_dir="$(resolve_assistant_auth_dir "$nyia_home" "$assistant_cli" "$active_profile")"; then
         return 1
     fi
+    nyia_assistant_hook_gate_shared "$assistant_cli" "$global_config_dir" || return 1
     # Show which profile/account this login targets (Plan 289; silent for default).
     print_active_profile_banner "$nyia_home" "$active_profile" || true
     mkdir -p "$global_config_dir"
@@ -4666,12 +4937,9 @@ login_assistant() {
         source "$provider_hooks_file"
     fi
 
-    # Check if already authenticated (unless --force used). Gemini login is an
-    # active auth refresh path, so existing files are reported but not trusted.
+    # Check if already authenticated (unless --force used).
     if [[ "${FORCE_LOGIN:-false}" != "true" ]]; then
-        if [[ "$assistant_cli" == "gemini" ]]; then
-            print_gemini_unverified_credentials_message "$global_config_dir"
-        elif [[ "$assistant_cli" == "claude" ]] && \
+        if [[ "$assistant_cli" == "claude" ]] && \
              check_credentials "$assistant_cli" "$global_config_dir" "$config_dir_name" "$API_KEY_ENV"; then
             # Plan 274: file presence is not proof of valid auth. Report the files
             # as found-but-unverified and steer 401 users to forced reauth instead
@@ -4705,11 +4973,7 @@ login_assistant() {
         fi
     else
         print_info "🔄 Force login requested - proceeding with re-authentication"
-        if [[ "$assistant_cli" == "gemini" ]]; then
-            if ! prepare_gemini_force_login_backup "$global_config_dir"; then
-                return 1
-            fi
-        elif [[ "$assistant_cli" == "claude" ]]; then
+        if [[ "$assistant_cli" == "claude" ]]; then
             if ! prepare_claude_force_login_backup "$global_config_dir"; then
                 return 1
             fi
@@ -4717,7 +4981,7 @@ login_assistant() {
     fi
 
     # If credentials were missing (not force mode), show login start message
-    if [[ "${FORCE_LOGIN:-false}" != "true" && "$assistant_cli" != "gemini" ]]; then
+    if [[ "${FORCE_LOGIN:-false}" != "true" ]]; then
         print_credential_failure_message "$assistant_cli" "login"
     fi
 
@@ -4860,11 +5124,10 @@ login_assistant() {
         -v "$global_config_dir":/home/node/.${assistant_cli}:rw
         -v "$global_config_dir":/home/node/.config/${assistant_cli}:rw
         -e NYIA_ASSISTANT_CLI="$assistant_cli"
-        -e NYIA_CONTEXT_DIR="$config_dir_name"
     )
 
-    # NYIA_OPERATION_TYPE=auth: the hooks run inside the login container too. Gemini (Plan 275)
-    # skips project work under it; Plan 340 makes it universal so opencode skips Ollama auto-setup
+    # NYIA_OPERATION_TYPE=auth: the hooks run inside the login container too.
+    # Plan 340 makes it universal so opencode skips Ollama auto-setup
     # (which would otherwise regenerate the persisted config.json during a mere --login).
     docker_opts+=(-e NYIA_OPERATION_TYPE=auth)
 
@@ -5024,16 +5287,6 @@ verify_credential_persistence() {
                 return 1
             fi
             ;;
-        gemini)
-            # Check for Gemini OAuth file
-            if [[ -f "$global_config_dir/oauth_creds.json" ]]; then
-                print_success "✅ Gemini credentials saved to: $global_config_dir"
-                return 0
-            else
-                print_verbose "Gemini OAuth file not found (may be using API key instead)"
-                return 0
-            fi
-            ;;
         codex|opencode)
             # These handle their own persistence
             print_verbose "Credential persistence handled internally by $assistant_cli"
@@ -5133,7 +5386,7 @@ select_docker_image() {
         if [[ -n "$docker_image" ]]; then
             # Validate custom image name for security
             if ! validate_image_name "$docker_image"; then
-                print_error "Invalid Docker image specification"
+                print_error "Invalid Docker image specification" >&2
                 return 1
             fi
             print_status "Image selection: Using specified image: $selected_image" >&2
@@ -5150,7 +5403,7 @@ select_docker_image() {
         echo "$selected_image"
         return 0
     else
-        print_error "Failed to resolve image with flavor support"
+        print_error "Failed to resolve image with flavor support" >&2
         return 1
     fi
 }
@@ -5259,22 +5512,12 @@ run_assistant() {
         propagate_team_agents "$assistant_cli" "$team_dir" "$nyiakeeper_home"
     fi
 
-    # Propagate project-shared skills and agents to assistant project dir
-    propagate_shared_skills "$assistant_cli" "$project_path"
-    propagate_shared_agents "$assistant_cli" "$project_path"
+    # Plan 393: project-shared skills and agents are staged per session INSIDE the container
+    # (docker/shared/session-stage.sh); nothing is copied into the project's .<cli>/ any more.
 
-    # Get prompt filename for this assistant
-    local prompt_filename=$(get_prompt_filename "$assistant_cli")
-
-    # Check git exclusions on first run
-    check_git_exclusions "$project_path" "$prompt_filename"
-    
-    # MIGRATION-COMPAT: repair stale legacy root prompt symlinks (e.g.
-    # OPENCODE.md -> .nyarlathotia/...) before generating prompts, so RAG
-    # indexing inside the container never sees a broken legacy symlink.
-    if declare -f repair_legacy_prompt_symlinks &>/dev/null; then
-        repair_legacy_prompt_symlinks "$project_path"
-    fi
+    # Plan 392: no root prompt link, so no prompt exclude rule; old rules pruned (R5d). Old root links
+    # (incl. .nyarlathotia ones) are removed in the container, never here (R1, R5).
+    nyia_launch_prune_md_exclusion "$project_path"
 
     # Generate assistant prompts before container start
     if ! generate_assistant_prompts "$assistant_name" "$assistant_cli" "$project_path"; then
@@ -5315,12 +5558,6 @@ run_assistant() {
         else
             # Other assistants: show error message and exit
             case "$assistant_cli" in
-                gemini)
-                    print_warning "Gemini authentication required. Choose one method:"
-                    print_warning "1. Run 'nyia-gemini --shell' for interactive OAuth authentication"
-                    print_warning "2. Set GEMINI_API_KEY environment variable"
-                    print_warning "3. For Vertex AI: Set GOOGLE_CLOUD_PROJECT + GOOGLE_APPLICATION_CREDENTIALS"
-                    ;;
                 codex)
                     print_warning "No credentials found for $assistant_name"
                     print_warning "Set OPENAI_API_KEY or run 'nyia-$assistant_name --login' to authenticate"
@@ -5426,8 +5663,26 @@ run_assistant() {
         print_success "Image found: $full_image_name"
     fi
 
-    # Generate container name
-    local container_name=$(generate_container_name "$assistant_name" "$project_path")
+    # Generate container name. Plan 313f: the --reviewer launcher pins each PEER's name through a
+    # host-only env override so its teardown stops exactly the names it chose. Validated to the same
+    # shape generate_container_name produces; anything else is ignored, never trusted.
+    local container_name
+    if [[ -n "${NYIA_CONTAINER_NAME_OVERRIDE:-}" && "${NYIA_CONTAINER_NAME_OVERRIDE}" =~ ^nyiakeeper-[a-z0-9._-]{1,120}$ ]]; then
+        container_name="$NYIA_CONTAINER_NAME_OVERRIDE"
+    elif [[ "${NYIA_MESH_PEER:-}" == "1" ]]; then
+        # A peer whose pinned name is unusable must not run under a name its launcher cannot stop.
+        print_error "reviewer peer: the container name override is missing or malformed — refusing to start unnamed"
+        exit 1
+    else
+        container_name=$(generate_container_name "$assistant_name" "$project_path")
+    fi
+    # --reviewer only makes sense with an interactive principal (code review SF-2): a prompt run ends
+    # the moment the prompt completes (tearing the peers down mid-review) and a debug shell / MCP auth
+    # has no review to serve. Refuse loudly rather than silently ignoring the flag.
+    if [[ -n "${MESH_REVIEWERS:-}" ]] && { [[ -n "$prompt" ]] || [[ "$shell_mode" == "true" ]] || [[ "${MCP_AUTH_MODE:-false}" == "true" ]]; }; then
+        print_error "--reviewer needs an interactive session: drop the prompt / --shell / --mcp-auth, or launch the reviewer by hand with nyia-<cli> --mesh-worker"
+        exit 1
+    fi
 
     # Show execution context
     local current_branch=$(get_current_branch "$project_path")
@@ -5438,8 +5693,14 @@ run_assistant() {
     print_status "Assistant config: $global_config_dir"
     print_status "Running as user: $(id -u):$(id -g) (mapped to node in container)"
 
-    # Handle branch creation/switching before running container
-    if [[ "$shell_mode" != "true" ]]; then
+    # Handle branch creation/switching before running container.
+    # OWNER-3 (Plan 375): a repo Nyia will not run git in skips this; the launch gate warned.
+    # In workspace mode such a root already reads as not-a-repo (WORKSPACE_ROOT_IS_GIT).
+    local _nyia_skip_branches=false
+    if [[ "$WORKSPACE_MODE" != "true" ]] && nyia_host_git_skipped "$project_path"; then
+        _nyia_skip_branches=true
+    fi
+    if [[ "$shell_mode" != "true" && "$_nyia_skip_branches" != "true" ]]; then
 
         # Resolve workspace sync config: workspace.conf directive > global config > default (false)
         local _ws_sync_enabled="false"
@@ -5458,7 +5719,7 @@ run_assistant() {
             # Check if the target work branch exists BEFORE branch operations
             local target_branch="${work_branch:-}"
             if [[ -n "$target_branch" ]]; then
-                if git -C "$project_path" branch --list "$target_branch" 2>/dev/null | grep -q .; then
+                if nyia_host_git "$project_path" branch --list "$target_branch" 2>/dev/null | grep -q .; then
                     export MAIN_BRANCH_PRE_EXISTED=true
                 else
                     export MAIN_BRANCH_PRE_EXISTED=false
@@ -5568,6 +5829,8 @@ run_assistant() {
 
                 # RO repos: skip entirely — read-only, no branch checks needed
                 [[ "$mode" == "ro" ]] && continue
+                # OWNER-3 (Plan 375): the launch gate warned about this repo.
+                if nyia_host_git_skipped "$repo"; then continue; fi
 
                 # Get branch (git guaranteed by verify_workspace_repos)
                 local branch
@@ -5621,8 +5884,11 @@ run_assistant() {
     if [[ "${MCP_AUTH_MODE:-false}" == "true" ]]; then
         # Plan 358: OAuth an MCP server. The platform/assistant gate already ran in the launcher before
         # any container work, so reaching here means it is supported.
+        # The name reaches bash -c below: checked again here, not only in the early gate.
+        nyia_mcp_auth_name_is_valid "${MCP_AUTH_NAME:-}" || return 1
         print_status "Authenticating an OAuth MCP server..."
-        print_status "An authorization URL will be printed — open it in your own browser."
+        nyia_mcp_auth_config_preflight "$project_path" "${MCP_AUTH_NAME:-}" "$global_config_dir"
+        nyia_mcp_auth_print_reauth_hint "${MCP_AUTH_NAME:-}"
         run_debug_shell "$full_image_name" "$project_path" "$project_data_dir" "$global_config_dir" \
             "$container_name" "$config_dir_name" "$assistant_cli" \
             "opencode mcp auth ${MCP_AUTH_NAME:-}"
@@ -5637,14 +5903,124 @@ run_assistant() {
         # Interactive mode (no prompt provided)
         print_status "Starting interactive session..."
         print_status "🎯 ${assistant_name} auth & theme saved globally (setup once, use everywhere!)"
-        
-        run_docker_container "$full_image_name" "$project_path" "$project_data_dir" "$global_config_dir" "$container_name" "$base_branch" "$config_dir_name" "$context_dir_name" "$assistant_cli" "bash"
+
+        # Plan 313f: --reviewer launches the peers FIRST (after the branch logic above, so they land on
+        # the same work branch), gates on their readiness, then hands the principal the TTY. The peers
+        # are torn down when this session ends (cleanup_env_file chains reviewer_teardown).
+        if [[ -n "${MESH_REVIEWERS:-}" ]]; then
+            # Plan 400: before the peers start, so a "no" does not throw them away.
+            nyia_assistant_hook_gate "$assistant_cli" "$global_config_dir" "$project_path" || exit 1
+            launch_mesh_reviewers "$assistant_cli" "$project_path" "$full_image_name" || exit $?
+            export NYIA_MESH_ENABLED=1
+        fi
+        # Capture the principal's rc and RETURN it (code review MF-2: a bare `[[ … ]] && teardown` as
+        # the last statement made every plain session exit 1 under set -e — the principal's rc wins).
+        local _principal_rc=0
+        run_docker_container "$full_image_name" "$project_path" "$project_data_dir" "$global_config_dir" "$container_name" "$base_branch" "$config_dir_name" "$context_dir_name" "$assistant_cli" "bash" || _principal_rc=$?
+        if [[ -n "${MESH_REVIEWERS:-}" ]] && declare -f reviewer_teardown >/dev/null 2>&1; then reviewer_teardown; fi
+        return "$_principal_rc"
     else
         # Direct prompt mode
         print_status "Running prompt: $prompt"
         
         run_docker_container "$full_image_name" "$project_path" "$project_data_dir" "$global_config_dir" "$container_name" "$base_branch" "$config_dir_name" "$context_dir_name" "$assistant_cli" "$assistant_cli" "$prompt"
     fi
+}
+
+# A --mesh-worker that cannot sign, or whose signature nobody could verify (code review 2026-10-10,
+# F7). Launched by hand it still runs and says so. Attached by --reviewer, the launcher has set
+# NYIA_MESH_REQUIRE_PROVENANCE=1 in this process' environment and the launch is refused: the human
+# asked for a review they can verify, and a reviewer that quietly runs unsigned is not that.
+# $1 = what failed. rc 0 = carry on (warned), rc 1 = refuse.
+_mesh_worker_key_failure() {
+    local what="$1"
+    if [[ "${NYIA_MESH_REQUIRE_PROVENANCE:-}" == "1" ]]; then
+        print_error "mesh worker: $what. Refusing to start: a reviewer attached with --reviewer must sign its reviews"
+        return 1
+    fi
+    print_warning "mesh worker: $what"
+    return 0
+}
+
+# Loads the host-only launcher library (both layouts) and runs its build-identity check for a
+# --mesh-worker image. $1 image, $2 assistant CLI.
+_mesh_worker_image_identity_check() {
+    local image="$1" assistant_cli="$2" lib
+    lib="$script_dir/../lib/reviewer-launcher.sh"
+    [[ -f "$lib" ]] || lib="$HOME/.local/lib/nyiakeeper/reviewer-launcher.sh"
+    [[ -f "$lib" ]] || { print_error "mesh worker: reviewer launcher library not found (needed for the build identity check)"; return 1; }
+    # shellcheck disable=SC1090
+    source "$lib" || return 1
+    reviewer_image_identity_check "$image" "reviewer ($assistant_cli)"
+}
+
+# Plan 313f: resolve + launch the --reviewer peers. Thin glue over lib/reviewer-launcher.sh (host-only,
+# both layouts). Refuses nonsensical combinations before anything starts.
+# $1 principal CLI, $2 project path, $3 the principal's resolved image.
+# Plan 369a: the role mounts of THIS container into <array name>: a --mesh-worker is the reviewer
+# <assistant>, anything else is the session (it reads every attached reviewer's reviews).
+_mesh_spool_role_args() {   # <array name> <assistant CLI>
+    local -n _out="$1"; local a="$2"
+    declare -f reviewer_spool_mount_args >/dev/null 2>&1 || {
+        local lib="$script_dir/../lib/reviewer-spool.sh"
+        [[ -f "$lib" ]] || lib="$HOME/.local/lib/nyiakeeper/reviewer-spool.sh"
+        # shellcheck disable=SC1090
+        source "$lib" 2>/dev/null || { print_error "mesh: reviewer-spool.sh not found"; return 1; }
+    }
+    if [[ "${MESH_WORKER:-false}" == "true" ]]; then
+        mapfile -t _out < <(reviewer_spool_mount_args "$NYIA_MESH_SPOOL_ROOT" reviewer "$a" "$a")
+    else
+        # shellcheck disable=SC2086
+        mapfile -t _out < <(reviewer_spool_mount_args "$NYIA_MESH_SPOOL_ROOT" session "" ${NYIA_MESH_REVIEWERS:-})
+    fi
+    (( ${#_out[@]} > 0 )) || { print_error "mesh: no spool mounts for this container - refusing"; return 1; }
+}
+
+launch_mesh_reviewers() {
+    local principal="$1" project="$2" image="$3" lib set
+    if [[ "${MESH_WORKER:-false}" == "true" ]]; then
+        print_error "--reviewer cannot be combined with --mesh-worker (a worker does not own peers)"; return 1
+    fi
+    # Never let a value already exported in the user's shell reach the peers or the session: this
+    # variable means "peers the launcher saw come up" and only the launcher may say so (review r2).
+    unset NYIA_MESH_REVIEWERS NYIA_MESH_PLAN_SENTINEL
+    lib="$script_dir/../lib/reviewer-launcher.sh"
+    [[ -f "$lib" ]] || lib="$HOME/.local/lib/nyiakeeper/reviewer-launcher.sh"
+    [[ -f "$lib" ]] || { print_error "reviewer launcher library not found"; return 1; }
+    # shellcheck disable=SC1090
+    source "$lib" || return 1
+    # shellcheck disable=SC2086
+    set=$(reviewer_validate_set "$principal" ${MESH_REVIEWERS}) || return 1
+    # The image passed is the PRINCIPAL's only when the human chose one (--image); a registry default
+    # resolves per peer inside the sibling wrapper.
+    local chosen=""; [[ -n "${DOCKER_IMAGE:-}" ]] && chosen="$image"
+    # An image/flavor given for a reviewer that is not in the validated set is a typo, not a no-op.
+    local _pair
+    for _pair in ${MESH_REVIEWER_IMAGES:-} ${MESH_REVIEWER_FLAVORS:-}; do
+        [[ " $set " == *" ${_pair%%=*} "* ]] \
+            || { print_error "--reviewer-image/--reviewer-flavor given for '${_pair%%=*}', which is not a launched reviewer"; return 1; }
+    done
+    # Autoreview ALWAYS comes with the plan sentinel (user decision 2026-10-09: "autoreview comes with
+    # the Shieldstral sentinel, period"). Checked BEFORE any reviewer is started: a missing image must
+    # cost the human one clear message, not a reviewer launched and torn down again.
+    reviewer_sentinel_preflight || return $?
+    # Build identity (A3): the session's image must carry the mesh code this host runs. Checked before
+    # any reviewer starts; each reviewer's wrapper checks its own image the same way (worker path).
+    reviewer_image_identity_check "$image" "session ($principal)" || return $?
+    # shellcheck disable=SC2086
+    REVIEWER_IMAGE_OVERRIDES="${MESH_REVIEWER_IMAGES:-}" REVIEWER_FLAVOR_OVERRIDES="${MESH_REVIEWER_FLAVORS:-}" \
+        reviewer_launch_peers "$principal" "$project" "$chosen" "$script_dir" "${MESH_MAX_MINUTES:-}" \
+        "${MESH_REVIEWER_STRICT:-false}" $set || return $?
+    # Exported AFTER the peers are launched (they must not inherit it) and from the launcher's own
+    # list of peers that came up: this is what the session may address with /nyia-plan-review request.
+    export NYIA_MESH_REVIEWERS="${_RV_STARTED[*]}"
+    print_info "💡 In the session: /nyia-plan-review request <plan-number>  asks ${NYIA_MESH_REVIEWERS// /, } to review that plan"
+    # Plan 315: the plan sentinel — with EVERY --reviewer session; there is no flag for it and no way
+    # to skip it. Started AFTER the reviewers (they must not inherit the variable
+    # below) and strict: no sentinel => no session.
+    reviewer_launch_sentinel "$project" "$principal" "${_RV_STARTED[@]}" || return $?
+    export NYIA_MESH_PLAN_SENTINEL=1
+    print_info "💡 Every plan sent for review is scored first by the local plan sentinel; a blocked plan never reaches a reviewer"
 }
 
 # === INTELLIGENT BRANCH MANAGEMENT ===
@@ -5665,7 +6041,12 @@ get_protected_branches() {
     local config_value
     for conf_file in "$global_conf" "$project_conf"; do
         if [[ -f "$conf_file" ]]; then
-            config_value=$(grep -E '^NYIA_PROTECTED_BRANCHES=' "$conf_file" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | sed 's/#.*//')
+            # Plan 376 R2: the project's file is container-writable, so it is read no-follow.
+            local _pb_text=""
+            if [[ "$conf_file" == "$project_conf" ]]; then _pb_text="$(nyia_safe_read_project_conf "$conf_file")" || _pb_text=""
+            else _pb_text="$(cat -- "$conf_file" 2>/dev/null)" || _pb_text=""
+            fi
+            config_value=$(grep -E '^NYIA_PROTECTED_BRANCHES=' <<<"$_pb_text" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | sed 's/#.*//')
             if [[ -n "$config_value" ]]; then
                 IFS=',' read -ra extra_branches <<< "$config_value"
                 # Trim whitespace from each branch name
@@ -5679,7 +6060,7 @@ get_protected_branches() {
 
     # 3. Dynamic: git default branch
     local default_branch
-    default_branch=$(git -C "$project_path" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')
+    default_branch=$(nyia_host_git "$project_path" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')
     [[ -n "$default_branch" ]] && protected_branches+=("$default_branch")
 
     # 4. Dynamic: GitHub API protected branches (if gh available)
@@ -5715,8 +6096,8 @@ resolve_branch_on_protected() {
 switch_to_branch() {
     local branch_name="$1"
     local project_path="$2"
-    if ! git -C "$project_path" checkout -b "$branch_name" 2>/dev/null; then
-        if ! git -C "$project_path" checkout "$branch_name" 2>/dev/null; then
+    if ! nyia_host_git "$project_path" checkout -b "$branch_name" 2>/dev/null; then
+        if ! nyia_host_git "$project_path" checkout "$branch_name" 2>/dev/null; then
             return 1
         fi
     fi
@@ -5770,7 +6151,7 @@ validate_work_branch() {
     local project_path="${2:-$(pwd)}"
     
     # Validate input format first
-    if ! validate_branch_name "$branch_name" 2>/dev/null; then
+    if ! validate_branch_name "$branch_name" >/dev/null 2>&1; then
         print_error "Invalid work branch name format: '$branch_name'"
         print_info "Work branch names can only contain: a-z A-Z 0-9 . / _ -"
         return 1
@@ -5802,14 +6183,14 @@ check_branch_existence() {
     cd "$project_path" || return 3
 
     # Check local branches FIRST (no network needed)
-    if git branch | grep -q "^[* ] $branch_name$"; then
+    if nyia_host_git "$PWD" branch | grep -q "^[* ] $branch_name$"; then
         echo "local"
         return 0
     fi
 
-    # Only fetch from remote if not found locally
-    # This avoids SSH prompts for local-only branches
-    git fetch --quiet 2>/dev/null || true
+    # Plan 375 OWNER-4: no host fetch. A fetch against a named remote runs the program in
+    # remote.<name>.uploadpack, which the container can write; -c cannot blank it (git takes the
+    # repo's value first, reproduced). The remote-tracking refs already present decide.
 
     # Check remote branches - handle both "origin/branch" and "branch" formats
     local clean_branch="$branch_name"
@@ -5818,7 +6199,7 @@ check_branch_existence() {
     fi
 
     # Look for the branch on any remote
-    if git branch -r | grep -qE "(^|\s+)[^/]+/$clean_branch$"; then
+    if nyia_host_git "$PWD" branch -r | grep -qE "(^|\s+)[^/]+/$clean_branch$"; then
         echo "remote"
         return 0
     fi
@@ -5862,7 +6243,7 @@ create_or_switch_work_branch() {
             else
                 print_info "🔄 USING existing local branch: $work_branch"
             fi
-            git checkout "$work_branch" || {
+            nyia_host_git "$PWD" checkout "$work_branch" || {
                 print_error "Failed to switch to existing branch: $work_branch"
                 return 1
             }
@@ -5879,9 +6260,9 @@ create_or_switch_work_branch() {
             [[ "$work_branch" =~ ^origin/ ]] && clean_branch="${work_branch#origin/}"
 
             # Find the actual remote reference
-            local remote_ref=$(git branch -r | grep -E "(^|\s+)[^/]+/$clean_branch$" | head -1 | sed 's/^[[:space:]]*//')
+            local remote_ref=$(nyia_host_git "$PWD" branch -r | grep -E "(^|\s+)[^/]+/$clean_branch$" | head -1 | sed 's/^[[:space:]]*//')
 
-            git checkout -b "$clean_branch" "$remote_ref" || {
+            nyia_host_git "$PWD" checkout -b "$clean_branch" "$remote_ref" || {
                 print_error "Failed to checkout remote branch: $remote_ref"
                 return 1
             }
@@ -5892,7 +6273,7 @@ create_or_switch_work_branch() {
             if [[ "$create_mode" == "true" ]]; then
                 # Create mode: create the branch from base_branch
                 print_info "🆕 Creating new branch: $work_branch from $base_branch"
-                git checkout -b "$work_branch" "$base_branch" || {
+                nyia_host_git "$PWD" checkout -b "$work_branch" "$base_branch" || {
                     print_error "Failed to create branch: $work_branch from $base_branch"
                     return 1
                 }
@@ -5902,10 +6283,10 @@ create_or_switch_work_branch() {
                 print_error "❌ Branch '$work_branch' does not exist locally or on remote"
                 echo ""
                 print_info "📍 Available local branches:"
-                git branch | sed 's/^[* ]*/    /' | head -10
+                nyia_host_git "$PWD" branch | sed 's/^[* ]*/    /' | head -10
                 echo ""
                 print_info "🌐 Available remote branches:"
-                git branch -r | sed 's/^[[:space:]]*/    /' | head -10
+                nyia_host_git "$PWD" branch -r | sed 's/^[[:space:]]*/    /' | head -10
                 echo ""
                 print_info "💡 To CREATE this branch, use --create flag:"
                 print_info "    nyia-$assistant_name --work-branch $work_branch --create"
@@ -5968,7 +6349,7 @@ create_assistant_branch() {
         local timestamped_branch="${assistant_name}-${timestamp}"
         
         print_info "Creating timestamped branch: $timestamped_branch from $base_branch"
-        git checkout -b "$timestamped_branch" "$base_branch" || {
+        nyia_host_git "$PWD" checkout -b "$timestamped_branch" "$base_branch" || {
             print_error "Failed to create timestamped branch"
             return 1
         }
@@ -6089,15 +6470,15 @@ rollback_all_branches() {
         fi
 
         # Switch back to original branch
-        if ! git checkout "$original" 2>/dev/null; then
+        if ! nyia_host_git "$PWD" checkout "$original" 2>/dev/null; then
             print_warning "Cannot checkout $original in $repo"
             rollback_errors=$((rollback_errors + 1))
         fi
 
         # Only delete the branch if WE created it (not if it already existed)
         if [[ "${BRANCH_WAS_CREATED[$repo]}" == "true" ]]; then
-            if git branch --list "$work_branch" | grep -q .; then
-                if ! git branch -D "$work_branch" 2>/dev/null; then
+            if nyia_host_git "$PWD" branch --list "$work_branch" | grep -q .; then
+                if ! nyia_host_git "$PWD" branch -D "$work_branch" 2>/dev/null; then
                     print_warning "Cannot delete branch $work_branch in $repo"
                     rollback_errors=$((rollback_errors + 1))
                 else
@@ -6192,8 +6573,16 @@ sync_workspace_branches() {
             return 1
         fi
 
-        # Check for uncommitted changes (would prevent checkout)
-        if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
+        # OWNER-3: a repo Nyia will not run git in keeps its branch; the launch gate warned.
+        if nyia_host_git_skipped "$repo"; then
+            print_verbose "Skipping branch sync for $repo: not a repo Nyia runs git in"
+            continue
+        fi
+
+        # Check for uncommitted changes (would prevent checkout). A status that failed is not clean.
+        local _ws_status _ws_rc=0
+        _ws_status="$(nyia_clean_state_status "$PWD")" || _ws_rc=$?
+        if [[ "$_ws_rc" -ne 0 || -n "$_ws_status" ]]; then
             print_error "Workspace repo has uncommitted changes: $repo"
             print_error "Please commit or stash changes before running"
             rollback_all_branches "$work_branch"
@@ -6202,12 +6591,12 @@ sync_workspace_branches() {
         fi
 
         # Get base branch for this repo (its current branch)
-        local repo_base_branch=$(git branch --show-current)
+        local repo_base_branch=$(nyia_host_git "$PWD" branch --show-current)
 
         # Check if branch already exists
-        if git branch --list "$work_branch" | grep -q .; then
+        if nyia_host_git "$PWD" branch --list "$work_branch" | grep -q .; then
             # Branch exists - switch to it (DO NOT delete on rollback!)
-            if ! git checkout "$work_branch" 2>/dev/null; then
+            if ! nyia_host_git "$PWD" checkout "$work_branch" 2>/dev/null; then
                 print_error "Cannot switch to existing branch '$work_branch' in $repo"
                 rollback_all_branches "$work_branch"
                 cd "$current_dir"
@@ -6224,7 +6613,7 @@ sync_workspace_branches() {
                 return 1
             fi
 
-            if ! git checkout -b "$work_branch" 2>/dev/null; then
+            if ! nyia_host_git "$PWD" checkout -b "$work_branch" 2>/dev/null; then
                 print_error "Cannot create branch '$work_branch' in $repo"
                 rollback_all_branches "$work_branch"
                 cd "$current_dir"

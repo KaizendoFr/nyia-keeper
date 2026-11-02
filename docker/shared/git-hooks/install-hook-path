@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
+# install-hook-path <dir> — build the image's core.hooksPath: one link to dispatch per hook name.
+# WHY links made at build: git finds a hook by its name, and a generated dir cannot drift from a list.
+# Left out on purpose: push-to-checkout and proc-receive, whose mere presence changes what
+# receive-pack does, so a link would alter a push even when the repo has no such hook.
+set -eu
+dir="$1"
+src="$(cd -- "$(dirname -- "$0")" && pwd)/dispatch"
+mkdir -p -- "$dir"
+for h in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
+    prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push \
+    pre-receive update reference-transaction post-receive post-update pre-auto-gc \
+    post-rewrite sendemail-validate post-index-change; do
+    ln -sfn -- "$src" "$dir/$h"
+done

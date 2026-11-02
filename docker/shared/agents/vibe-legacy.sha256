@@ -1,0 +1,21 @@
+# Plan 403: sha256 of the content of every vibe persona Nyia has shipped and no longer ships.
+# install_agents replaces a user's file only if its "sha256  name" line is here. Anything else is the user's.
+# Rule: any later change to a shipped persona appends its PREVIOUS sha256 here (test_agent_persona.bats
+# fails until it is done, and says how). Never remove a line: a home may still hold that version.
+# Kept outside agents/vibe/: install_agents copies everything in there to the user's dir.
+47bdf6b5f8591a60df9f1ec170e167a9450d478ad08cc10eeed4e98f2fb66454  ceo-strategy.toml
+2e8a8f088da2765c4ff41b52213343aaa2e632cad82c26372297d9ab06e020f2  code-reviewer.toml
+6dcfdde68399f2ab8eda966f8cf24677fae4dd6895a73237687206edfec88204  cpo-product.toml
+33c8f3c83e4d56d6f6ff7e75934b70221a2eb203a498fc5630ddcc216a107796  cto-engineering.toml
+798e16d6a1ea5ef673f0339add143a15ef884ebb128075b6456dd758ac9bb380  customer-success.toml
+378581d3453932de07be738b9176b344f4a1ee54362fe5a8fe11fb579fcec9e0  finance-accounting.toml
+a35878765efea88cf1a6c82b5b2299df4f83a5eebc18bff9d08dde5a41486c7e  legal-compliance.toml
+6ac25ba95a5b4bef3bf69bd73f1367b1e762964edafd06c3faea9ddb5cfca2d8  operations.toml
+993df57228ca72ab834e48e665b9f5701e9a41e9cce7a78784f47d3763bdd3f3  people-ops-hr.toml
+26decd18f9a571f8e835008dddf194cb51bf5e240c0dc0a5a6433e398ba5374a  the-explainer.toml
+cf8e792efcef99edad51d9306294a6dba77c7af814d84aa8db04dadc98ee0adc  the-prioritizer.toml
+09ec5e9e5d05461d4ee2aaffcda17d82dbaf1ba6efa766ed80a753ee1e67b8be  the-scout.toml
+3b97c50c1b7793802c171043f026edda8716fbbd1eb8c0399ffc5c188072cacb  the-source-reader.toml
+c983c930ad693bb7d959c6d94238bfd2e155c602614fcbe3b7c0b394011a1dfa  the-verifier.toml
+0ff31712a1d133503bf7f20839ae1c8f1a6a4c8eb8b6a478f0faa077a4c29d6c  vp-marketing-growth.toml
+74d0436d9601ad75e6850f5227d7abc85ad14edeb7aacb4e2e3d3a6c41a515c6  vp-sales.toml

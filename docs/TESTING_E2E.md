@@ -101,7 +101,7 @@ echo "exit=$?"
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--assistant <name>` | `codex` | Which `nyia-<assistant>` to drive. `codex`/`gemini` use API-key auth, so a dummy key passes the host gate; the shim runs before the assistant so the key is never used. |
+| `--assistant <name>` | `codex` | Which `nyia-<assistant>` to drive. `codex` uses API-key auth, so a dummy key passes the host gate; the shim runs before the assistant so the key is never used. |
 | `--base-image <ref>` | published image for this assistant + channel | Build the overlay `FROM` this ref instead (a local dev image works). |
 | `--no-pull` | off | Don't pull; use whatever base is already present locally. |
 | `--edition dev\|dist` | `dev` | Launch `bin/nyia-*` (dev) or `dist/runtime/bin/nyia-*` (shipped launchers). |

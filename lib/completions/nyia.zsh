@@ -18,6 +18,7 @@ _nyia() {
     commands=(
         'config:Configuration management (list, dump, view, get)'
         'exclusions:Manage mount exclusions for security'
+        'mesh:Cross-assistant review mesh (post, status, log)'
         'profile:Manage per-assistant auth profiles'
         'git-history:Manage the git-history cutoff'
         'plans:Plan tracking (migrate, status, decisions, backfill)'
@@ -71,6 +72,21 @@ _nyia() {
                 esac
             fi
             ;;
+        mesh)
+            # Plan 313a: cross-assistant review mesh (host-side conveniences only).
+            if (( CURRENT == 3 )); then
+                local -a mesh_cmds=(
+                    'post:Create a review task envelope'
+                    'status:Show mesh tasks and their state'
+                    'log:Tail the mesh decision log'
+                    'verify:Check what a reviewer actually signed'
+                    'gate:Score a plan with the local plan sentinel (Shieldstral)'
+                    'gate-verify:Check a plan against its recorded sentinel verdict'
+                    'help:Show mesh help'
+                )
+                _describe 'mesh command' mesh_cmds
+            fi
+            ;;
         exclusions)
             if (( CURRENT == 3 )); then
                 local -a excl_cmds=(
@@ -84,6 +100,9 @@ _nyia() {
                 _describe 'exclusions command' excl_cmds
             elif (( CURRENT >= 4 )); then
                 case "${words[3]}" in
+                    list)
+                        compadd -- --recreate --deep --help
+                        ;;
                     lockdown)
                         compadd -- --force --workspace
                         ;;
@@ -164,6 +183,13 @@ _nyia_assistant() {
         '--login:Authenticate using the assistant container'
         '--force:Force operation (with --login)'
         '--shell:Start interactive bash shell in container'
+        '--reviewer:Launch a headless reviewer peer (codex|claude) with this session'
+        '--reviewer-strict:Abort unless every --reviewer peer comes up'
+        '--reviewer-image:Image for the preceding --reviewer (same meaning as --image)'
+        '--reviewer-flavor:Flavor for the preceding --reviewer (same meaning as --flavor)'
+        '--mesh-worker:Run headless as a cross-assistant mesh reviewer'
+        '--mesh-max-tasks:Stop a mesh worker after n tasks'
+        '--mesh-max-minutes:Stop a mesh worker after n minutes'
         '--mcp-auth:Authenticate an OAuth MCP server (opencode, native Linux only)'
         '--image:Select specific Docker image'
         '--profile:Named auth profile (multiple accounts per assistant)'
@@ -183,10 +209,12 @@ _nyia_assistant() {
         '-w:Reuse existing work branch'
         '--create:Create work branch if it does not exist'
         '--disable-exclusions:Disable mount exclusions for this session'
+        '--hide:Keep Nyia ignore rules in .git/info/exclude for this launch (hide_footprint=local)'
         '--skip-checks:Skip automatic requirements checking'
         '--rag:Enable RAG codebase search'
         '--rag-verbose:Enable verbose debug logging for RAG'
         '--workspace-init:Create workspace.conf template'
+        '--workspace-edit:Edit workspace.conf and record your approval'
         '--build-custom-image:Build custom Docker image with overlays'
         '--egress:Build/use the egress-filtered image variant'
         '--no-cache:Force Docker rebuild without cache'
@@ -213,7 +241,7 @@ _nyia_assistant() {
 compdef _nyia nyia
 
 # Register for all known assistant commands
-for _nyia_asst in nyia-claude nyia-gemini nyia-codex nyia-opencode nyia-vibe; do
+for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-vibe; do
     compdef _nyia_assistant "$_nyia_asst"
 done
 unset _nyia_asst

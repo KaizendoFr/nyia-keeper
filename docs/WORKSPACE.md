@@ -4,27 +4,55 @@ Workspace mode allows a single Nyia Keeper session to work across multiple relat
 
 ## Quick Start
 
-1. Create a workspace configuration file using `--workspace-init` (recommended):
+1. Add your repositories with `--workspace-edit`:
 ```bash
-nyia-claude --workspace-init
-# Edit the generated template at .nyiakeeper/workspace.conf
+nyia-claude --workspace-edit
 ```
-
-Or manually:
-```bash
-mkdir -p .nyiakeeper
-cat > .nyiakeeper/workspace.conf << 'EOF'
+```
 # Paths to additional repositories: <path> <ro|rw>
 ~/projects/shared-library        rw
 ~/projects/api-client            rw
 /data/reference-docs             ro
-EOF
 ```
 
 2. Run any assistant - workspace mode is auto-detected:
 ```bash
 nyia-claude
 ```
+
+## The File Is Always There
+
+| Conf content                      | Mode           | Confirmation |
+|-----------------------------------|----------------|--------------|
+| Absent                            | normal         | none; the launch creates the template |
+| Exact Nyia template               | normal         | none |
+| Comments or `sync_branches=` only | normal         | once per change |
+| At least one repository line      | workspace      | once per change |
+| A line that does not parse        | launch refused | not asked |
+
+- Created in the project root and in each rw repository.
+- Bound read-only in every container. A session reads it and cannot write it.
+- Shows as `??` in `git status`, like `exclusions.conf`. An untracked exact template does not count as an uncommitted change for Nyia.
+
+## Confirmation
+
+The launch prints the real paths, modes and other changed lines, then asks `y/N`.
+
+| Situation                               | Result |
+|-----------------------------------------|--------|
+| Saved with `--workspace-edit`           | no prompt |
+| Hand edit, or a conf from a clone       | asks once |
+| A listed symlink now points elsewhere   | asks once |
+| Project folder moved                    | asks once |
+| No terminal (CI, scripts)               | launch refused; run `--workspace-edit` once in a terminal |
+| Conf or repo path changes during launch | launch refused; run again |
+
+`nyia exclusions` and `nyia git-history` never prompt: an unapproved conf means a plain project, with a notice.
+
+| Command            | Effect |
+|--------------------|--------|
+| `--workspace-edit` | Opens a private copy in `$VISUAL`, `$EDITOR` or `vi`, validates, writes in place, records approval. Needs a terminal. |
+| `--workspace-init` | Writes the template. Accepts a comment-only file; refuses repository lines or directives. |
 
 ## Configuration File Format
 
@@ -58,6 +86,7 @@ Directives use `key=value` format and control workspace behavior:
 | Directive | Values | Default | Effect |
 |-----------|--------|---------|--------|
 | `sync_branches` | `true` / `false` | `false` | Auto-sync RW repo branches to work branch |
+| `consolidated` | `true` / `false` | `false` | The root holds the members' Nyia state ([Consolidated Mode](#consolidated-mode)). Another value refuses the launch |
 
 Directives can appear anywhere in the file (before, after, or between repo entries).
 
@@ -72,9 +101,17 @@ Directives can appear anywhere in the file (before, after, or between repo entri
 ### Requirements
 - Each path must be a valid directory
 - **RW repos** must be git repositories (contains `.git/`)
+- In each RW repo, `.git/config`, `.git/hooks` and `.git/commondir` are read-only in the container, also where the repo appears inside another mount. Example: `git remote add` fails there; see [THREAT_MODEL.md](THREAT_MODEL.md).
 - **RO repos** just need to exist (git not required)
 - The workspace cannot list itself (self-reference check)
 - Symlinks are automatically resolved to canonical paths
+- Paths are absolute after `~` expansion, with no `..`, control character, `,` or `:`
+
+### Refused Paths
+- `$HOME`, its ancestors, the Nyia home, and any directory containing or inside it
+- The workspace root and its ancestors
+- `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.local`, `~/.docker`, `~/.kube`, `~/.password-store`, and anything below them
+- The Nyia config home and run directories, and any directory containing them
 
 ## How It Works
 
@@ -83,13 +120,49 @@ Directives can appear anywhere in the file (before, after, or between repo entri
 When workspace mode is active:
 ```
 /project/{workspace-hash}/           # Main workspace (your current directory)
-/project/{workspace-hash}/repos/     # Additional repositories
+/workspace-repos/                    # Additional repositories
     ├── shared-library-a1b2c3d4/     # RW repo (with hash suffix, :rw mount)
     ├── api-client-e5f6g7h8/         # RW repo (with hash suffix, :rw mount)
     └── reference-docs-i9j0k1l2/     # RO repo (with hash suffix, :ro mount)
 ```
 
 The hash suffix prevents collisions when multiple repos have the same basename.
+
+Each assistant is allowed these directories and finds them listed in its prompt. They are outside the working directory, so Claude Code does not load a member's nested `CLAUDE.md` or `.claude/` on its own. Old launches left an empty root-owned `repos/` in the workspace root; check that it holds only empty directories, then `sudo rm -r <root>/repos`.
+
+### Consolidated Mode
+
+One project holds the Nyia state of its read-write members. A member gets no Nyia files.
+
+```
+consolidated=true
+/home/me/code/nyia-automate rw
+/home/me/code/api-spec ro
+```
+
+| | `consolidated=true` | absent or `false` |
+|---|---|---|
+| Member state | `<root>/.nyiakeeper/projects/<id>/` | the member's own `.nyiakeeper/` |
+| Plans | the root's | the member's |
+| Files in an rw member | `.nyiakeeper-workspace-member` only | control files |
+| Member mount | `/workspace-repos/<id>` | `/workspace-repos/<name>-<hash>` |
+| Direct launch in an rw member | refused | allowed |
+
+- **Id**: the directory name, lowercased, other characters as hyphens, 1 to 40 characters. An invalid id or two members with one id refuse the launch.
+- **Nesting**: a member inside the root, the root inside a member, or a member inside a member refuses.
+- **Marker**: `.nyiakeeper-workspace-member`, written at first launch in each rw member and excluded through `.git/info/exclude`. To leave: remove the member from the root's `workspace.conf` and delete the marker.
+- **Hidden**: if present in a member, rw or ro, these are covered by a read-only placeholder, and the launch prints one line per member: `.nyiakeeper`, `.claude`, `.codex`, `.opencode`, `.vibe`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `OPENCODE.md`, `VIBE.md`, `GEMINI.md`. A team's `CLAUDE.md` is therefore not read in the session. A symlink at one of these paths refuses the launch.
+- **Exclusions**: `<root>/.nyiakeeper/projects/<id>/exclusions.conf`, created at first launch, a placeholder in the box. A `!` line refuses the launch: a member's list can only hide more for now. A member's old `.nyiakeeper/exclusions.conf` no longer applies, and each launch says so. Nothing is moved or deleted.
+- **Notes**: `<root>/.nyiakeeper/projects/<id>/context.md`.
+- **Sharing**: the root's `.gitignore` shares `projects/*/exclusions.conf` and `projects/*/context.md`.
+- **Git history cutoff**: the root's setting applies to members.
+- **Git in the box**: placeholders and the marker stay out of `git add -A`, through a container-only `core.excludesFile` (this replaces any `core.excludesFile` of your own, in that member, for the session). Tracked placeholders get skip-worktree, cleared at exit. After a crash clear them yourself: `git update-index --no-skip-worktree -- CLAUDE.md`.
+- **ro member**: no marker, nothing written. It can still be opened as its own project, with its own state.
+
+Direct launch in an rw member:
+```
+Nyia refuses to start: this project is a member of a consolidated workspace. Its Nyia state lives in the parent project. Open the parent, or remove this project from the parent's workspace.conf and delete .nyiakeeper-workspace-member.
+```
 
 ### Branch Naming
 
@@ -107,7 +180,7 @@ repo2/.nyiakeeper/exclusions.conf   # Applied to repo2 mount
 workspace/.nyiakeeper/exclusions.conf  # Applied to main workspace
 ```
 
-Built-in security exclusions (`.env`, `.key`, `.pem`, etc.) are applied to all mounts (both RO and RW). For full details, see [MOUNT_EXCLUSIONS.md](MOUNT_EXCLUSIONS.md).
+Built-in security exclusions (`.env`, `.key`, `.pem`, etc.) are applied to all mounts (both RO and RW). Edit each `exclusions.conf` on the host: inside the container it is a placeholder. Each launch creates `<repo>/.nyiakeeper/exclusions.conf` (commented header) in every RW repository that has none, so a session cannot plant one for the next launch; list a repository that is not for assistant work as RO, and nothing is written into it (unless it lies inside an RW mount, such as the workspace root: there it is writable for the assistant, so it gets the conf too). A created `.nyiakeeper/` is also added to the repository's `.git/info/exclude`. An RW repository whose directory you cannot write refuses the launch: make it writable, or list it as RO. Check the result with `nyia exclusions list`. For full details, see [MOUNT_EXCLUSIONS.md](MOUNT_EXCLUSIONS.md).
 
 ## RO vs RW Behavior Summary
 
@@ -256,8 +329,8 @@ Remove the current directory from `workspace.conf` - it's already the main works
 ### Repos with Same Name
 If you have multiple repos named `app/`:
 ```
-~/project-a/app    →  /project/.../repos/app-a1b2c3d4/
-~/project-b/app    →  /project/.../repos/app-e5f6g7h8/
+~/project-a/app    →  /workspace-repos/app-a1b2c3d4/
+~/project-b/app    →  /workspace-repos/app-e5f6g7h8/
 ```
 The hash suffix ensures unique container paths.
 
@@ -292,8 +365,8 @@ Adding a subdirectory of a git repository as a workspace entry (e.g., `~/monorep
 
 **Workaround**: Mount the full repository and use nyia's exclusion system to control what the AI can access:
 1. Add the full repo: `~/monorepo    rw`
-2. Create exclusions: `nyia exclusions init ~/monorepo`
-3. Edit `~/monorepo/.nyiakeeper/exclusions.conf` to exclude directories you don't want exposed (e.g., `other-packages/`, `infrastructure/`)
+2. On the host, create `~/monorepo/.nyiakeeper/exclusions.conf` and list the directories you don't want exposed (e.g., `other-packages/`, `infrastructure/`)
+3. Edit it on the host only (inside the container it is a placeholder)
 4. Verify: `nyia exclusions list ~/monorepo`
 
 This gives you scoped access WITH full git functionality.

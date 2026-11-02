@@ -13,17 +13,26 @@
 #     ref (refs/nyia-shallow/<branch>), never force-updates real branches, never
 #     auto-merges. --discard drops pending state only, never touches real history.
 #   - rebuild refuses to run while commits are pending (would destroy AI work).
-#   - reconcile/rebuild are serialized by a lock under .nyiakeeper/git-shallow/.
+#   - reconcile/rebuild are serialized by a lock inside the shallow dir.
 
 # Load guard.
+# Plan 375: all host git goes through nyia_host_git (a sibling in both layouts).
+declare -f nyia_host_git >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/host-git.sh" 2>/dev/null || true
+
 if [[ -n "${_NYIA_GIT_HISTORY_RECONCILE_LOADED:-}" ]]; then
     return 0 2>/dev/null || true
 fi
 _NYIA_GIT_HISTORY_RECONCILE_LOADED=1
 
-# Fixed on-disk location of the protected shallow, relative to the project root.
-# Persisted (not /tmp) so a crash mid-session loses nothing.
-_git_history_shallow_dir() { echo "$1/.nyiakeeper/git-shallow"; }
+# On-disk location of the protected shallow: the host-private run dir (Plan 373 R3-MF1; it
+# was .nyiakeeper/git-shallow, which a running session could rename and replace with a link
+# that Docker then followed). Persisted (the first run-dir candidate is in the Nyia home),
+# so a crash mid-session loses nothing. Empty + 1 when no private dir exists.
+_git_history_shallow_dir() {
+    declare -f nyia_git_shallow_dir >/dev/null 2>&1 \
+        || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || return 1
+    nyia_git_shallow_dir "$1"
+}
 
 # detect_pending_shallow_commits <real_repo> <shallow_dir>
 # Prints (newest-first) the SHAs present in the shallow's current branch but NOT
@@ -36,16 +45,16 @@ detect_pending_shallow_commits() {
     [[ -d "$shallow/.git" ]] || return 0
 
     local branch
-    branch=$(git -C "$shallow" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 0
+    branch=$(nyia_host_git "$shallow" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 0
 
     local sha
     while IFS= read -r sha; do
         [[ -z "$sha" ]] && continue
         # Not present as a commit object in the real repo => pending (new) work.
-        if ! git -C "$real" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+        if ! nyia_host_git "$real" cat-file -e "${sha}^{commit}" 2>/dev/null; then
             echo "$sha"
         fi
-    done < <(git -C "$shallow" rev-list "$branch" 2>/dev/null)
+    done < <(nyia_host_git "$shallow" rev-list "$branch" 2>/dev/null)
 }
 
 # _git_history_lock <shallow_dir>  -> prints lock path on success, non-zero if held.
@@ -75,20 +84,29 @@ _git_history_lock() {
 # Remove the lock dir (and its pid file). rm -rf because it may contain pid.
 _git_history_unlock() { [[ -n "$1" ]] && rm -rf "$1" 2>/dev/null || true; }
 
+# _git_history_is_marked_member <repo> — a member of a consolidated workspace: its own config is hidden and
+# does not apply (Plan 391 R13), and the marker does not name the parent. lstat only, as at launch.
+_git_history_is_marked_member() {
+    local f="$1/${NYIA_MEMBER_MARKER:-.nyiakeeper-workspace-member}"
+    [[ -e "$f" || -L "$f" ]]
+}
+
 # git_history_status <project_path>
 # Reports the configured cutoff, shallow presence, and pending commits. Read-only.
 git_history_status() {
     local project="$1"
     local shallow
-    shallow="$(_git_history_shallow_dir "$project")"
+    shallow="$(_git_history_shallow_dir "$project")" || return 1
 
     local cutoff=""
-    if declare -f resolve_config_value_raw >/dev/null 2>&1; then
+    if declare -f resolve_config_value_raw >/dev/null 2>&1 && ! _git_history_is_marked_member "$project"; then
         cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "" "$project")
     fi
 
     echo "Git history cutoff status:"
-    if [[ -z "$cutoff" ]]; then
+    if _git_history_is_marked_member "$project"; then
+        echo "  Cutoff:  set by the parent workspace (run: nyia git-history status, in the parent)"
+    elif [[ -z "$cutoff" ]]; then
         echo "  Cutoff:  (not configured)"
         echo "  Set one: nyia config project git_history_cutoff=YYYY-MM-DD"
     else
@@ -120,7 +138,7 @@ git_history_reconcile() {
     local project="$1"
     local mode="${2:-review}"
     local shallow
-    shallow="$(_git_history_shallow_dir "$project")"
+    shallow="$(_git_history_shallow_dir "$project")" || return 1
 
     if [[ ! -d "$shallow/.git" ]]; then
         echo "git-history: nothing to reconcile (no protected shallow at $shallow)" >&2
@@ -128,8 +146,10 @@ git_history_reconcile() {
     fi
 
     local branch
-    branch=$(git -C "$shallow" rev-parse --abbrev-ref HEAD 2>/dev/null) || {
-        echo "git-history: cannot resolve shallow branch" >&2; return 1; }
+    branch=$(nyia_host_git "$shallow" rev-parse --abbrev-ref HEAD 2>/dev/null) || {
+        # The wrapper ran in a subshell, so its reason is gone: ask again, here. Empty = git's own failure.
+        nyia_host_git_inspect "$shallow" >/dev/null 2>&1 || true
+        echo "git-history: cannot resolve shallow branch${NYIA_HG_REASON:+: $NYIA_HG_REASON}" >&2; return 1; }
 
     local pending
     pending="$(detect_pending_shallow_commits "$project" "$shallow")"
@@ -152,13 +172,13 @@ _git_history_review() {
     echo "Pending commits in the protected session (branch: $branch):"
     # --no-walk: list ONLY the pending SHAs, not their ancestors (which include the
     # real tip). $pending stays unquoted so each SHA is a separate rev.
-    git -C "$shallow" log --oneline --no-decorate --no-walk $pending 2>/dev/null | sed 's/^/  /'
+    nyia_host_git "$shallow" log --oneline --no-decorate --no-walk $pending 2>/dev/null | sed 's/^/  /'
     echo ""
     local real_tip
-    real_tip=$(git -C "$project" rev-parse "$branch" 2>/dev/null)
+    real_tip=$(nyia_host_git "$project" rev-parse "$branch" 2>/dev/null)
     if [[ -n "$real_tip" ]]; then
         echo "Diff vs real $branch ($real_tip):"
-        git -C "$shallow" --no-pager diff "${real_tip}..${branch}" 2>/dev/null \
+        nyia_host_git "$shallow" diff "${real_tip}..${branch}" 2>/dev/null \
             || echo "  (real tip not in shallow — history diverged on the host)"
     fi
     echo ""
@@ -180,7 +200,7 @@ _git_history_apply() {
     trap '_git_history_unlock "$lock"' RETURN
 
     local target="refs/nyia-shallow/$branch"
-    if git -C "$project" fetch --no-tags "$shallow/.git" \
+    if nyia_host_git "$project" fetch --no-tags "$shallow/.git" \
             "refs/heads/$branch:$target" 2>/dev/null; then
         _git_history_unlock "$lock"
         echo "Imported the protected session into $target (real branches untouched)."
@@ -208,13 +228,18 @@ _git_history_discard() {
     echo "Discarded the protected session. The real repository was not modified."
 }
 
-# git_history_rebuild <project_path>
+# git_history_rebuild <project_path> [workspace_root]
 # Refresh the shallow ONLY when nothing is pending (a rebuild over pending commits
 # would destroy the assistant's un-reconciled work). Blocking is destructive-only.
+# With a workspace root, the cutoff is scoped as the mounts scope it (_git_history_ws_cutoff).
 git_history_rebuild() {
-    local project="$1"
+    local project="$1" ws_root="${2:-}"
+    if [[ -z "$ws_root" ]] && _git_history_is_marked_member "$project"; then
+        echo "git-history: this repository is a member of a consolidated workspace; run the rebuild in the parent project." >&2
+        return 1
+    fi
     local shallow
-    shallow="$(_git_history_shallow_dir "$project")"
+    shallow="$(_git_history_shallow_dir "$project")" || return 1
 
     local pending
     pending="$(detect_pending_shallow_commits "$project" "$shallow")"
@@ -225,7 +250,9 @@ git_history_rebuild() {
     fi
 
     local cutoff=""
-    if declare -f resolve_config_value_raw >/dev/null 2>&1; then
+    if [[ -n "$ws_root" ]]; then
+        cutoff="$(_git_history_ws_cutoff "$ws_root" "$project")"
+    elif declare -f resolve_config_value_raw >/dev/null 2>&1; then
         cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "" "$project")
     fi
     if [[ -z "$cutoff" ]]; then
@@ -280,20 +307,29 @@ workspace_git_repos() {
     done
 }
 
+# _git_history_ws_cutoff <workspace_root> <repo> — the setting that applies to this repo, scoped as the
+# mounts scope it (Plan 391 R13, apply_git_history_cutoff_mounts_workspace): the root's when consolidated.
+_git_history_ws_cutoff() {
+    declare -f resolve_config_value_raw >/dev/null 2>&1 || return 0
+    local scope="$2"
+    [[ "${NYIA_WS_CONSOLIDATED:-}" != true ]] || scope="$1"
+    resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "" "$scope"
+}
+
 # git_history_workspace_status <workspace_root> — per-repo aggregated table.
 git_history_workspace_status() {
-    local root="$1"
+    local root="$1" NYIA_WS_CONSOLIDATED=false
+    # This command does not go through the launch gate. local: the caller's value stays as it was.
+    declare -f nyia_ws_load_consolidated >/dev/null 2>&1 && nyia_ws_load_consolidated "$root"
     echo "Git history cutoff — workspace status:"
     local repo mode
     while IFS=$'\t' read -r repo mode; do
         [[ -z "$repo" ]] && continue
-        local cutoff="none" protected="no" pending_count=0
-        if declare -f resolve_config_value_raw >/dev/null 2>&1; then
-            local c
-            c=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "" "$repo")
-            [[ -n "$c" ]] && cutoff="$c"
-        fi
-        local shallow="$repo/.nyiakeeper/git-shallow"
+        local cutoff="none" protected="no" pending_count=0 c
+        c="$(_git_history_ws_cutoff "$root" "$repo")"
+        [[ -n "$c" ]] && cutoff="$c"
+        local shallow
+        shallow="$(_git_history_shallow_dir "$repo")" || shallow="/nonexistent"
         [[ -d "$shallow/.git" ]] && protected="yes"
         local pending
         pending="$(detect_pending_shallow_commits "$repo" "$shallow")"
@@ -326,22 +362,29 @@ git_history_workspace_reconcile() {
 
 # git_history_workspace_rebuild <workspace_root> [selector_path] — per-repo rebuild.
 git_history_workspace_rebuild() {
-    local root="$1" selector="${2:-}"
+    local root="$1" selector="${2:-}" NYIA_WS_CONSOLIDATED=false
+    # Same as the status above: this command does not go through the launch gate.
+    declare -f nyia_ws_load_consolidated >/dev/null 2>&1 && nyia_ws_load_consolidated "$root"
     local repo wmode
     while IFS=$'\t' read -r repo wmode; do
         [[ -z "$repo" || "$wmode" != "rw" ]] && continue
         [[ -n "$selector" && "$repo" != "$selector" ]] && continue
         echo "=== $repo ==="
-        git_history_rebuild "$repo" || true   # per-repo; one failure does not abort others
+        git_history_rebuild "$repo" "$root" || true   # per-repo; one failure does not abort others
     done < <(workspace_git_repos "$root")
 }
 
 # _git_history_is_workspace <path> — true if the path is a workspace root.
-_git_history_is_workspace() { [[ -f "$1/.nyiakeeper/workspace.conf" ]]; }
+# Plan 376: the file always exists, and a planted conf must not widen what this reports or rebuilds.
+_git_history_is_workspace() {
+    declare -f nyia_workspace_trusted >/dev/null 2>&1 \
+        || source "$(dirname "${BASH_SOURCE[0]}")/workspace.sh" 2>/dev/null || return 1
+    nyia_workspace_trusted "$1"
+}
 
 # nyia_git_history_command <project_path> <args...>
 # Dispatcher entry: status | reconcile [--apply|--discard] [--repo P] | rebuild.
-# Auto-detects workspace mode (workspace.conf present) and aggregates per-repo.
+# Auto-detects workspace mode (an approved workspace.conf) and aggregates per-repo.
 nyia_git_history_command() {
     local project="$1"; shift
     local action="${1:-status}"; shift 2>/dev/null || true

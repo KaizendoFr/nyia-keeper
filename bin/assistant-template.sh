@@ -123,7 +123,7 @@ main() {
     if [[ "$CHECK_REQUIREMENTS" == "true" ]]; then
         # Detect workspace mode early for requirements check
         local _ws_mode=false
-        if declare -f is_workspace >/dev/null 2>&1 && is_workspace "$PROJECT_PATH"; then
+        if declare -f nyia_workspace_trusted >/dev/null 2>&1 && nyia_workspace_trusted "$PROJECT_PATH"; then
             _ws_mode=true
         fi
         show_requirements_check "$PROJECT_PATH" "$_ws_mode"
@@ -190,36 +190,30 @@ main() {
         exit 0
     fi
 
-    # Handle workspace init mode (info-only, scaffolds workspace.conf) - Plan 199
-    if [[ "$WORKSPACE_INIT" == "true" ]]; then
-        if [[ -f "$PROJECT_PATH/.nyiakeeper/workspace.conf" ]]; then
-            print_error "workspace.conf already exists at $PROJECT_PATH/.nyiakeeper/workspace.conf"
-            print_info "Edit the existing file directly"
+    # Plan 369a R9: never as a project the home directory, or a directory containing the Nyia home.
+    # Placed before the first step that writes into the project (workspace init, auto-init).
+    refuse_project_containing_nyia_home "$PROJECT_PATH" "project" || exit 1
+
+    # Plan 391 R6: a consolidated member is not a project. Before anything can write into it.
+    if declare -f nyia_member_refuse_direct >/dev/null 2>&1; then
+        nyia_member_refuse_direct "$PROJECT_PATH" || exit 1
+    fi
+
+    # Handle workspace init and edit (host-side, then exit) - Plans 199, 376
+    if [[ "$WORKSPACE_INIT" == "true" || "$WORKSPACE_EDIT" == "true" ]]; then
+        if ! declare -f nyia_workspace_init >/dev/null 2>&1; then
+            print_error "The workspace library is not loaded (lib/workspace.sh)"
             exit 1
         fi
-        mkdir -p "$PROJECT_PATH/.nyiakeeper"
-        cat > "$PROJECT_PATH/.nyiakeeper/workspace.conf" << 'WORKSPACE_TEMPLATE'
-# Nyia Keeper Workspace Configuration
-# =====================================
-# A workspace lets you mount multiple repositories into a single container.
-# Each line defines one repository: PATH MODE
-#
-# PATH  = absolute path to the repository on your host
-# MODE  = rw (read-write, requires git) or ro (read-only)
-#
-# YOU MUST EDIT THESE PATHS to match your actual repositories!
-# The examples below are placeholders and WILL NOT WORK as-is.
-#
-# Examples:
-# /home/user/projects/my-api rw
-# /home/user/projects/shared-libs ro
-
-# --- Edit below: add your repositories ---
-# /path/to/your/main-project rw
-# /path/to/your/dependency ro
-WORKSPACE_TEMPLATE
+    fi
+    if [[ "$WORKSPACE_INIT" == "true" ]]; then
+        nyia_workspace_init "$PROJECT_PATH" || exit 1
         print_success "Created workspace configuration at: $PROJECT_PATH/.nyiakeeper/workspace.conf"
-        print_info "Edit the file to add your repository paths, then run the assistant normally"
+        print_info "Add your repositories with --workspace-edit, then run the assistant normally"
+        exit 0
+    fi
+    if [[ "$WORKSPACE_EDIT" == "true" ]]; then
+        nyia_workspace_edit "$PROJECT_PATH" || exit 1
         exit 0
     fi
 
@@ -229,15 +223,19 @@ WORKSPACE_TEMPLATE
     WORKSPACE_MODE=false
     WORKSPACE_REPOS=()
     WORKSPACE_REPO_MODES=()
-    if declare -f is_workspace >/dev/null 2>&1 && is_workspace "$PROJECT_PATH"; then
-        WORKSPACE_MODE=true
-        mapfile -t WORKSPACE_REPOS < <(parse_workspace_repos "$PROJECT_PATH")
-        mapfile -t WORKSPACE_REPO_MODES < <(parse_workspace_modes "$PROJECT_PATH")
-
-        if ! verify_workspace_repos "$PROJECT_PATH" WORKSPACE_REPOS WORKSPACE_REPO_MODES; then
-            print_error "Workspace verification failed"
-            exit 1
-        fi
+    # Plan 376: read once, parse, confine and approve; refuses the launch rather than dropping repos.
+    # WHY a hard stop on a missing lib: a launch that cannot read the conf would mount the plain project.
+    if ! declare -f nyia_workspace_gate >/dev/null 2>&1; then
+        print_error "The workspace library is not loaded (lib/workspace.sh)"
+        exit 1
+    fi
+    nyia_workspace_gate "$PROJECT_PATH" || exit 1
+    if [[ "$WORKSPACE_MODE" == "true" ]]; then
+        # Plan 369a R9: every repository is mounted too (read-only ones included), so same refusal.
+        local _ws_repo
+        for _ws_repo in "${WORKSPACE_REPOS[@]}"; do
+            refuse_project_containing_nyia_home "$_ws_repo" "workspace repository" || exit 1
+        done
 
         # Count RO/RW for status display
         # Note: use $((var + 1)) not ((var++)) — the latter returns exit 1
@@ -259,11 +257,19 @@ WORKSPACE_TEMPLATE
 
     # Detect if workspace root is itself a git repository
     WORKSPACE_ROOT_IS_GIT=false
-    if [[ "$WORKSPACE_MODE" == "true" ]] && git -C "$PROJECT_PATH" rev-parse --git-dir >/dev/null 2>&1; then
+    if [[ "$WORKSPACE_MODE" == "true" ]] && nyia_host_git "$PROJECT_PATH" rev-parse --git-dir >/dev/null 2>&1; then
         WORKSPACE_ROOT_IS_GIT=true
         print_verbose "Workspace root is a git repository — branch safety enabled for root"
     fi
     export WORKSPACE_MODE WORKSPACE_REPOS WORKSPACE_REPO_MODES WORKSPACE_ROOT_IS_GIT
+
+    # Plan 375 R3: before anything else runs git here. Not behind --skip-checks: this is about what
+    # host git would execute, not about the user's preferences. RO repos: the box cannot write them.
+    nyia_git_launch_gate "$PROJECT_PATH" || exit 1
+    for _ws_i in "${!WORKSPACE_REPOS[@]}"; do
+        [[ "${WORKSPACE_REPO_MODES[_ws_i]:-rw}" == "ro" ]] && continue
+        nyia_git_launch_gate "${WORKSPACE_REPOS[_ws_i]}" || exit 1
+    done
 
     # Auto-initialize project prompts directory (Git-style behavior)
     ensure_project_prompts_directory "$PROJECT_PATH"
@@ -318,7 +324,7 @@ WORKSPACE_TEMPLATE
 
     # Show warning when exclusions explicitly disabled
     if [[ "$DISABLE_EXCLUSIONS" == "true" ]]; then
-        print_warning() { echo -e "\e[33m⚠️  $1\e[0m" >&2; }
+        print_warning() { printf '\033[33m⚠️  %s\033[0m\n' "$1" >&2; }
         print_warning "SECURITY RISK: Mount exclusions disabled"
         print_warning "Sensitive files (.env, credentials, keys) are exposed to AI"
         print_warning "Only use this in trusted environments"
@@ -366,30 +372,12 @@ WORKSPACE_TEMPLATE
     # `source` would execute arbitrary shell ON THE HOST. Instead parse `export NAME=value` lines
     # literally and export only credential-allowlisted names (is_allowed_creds_var). No eval, no
     # value expansion, so `$(cmd)` / backticks / `;cmd` in the file never run.
-    local creds_file="$PROJECT_PATH/.nyiakeeper/private/creds/env"
-    local _using_legacy_creds=false
-    if [[ ! -f "$creds_file" ]]; then
-        creds_file="$PROJECT_PATH/.nyiakeeper/creds/env"
-        _using_legacy_creds=true
-    fi
-    if [[ -f "$creds_file" ]]; then
-        if [[ "$_using_legacy_creds" == "true" ]]; then
-            print_deprecation ".nyiakeeper/creds/" ".nyiakeeper/private/creds/"
-        fi
-        local _cred_line _cred_name _cred_val
-        while IFS= read -r _cred_line || [[ -n "$_cred_line" ]]; do
-            _cred_line="${_cred_line%$'\r'}"      # tolerate CRLF (WSL2 / Windows editors)
-            [[ "$_cred_line" =~ ^[[:space:]]*export[[:space:]]+([A-Z_][A-Z0-9_]*)=(.*)$ ]] || continue
-            _cred_name="${BASH_REMATCH[1]}"; _cred_val="${BASH_REMATCH[2]}"
-            is_allowed_creds_var "$_cred_name" || { print_warning "Ignoring non-credential variable '${_cred_name}' from ${creds_file}"; continue; }
-            _cred_val="${_cred_val#\"}"; _cred_val="${_cred_val%\"}"
-            _cred_val="${_cred_val#\'}"; _cred_val="${_cred_val%\'}"
-            export "${_cred_name}=${_cred_val}"      # literal assignment — value is never executed
-        done < "$creds_file"
-        print_verbose "Loaded credentials from $creds_file (allowlisted, not sourced)"
-    else
-        print_verbose "No credentials file found"
-    fi
+    # Plan 342: read no-follow by the one shared reader (a planted link is refused and treated as absent).
+    read_project_creds_env "$PROJECT_PATH"
+    local _cred_i
+    for _cred_i in "${!NYIA_CREDS_NAMES[@]}"; do
+        export "${NYIA_CREDS_NAMES[_cred_i]}=${NYIA_CREDS_VALUES[_cred_i]}"      # literal assignment — value is never executed
+    done
     
     # Source provider-specific hooks if they exist and call setup hook
     # (Must happen before login and credential checks)

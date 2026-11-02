@@ -10,7 +10,9 @@ if ! declare -f print_verbose >/dev/null 2>&1; then
 fi
 
 # Source shared cache utilities
-if ! declare -f is_exclusions_cache_valid >/dev/null 2>&1; then
+# Keyed on a function the lib never exports: it exports is_exclusions_cache_valid, so a
+# child bash would inherit that one alone and skip the rest (the safe writers).
+if ! declare -f nyia_safe_write_under >/dev/null 2>&1; then
     source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
 fi
 
@@ -25,6 +27,16 @@ fi
 
 # Platform-aware case sensitivity for file matching
 # Optional argument: project path — used to detect NTFS mounts on WSL2
+# is_ntfs_path fallback, same heuristic as bin/common/shared.sh (kept when already
+# defined). WHY: the runtime `nyia exclusions` dispatcher sources only the exclusion libs,
+# and a missing function here made `list --recreate` write a case-sensitive cache on a
+# WSL2 NTFS project, which the next launch trusts (Plan 373 step 19).
+if ! declare -F is_ntfs_path >/dev/null 2>&1; then
+    is_ntfs_path() {
+        [[ "${1:-}" == /mnt/[a-z]/* ]]
+    }
+fi
+
 get_find_case_args() {
     local project_path="${1:-}"
     if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -43,28 +55,101 @@ get_find_case_args() {
 ENABLE_MOUNT_EXCLUSIONS=${ENABLE_MOUNT_EXCLUSIONS:-true}
 
 # Exclusion cache logic version — bump this when exclusion scan logic changes
-EXCL_CACHE_VERSION="4"
+EXCL_CACHE_VERSION="7"   # 6: Plan 373 matcher (`!` overrides live; upgrade notice);
+                         # 7: dependency dirs (node_modules ...) matched by dir patterns
 
 # Compute a cache key combining logic version + exclusions.conf content hash.
 # Returns: "<version>:<cksum_output>" or "<version>:noconf" if no config file.
+# The scan mode (std|deep) is part of the key: a cache from the other mode is rescanned.
 compute_cache_key() {
     local project_path="${1:-$(pwd)}"
-    local conf_file="$project_path/.nyiakeeper/exclusions.conf"
+    local conf_file="$project_path/.nyiakeeper/exclusions.conf" mode
+    exclusion_scan_mode; mode="$REPLY"
     if [[ -f "$conf_file" ]]; then
-        echo "${EXCL_CACHE_VERSION}:$(cksum "$conf_file" 2>/dev/null | cut -d' ' -f1-2)"
+        echo "${EXCL_CACHE_VERSION}:$mode:$(cksum "$conf_file" 2>/dev/null | cut -d' ' -f1-2)"
     else
-        echo "${EXCL_CACHE_VERSION}:noconf"
+        echo "${EXCL_CACHE_VERSION}:$mode:noconf"
     fi
 }
 
-# Create explanation files for excluded content
-setup_explanation_files() {
-    local excluded_file="/tmp/nyia-excluded-file.txt"
-    local excluded_dir="/tmp/nyia-excluded-dir"
-    
-    # Create explanation file
-    if [[ ! -f "$excluded_file" ]]; then
-        cat > "$excluded_file" << 'EOF'
+# === DEEP SCAN (opt-in, owner 2026-10-19) ===
+# By default the scan does not search inside the dependency dirs (_SCAN_PRUNE_EXPR). The
+# deep scan does: NYIA_EXCLUSIONS_DEEP_SCAN=true in the HOST's global nyia.conf, or
+# EXCLUSION_SCAN_MODE=deep set by a caller for one run (`nyia exclusions list --deep`).
+# WHY only the global conf: a project's .nyiakeeper/nyia.conf is writable from the
+# container, which could switch the deep scan off for the next launch.
+EXCL_DEEP_SCAN_KEY="NYIA_EXCLUSIONS_DEEP_SCAN"
+
+# exclusion_deep_scan_conf — the host conf that holds the setting (same path rule as
+# lib/command-policy.sh).
+exclusion_deep_scan_conf() {
+    printf '%s/nyia.conf' "${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
+}
+
+# exclusion_deep_scan_setting — REPLY = the raw value of the last setting line ("" when
+# absent). A literal parse: the file is never sourced (a value is text, never run).
+exclusion_deep_scan_setting() {
+    local line conf LC_ALL=C
+    REPLY=""
+    conf="$(exclusion_deep_scan_conf)"
+    [[ -f "$conf" && -r "$conf" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?NYIA_EXCLUSIONS_DEEP_SCAN=(.*)$ ]] || continue
+        line="${BASH_REMATCH[2]}"; line="${line%"${line##*[![:space:]]}"}"
+        [[ "$line" =~ ^\"(.*)\"$ || "$line" =~ ^\'(.*)\'$ ]] && line="${BASH_REMATCH[1]}"
+        REPLY="$line"
+    done < "$conf"
+    return 0
+}
+
+# The dependency dir names (the same as _SCAN_PRUNE_EXPR).
+EXCL_DEPENDENCY_DIRS=(node_modules vendor site-packages __pycache__ .venv venv target)
+
+# exclusion_in_dependency_dir <rel> — 0 when a parent dir of <rel> is a dependency dir
+# (what only a deep scan reaches).
+exclusion_in_dependency_dir() {
+    local d
+    for d in "${EXCL_DEPENDENCY_DIRS[@]}"; do
+        [[ "$1" == "$d/"* || "$1" == */"$d/"* ]] && return 0
+    done
+    return 1
+}
+
+# exclusion_scan_mode — REPLY = deep or std: EXCLUSION_SCAN_MODE when a caller set it,
+# else the host setting (exactly "true" = deep; anything else = std).
+exclusion_scan_mode() {
+    if [[ "${EXCLUSION_SCAN_MODE:-}" == deep || "${EXCLUSION_SCAN_MODE:-}" == std ]]; then
+        REPLY="$EXCLUSION_SCAN_MODE"; return 0
+    fi
+    exclusion_deep_scan_setting
+    if [[ "$REPLY" == true ]]; then REPLY=deep; else REPLY=std; fi
+}
+
+# exclusion_deep_scan_notice — the launch's one line when the deep scan is on, or a
+# warning for a value that is neither true nor false (then the scan stays std).
+exclusion_deep_scan_notice() {
+    exclusion_deep_scan_setting
+    case "$REPLY" in
+        true) echo "Nyia Keeper: deep exclusion scan on ($EXCL_DEEP_SCAN_KEY in $(exclusion_deep_scan_conf)): dependency dirs (node_modules ...) are searched too; a fresh scan of a large one takes 1-2 s more" >&2 ;;
+        false|"") ;;
+        *) nyia_display_safe "$REPLY"
+           echo "Nyia Keeper: Warning: $EXCL_DEEP_SCAN_KEY='$REPLY' in $(exclusion_deep_scan_conf) is not true or false; the deep scan stays off" >&2 ;;
+    esac
+}
+
+# Stub (placeholder) sources, bind-mounted over every excluded path. Set by
+# setup_explanation_files to paths in the host-private run dir (Plan 373, risk L3:
+# under /tmp any local user could pre-plant them). The empty defaults only keep
+# `set -u` callers working; every mount path runs _stub_setup_or_fail first, which
+# sets them or refuses the mount.
+NYIA_STUB_FILE="${NYIA_STUB_FILE:-}"
+NYIA_STUB_DIR="${NYIA_STUB_DIR:-}"
+# The stub over exclusions.conf and .cache-meta (Plan 373 step 9): its own source, so
+# the cache writer never lists the control files as user exclusions.
+NYIA_CONTROL_STUB_FILE="${NYIA_CONTROL_STUB_FILE:-}"
+
+_excluded_file_explanation() {
+    cat << 'EOF'
 🔒 FILE EXCLUDED FOR SECURITY
 
 This file was automatically excluded from the container mount because it may contain sensitive information (secrets, credentials, API keys, etc.).
@@ -73,18 +158,26 @@ This is a security feature to prevent accidental exposure of sensitive data to A
 
 To include this file:
 - Use --disable-exclusions flag to disable all exclusions
-- Or add an override in .nyiakeeper/exclusions.conf:
+- Or, on the host and with no session running, add an override in
+  .nyiakeeper/exclusions.conf (inside the container it is a read-only placeholder):
     !filename.yaml          (keeps all files named filename.yaml)
     !path/to/specific.yaml  (keeps only that exact path)
 
 Nyia Keeper Mount Exclusions System
 EOF
-    fi
+}
 
-    # Create explanation directory
-    if [[ ! -d "$excluded_dir" ]]; then
-        mkdir -p "$excluded_dir"
-        cat > "$excluded_dir/README.md" << 'EOF'
+# The control-file stub. Its first line carries the pre-commit hook marker ("FILE EXCLUDED
+# FOR SECURITY"), so a stub staged by `git add -A` in the container is refused (R11).
+_control_file_explanation() {
+    cat << 'EOF'
+🔒 FILE EXCLUDED FOR SECURITY: Nyia Keeper control file.
+Hidden from this container. Edit .nyiakeeper/exclusions.conf on the host (your editor, or nyia exclusions lockdown) when no session is running.
+EOF
+}
+
+_excluded_dir_explanation() {
+    cat << 'EOF'
 # 🔒 Directory Excluded for Security
 
 This directory was automatically excluded from the container mount because it may contain sensitive information.
@@ -102,21 +195,107 @@ This is a security feature to prevent accidental exposure of sensitive data to A
 ---
 *Nyia Keeper Mount Exclusions System*
 EOF
+}
+
+# _write_stub_source <path> <body> — (re)write a stub source only when it differs.
+_write_stub_source() {
+    local path="$1" body="$2" rc=0
+    if [[ -f "$path" && ! -L "$path" ]] && [[ "$(cat -- "$path" 2>/dev/null)" == "$body" ]]; then
+        return 0
+    fi
+    printf '%s\n' "$body" | nyia_safe_write_file "$path" || rc=$?
+    if (( rc == 3 )) && [[ ! -L "$path" ]] && { [[ ! -e "$path" ]] || [[ -f "$path" ]]; }; then
+        # No no-follow tool on this host. The run dir is host-private (0700, ours,
+        # never mounted whole), so no container can redirect a plain write there.
+        printf '%s\n' "$body" > "$path" || return 1
+        rc=0
+    fi
+    return "$rc"
+}
+
+# Create explanation files for excluded content (in the host-private run dir).
+# Returns 1 when they cannot be created safely: the caller must not mount anything.
+setup_explanation_files() {
+    local run_dir
+    run_dir="$(nyia_host_run_dir "$@")" || return 1
+    NYIA_STUB_FILE="$run_dir/nyia-excluded-file.txt"
+    NYIA_STUB_DIR="$run_dir/nyia-excluded-dir"
+    NYIA_CONTROL_STUB_FILE="$run_dir/nyia-control-file.txt"
+    _write_stub_source "$NYIA_STUB_FILE" "$(_excluded_file_explanation)" || return 1
+    _write_stub_source "$NYIA_CONTROL_STUB_FILE" "$(_control_file_explanation)" || return 1
+    nyia_safe_mkdir_control_dir "$NYIA_STUB_DIR" || return 1
+    _write_stub_source "$NYIA_STUB_DIR/README.md" "$(_excluded_dir_explanation)" || return 1
+}
+
+# _stub_setup_or_fail <mounted_dir>... — setup_explanation_files (stub sources outside
+# every mounted dir), or an empty VOLUME_ARGS + error (fail closed: without a safe
+# placeholder nothing may be mounted).
+_stub_setup_or_fail() {
+    if ! setup_explanation_files "$@"; then
+        VOLUME_ARGS=()
+        echo "Nyia Keeper: cannot create the exclusion placeholders safely; refusing to mount the project" >&2
+        return 1
     fi
 }
 
+# The header of a new .nyiakeeper/exclusions.conf (written by exclusions_init, and by
+# every launch that finds no conf: Plan 373 step 9, the conf must exist to be stubbed).
+_exclusions_conf_template() {
+    cat << 'EOF'
+# Nyia Keeper Mount Exclusions Configuration
+# Project-specific patterns to exclude from Docker mounts.
+# Edit this file on the HOST, when no session is running: containers see a placeholder.
+#
+# Pattern matching follows gitignore conventions:
+#
+#   .env                   # File named .env ANYWHERE in the tree (no path separator)
+#   secrets/               # Any directory named 'secrets' anywhere
+#   *.backup               # Matches by extension anywhere (glob)
+#   config/database.yml    # ONLY at project root (has a path separator)
+#   /notes.txt             # ONLY at project root (leading /)
+#   /src/                  # ONLY root-level src/ (leading /)
+#   **/private-logs/       # private-logs/ ANYWHERE, the root included (**/ prefix)
+#   **/config/db.yml       # config/db.yml ANYWHERE, the root included
+#
+# Override exclusions with ! prefix (same rules apply):
+#   !.env.example          # Keep visible anywhere
+#   !config/database.yml   # Keep visible at root only
+#   !**/fixtures/test.key  # Keep visible anywhere
+#
+# Key rules:
+#   - No '/' in pattern  -> matches anywhere (by name)
+#   - Contains '/'       -> anchored to project root
+#   - Leading '/'        -> root-anchored
+#   - '**/' prefix       -> anywhere, the root included
+#   - Trailing '/'       -> directory only (without it: files only)
+#   - '#' at line start  -> comment
+#   - node_modules, vendor, .venv, target ... are not searched inside: a
+#     file pattern never reaches a file in them; hide the dir (node_modules/)
+#   - A '!' line cannot re-include a file inside an excluded directory
+#     (as in gitignore): re-include the directory itself, e.g. !secrets/
+#
+# Note: Built-in security patterns (200+) are always applied first.
+# This file adds project-specific exclusions. Check the result: nyia exclusions list
+
+# Your project-specific exclusions:
+
+EOF
+}
+
 # Classify a user exclusion pattern using gitignore-like semantics.
-# Input:  raw line from exclusions.conf (already stripped of comments/whitespace)
+# Input:  raw line from exclusions.conf (already trimmed, not a comment)
 # Output: prints "strategy:is_dir:is_negation:cleaned_pattern"
 #   strategy:  "basename" (match anywhere) or "root-anchored" (root-level only)
 #   is_dir:    "true" if trailing / was present (directory-only)
 #   is_negation: "true" if ! prefix was present (override/force-include)
-#   cleaned_pattern: pattern with prefixes/suffixes stripped
+#   cleaned_pattern: pattern with prefixes/suffixes stripped. It may itself contain ':'
+#     (Plan 373), so read it as "${classified#*:*:*:}", never "${classified##*:}".
 #
 # Classification rules (gitignore-compliant):
 #   1. Strip ! prefix → negation flag
 #   2. Strip trailing / → is_dir flag
-#   3. **/ prefix → strip, strategy = "basename"
+#   3. **/ prefix → strip, strategy = "basename" (match anywhere; with a '/' left in
+#      the cleaned pattern, e.g. **/a/b, it matches a/b at any depth, the root included)
 #   4. Leading / → strip, strategy = "root-anchored"
 #   5. Contains / → strategy = "root-anchored"
 #   6. No / → strategy = "basename"
@@ -124,131 +303,214 @@ EOF
 # Note: wildcard * can cross path segments in find -path (known divergence from
 # pure gitignore FNM_PATHNAME). Acceptable for exclusion use cases.
 classify_user_pattern() {
-    local raw="$1"
-    local is_negation="false"
-    local is_dir="false"
-    local strategy="basename"
+    _classify_user_pattern_into "$1"
+    printf '%s\n' "$REPLY"
+}
 
-    # Step 1: Detect and strip ! prefix
-    if [[ "$raw" == "!"* ]]; then
-        is_negation="true"
-        raw="${raw#!}"
-    fi
-
-    # Step 2: Detect and strip trailing /
-    if [[ "$raw" == */ ]]; then
-        is_dir="true"
-        raw="${raw%/}"
-    fi
-
-    # Step 3: **/ prefix → basename (explicit match-anywhere)
+# _classify_user_pattern_into <raw> — classify_user_pattern without a fork: sets REPLY.
+_classify_user_pattern_into() {
+    local raw="$1" is_negation="false" is_dir="false" strategy="basename"
+    [[ "$raw" == "!"* ]] && { is_negation="true"; raw="${raw#!}"; }
+    [[ "$raw" == */ ]] && { is_dir="true"; raw="${raw%/}"; }
     if [[ "$raw" == "**/"* ]]; then
         raw="${raw#\*\*/}"
-        strategy="basename"
-        echo "${strategy}:${is_dir}:${is_negation}:${raw}"
-        return 0
-    fi
-
-    # Step 4: Leading / → root-anchored (explicit)
-    if [[ "$raw" == "/"* ]]; then
-        raw="${raw#/}"
+    elif [[ "$raw" == "/"* ]]; then
+        raw="${raw#/}"; strategy="root-anchored"
+    elif [[ "$raw" == */* ]]; then
         strategy="root-anchored"
-        echo "${strategy}:${is_dir}:${is_negation}:${raw}"
-        return 0
     fi
-
-    # Step 5: Contains / → root-anchored (implicit, gitignore convention)
-    if [[ "$raw" == */* ]]; then
-        strategy="root-anchored"
-        echo "${strategy}:${is_dir}:${is_negation}:${raw}"
-        return 0
-    fi
-
-    # Step 6: No / → basename (match anywhere)
-    echo "${strategy}:${is_dir}:${is_negation}:${raw}"
+    REPLY="${strategy}:${is_dir}:${is_negation}:${raw}"
 }
 
-# Get user-defined exclusion patterns from .nyiakeeper/exclusions.conf
-get_user_exclusion_patterns() {
-    local project_path="${1:-$(pwd)}"
-    local exclusions_file="$project_path/.nyiakeeper/exclusions.conf"
-    
-    # If file doesn't exist, return nothing
-    [[ -f "$exclusions_file" ]] || return 0
-    
-    # Read file line by line, skip comments and empty lines
-    while IFS= read -r line; do
-        # Skip comments and empty lines
-        [[ -z "$line" ]] && continue
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ "$line" =~ ^[[:space:]]*! ]] && continue  # Override lines handled by get_user_override_patterns/dirs
-        
-        # Trim whitespace
-        line=$(echo "$line" | xargs)
-        [[ -z "$line" ]] && continue
-        
-        # If line ends with /, it's a directory pattern - skip it here
-        [[ "$line" =~ /$ ]] && continue
-
-        # Skip path patterns (containing /) — handled by get_user_exclusion_file_paths()
-        [[ "$line" == */* ]] && continue
-
-        # Output the pattern (basename only)
-        echo "$line"
-    done < "$exclusions_file"
+# _exclusion_trim <line> — sets REPLY to the line without leading/trailing whitespace
+# (CR included, so a CRLF conf works). Pure bash (Plan 373 N8): the old `echo | xargs`
+# dropped a line holding an apostrophe and ate backslashes.
+_exclusion_trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    REPLY="${s%"${s##*[![:space:]]}"}"
 }
 
-# Get user-defined directory exclusion patterns
-get_user_exclusion_dirs() {
-    local project_path="${1:-$(pwd)}"
-    local exclusions_file="$project_path/.nyiakeeper/exclusions.conf"
-    
-    # If file doesn't exist, return nothing
-    [[ -f "$exclusions_file" ]] || return 0
-    
-    # Read file line by line, skip comments and empty lines
-    while IFS= read -r line; do
-        # Skip comments and empty lines
-        [[ -z "$line" ]] && continue
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ "$line" =~ ^[[:space:]]*! ]] && continue  # Override lines handled by get_user_override_patterns/dirs
-        
-        # Trim whitespace
-        line=$(echo "$line" | xargs)
-        [[ -z "$line" ]] && continue
-        
-        # Only process lines ending with / (directory patterns)
-        if [[ "$line" =~ /$ ]]; then
-            local dir_name="${line%/}"
-            # Skip path-based dir patterns (containing /) — handled by get_user_exclusion_dir_paths()
-            [[ "$dir_name" == */* ]] && continue
-            # Output basename dir pattern
-            echo "$dir_name"
+# _exclusion_unquote <pattern> — sets REPLY to <pattern> with its shell quotes removed,
+# as dev's `echo "$line" | xargs` did (review MF-2: `"*.priv"` and `'*.priv'` must keep
+# hiding *.priv). A matched "..." or '...' pair is dropped wherever it sits, its content
+# kept literally. Deliberate differences from xargs (Plan 373 N8/R7): an unbalanced quote
+# keeps the whole pattern literal (xargs dropped the line: `it's.key` hid nothing), and a
+# backslash outside quotes is kept with the next char for the glob (so `\"` is a literal
+# quote, never an opener). A leading `!` stays the override marker; a `!` that only
+# appears once the quotes are gone (`"!x"`) was a literal name in dev, so it is escaped.
+# A final unpaired backslash is dropped, as xargs did (security review R2: `foo\` hid
+# `foo` in dev; kept, it is a broken glob that matches nothing).
+_exclusion_unquote() {
+    local s="$1" out="" q="" c bang="" i
+    [[ "$s" == *[\"\']* || "$s" == *\\ ]] || { REPLY="$s"; return 0; }
+    [[ "$s" == "!"* ]] && { bang="!"; s="${s#!}"; }
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        if [[ -n "$q" ]]; then
+            [[ "$c" == "$q" ]] && q="" || out+="$c"
+        elif [[ "$c" == '"' || "$c" == "'" ]]; then q="$c"
+        elif [[ "$c" == '\' ]]; then
+            (( i + 1 < ${#s} )) && out+="$c${s:i+1:1}"; i=$((i + 1))
+        else out+="$c"; fi
+    done
+    [[ -n "$q" ]] && { REPLY="$1"; return 0; }          # unbalanced: literal (N8)
+    [[ -z "$bang" && "$out" == "!"* ]] && out="\\$out"   # "!x" = the name !x
+    REPLY="$bang$out"
+}
+
+# Bounds on exclusions.conf (Plan 373 review MF-1). Every pattern becomes a find
+# argument, and the kernel refuses one argument over 128 KiB (MAX_ARG_STRLEN) and an
+# argv+env over ARG_MAX (2 MiB on Linux, 1 MiB on macOS); then find never runs. With
+# these caps the largest find argv stays well under 1 MiB for a project path of normal
+# length (about 2 copies of the 128 KiB of pattern text, plus 2 copies of the project
+# path per pattern). A pattern longer than PATH_MAX (4096) matches no real path, and
+# 1000 patterns is far beyond any hand-written conf; the count also bounds the pure-bash
+# `!` matching (matched paths x overrides). Over a cap the launch is REFUSED, never
+# truncated: a dropped positive line would hide less.
+EXCLUSION_CONF_MAX_BYTES=131072
+EXCLUSION_CONF_MAX_PATTERNS=1000
+EXCLUSION_PATTERN_MAX_BYTES=4096
+
+# _exclusion_conf_file <base> — REPLY = the exclusions.conf that governs <base>. WHY a dynamic scope pair
+# and not an argument through every scan function: the scan has one caller that differs, a member of a
+# consolidated workspace, whose conf is a private snapshot of projects/<id>/exclusions.conf (R4).
+_exclusion_conf_file() {
+    REPLY="$1/.nyiakeeper/exclusions.conf"
+    if [[ -n "${_NYIA_EXCL_CONF_BASE:-}" && "$1" == "$_NYIA_EXCL_CONF_BASE" ]]; then REPLY="$_NYIA_EXCL_CONF_FILE"; fi
+}
+
+# exclusion_conf_check_limits <project> — 0 when the conf is within the bounds (or
+# absent); else 1 with a "refusing to launch" message naming the bound.
+exclusion_conf_check_limits() {
+    local conf size
+    _exclusion_conf_file "$1"; conf="$REPLY"
+    [[ -f "$conf" ]] || return 0
+    size="$(wc -c < "$conf" 2>/dev/null)"; size="${size//[[:space:]]/}"
+    if [[ ! "$size" =~ ^[0-9]+$ ]] || (( size > ${EXCLUSION_CONF_MAX_BYTES:-131072} )); then
+        _refuse_conf_limit "$conf" "it is ${size:-unreadable} bytes, the limit is ${EXCLUSION_CONF_MAX_BYTES:-131072}"
+        return 1
+    fi
+    _exclusion_conf_patterns_within_limits "$conf"
+}
+
+# _exclusion_conf_patterns_within_limits <conf> — the per-pattern length (in BYTES:
+# LC_ALL=C) and the pattern count, comments and blank lines not counted.
+_exclusion_conf_patterns_within_limits() {
+    local line count=0 max_len="${EXCLUSION_PATTERN_MAX_BYTES:-4096}" LC_ALL=C
+    local max_n="${EXCLUSION_CONF_MAX_PATTERNS:-1000}"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        _exclusion_trim "$line"
+        [[ -z "$REPLY" || "$REPLY" == "#"* ]] && continue
+        if (( ${#REPLY} > max_len )); then
+            _refuse_conf_limit "$1" "a pattern is ${#REPLY} bytes long, the limit is $max_len"; return 1
         fi
-    done < "$exclusions_file"
+        if (( ++count > max_n )); then
+            _refuse_conf_limit "$1" "it has more than $max_n patterns"; return 1
+        fi
+    done < "$1"
+    return 0
 }
 
-# Get user-defined file exclusion patterns that contain path separators.
-# These patterns require `find -path` instead of `find -name`.
-# Examples: config/database.yml, config/*.yml, docs/internal/secrets.key
+_refuse_conf_limit() {
+    echo "Nyia Keeper: refusing to launch: $1 is too large to scan safely ($2); shorten it" >&2
+}
+
+# _exclusion_conf_lines <project> — the classified pattern lines of the project's
+# exclusions.conf, one per line (comments, blank lines and empty patterns dropped).
+_exclusion_conf_lines() {
+    local conf line
+    _exclusion_conf_file "$1"; conf="$REPLY"
+    [[ -f "$conf" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        _exclusion_trim "$line"
+        [[ -z "$REPLY" || "$REPLY" == "#"* ]] && continue
+        _exclusion_unquote "$REPLY"
+        _classify_user_pattern_into "$REPLY"
+        [[ -n "${REPLY#*:*:*:}" ]] && printf '%s\n' "$REPLY"
+    done < "$conf"
+    return 0
+}
+
+# _exclusion_override_entries <project> — one "<classified>\0<line as written>\0" pair per
+# `!` line of the conf, classified as _exclusion_conf_lines does (so a quoted "!x", a
+# literal name, is not one). For messages only: the OD-1 warning and the upgrade notice
+# name the line the user wrote, not its normalised form.
+_exclusion_override_entries() {
+    local conf line orig neg
+    _exclusion_conf_file "$1"; conf="$REPLY"
+    [[ -f "$conf" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        _exclusion_trim "$line"; orig="$REPLY"
+        [[ "$orig" == "!"* ]] || continue
+        _exclusion_unquote "$orig"
+        _classify_user_pattern_into "$REPLY"
+        neg="${REPLY#*:*:}"; neg="${neg%%:*}"   # field 3 (a cleaned name may hold ':')
+        [[ "$neg" == true && -n "${REPLY#*:*:*:}" ]] && printf '%s\0%s\0' "$REPLY" "$orig"
+    done < "$conf"
+    return 0
+}
+
+# _user_patterns <project> <is_dir> <is_negation> <kind> — the cleaned user patterns
+# of one class. kind: "name" (no '/', for find -name), "path" (root-anchored cleaned,
+# or "**/a/b" for a match-anywhere pattern that holds a '/'), "raw" (as written, minus
+# the '!' and the trailing '/'; read back by is_path_overridden).
+_user_patterns() {
+    local want_dir="$2" want_neg="$3" kind="$4" c strategy is_dir neg cleaned
+    while IFS= read -r c; do
+        strategy="${c%%:*}"; is_dir="${c#*:}"; is_dir="${is_dir%%:*}"
+        neg="${c#*:*:}"; neg="${neg%%:*}"; cleaned="${c#*:*:*:}"
+        [[ "$is_dir" == "$want_dir" && "$neg" == "$want_neg" ]] || continue
+        case "$kind" in
+            name) [[ "$strategy" == basename && "$cleaned" != */* ]] && printf '%s\n' "$cleaned" ;;
+            path) _user_path_form "$strategy" "$cleaned" ;;
+            raw)  _user_raw_form "$strategy" "$cleaned" ;;
+        esac
+    done < <(_exclusion_conf_lines "$1")
+    return 0
+}
+
+# _user_path_form <strategy> <cleaned> — the find -path form of a pattern that holds a
+# '/' or is root-anchored (nothing for a plain basename: that one is a find -name).
+# A root-anchored pattern with no '/' left keeps a leading '/' ("/x"), so the matcher
+# still anchors it instead of taking it for a basename.
+_user_path_form() {
+    if [[ "$1" == root-anchored && "$2" != */* ]]; then
+        printf '/%s\n' "$2"
+    elif [[ "$1" == root-anchored ]]; then
+        printf '%s\n' "$2"
+    elif [[ "$2" == */* ]]; then
+        printf '**/%s\n' "$2"
+    fi
+}
+
+# _user_raw_form <strategy> <cleaned> — the override as is_path_overridden reads it.
+_user_raw_form() {
+    if [[ "$1" == root-anchored && "$2" != */* ]]; then
+        printf '/%s\n' "$2"
+    elif [[ "$1" == basename && "$2" == */* ]]; then
+        printf '**/%s\n' "$2"
+    else
+        printf '%s\n' "$2"
+    fi
+}
+
+# Get user-defined exclusion patterns from .nyiakeeper/exclusions.conf: the basename
+# file patterns (no '/', match anywhere; '**/x' is one of them).
+get_user_exclusion_patterns() {
+    _user_patterns "${1:-$(pwd)}" false false name
+}
+
+# Get user-defined directory exclusion patterns (basename dir patterns, 'x/' or '**/x/').
+get_user_exclusion_dirs() {
+    _user_patterns "${1:-$(pwd)}" true false name
+}
+
+# Get user-defined file exclusion patterns that need `find -path`: root-anchored ones
+# ('a/b' and '/a/b' print as "a/b"; '/x' prints as "/x") and match-anywhere ones that
+# hold a '/' ('**/a/b', printed as is).
 get_user_exclusion_file_paths() {
-    local project_path="${1:-$(pwd)}"
-    local exclusions_file="$project_path/.nyiakeeper/exclusions.conf"
-
-    [[ -f "$exclusions_file" ]] || return 0
-
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ "$line" =~ ^[[:space:]]*! ]] && continue
-        line=$(echo "$line" | xargs)
-        [[ -z "$line" ]] && continue
-        # Skip directory patterns (trailing /)
-        [[ "$line" =~ /$ ]] && continue
-        # Only return patterns that contain a path separator
-        [[ "$line" == */* ]] || continue
-        echo "$line"
-    done < "$exclusions_file"
+    _user_patterns "${1:-$(pwd)}" false false path
 }
 
 # Built-in (NON-OVERRIDABLE) file-path exclusions — SECURITY (Plan 314).
@@ -275,7 +537,7 @@ get_builtin_exclusion_file_paths() {
 apply_builtin_file_exclusions() {
     local base_path="$1"
     local container_path="$2"
-    local placeholder="/tmp/nyia-excluded-file.txt"
+    local placeholder="$NYIA_STUB_FILE"
     local rel spec a found
     while IFS= read -r rel; do
         [[ -z "$rel" ]] && continue
@@ -293,51 +555,19 @@ apply_builtin_file_exclusions() {
     done < <(get_builtin_exclusion_file_paths)
 }
 
-# Get user-defined directory exclusion patterns that contain path separators.
-# These patterns require `find -path` on `-type d` instead of `find -name`.
-# Examples: internal-docs/secrets/, config/private/
-# Strips trailing / for consistency with find -path.
+# Get user-defined directory exclusion patterns that need `find -path` on `-type d`
+# (same forms as get_user_exclusion_file_paths, trailing '/' stripped).
 get_user_exclusion_dir_paths() {
-    local project_path="${1:-$(pwd)}"
-    local exclusions_file="$project_path/.nyiakeeper/exclusions.conf"
-
-    [[ -f "$exclusions_file" ]] || return 0
-
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ "$line" =~ ^[[:space:]]*! ]] && continue
-        line=$(echo "$line" | xargs)
-        [[ -z "$line" ]] && continue
-        # Only directory patterns (trailing /)
-        [[ "$line" =~ /$ ]] || continue
-        local dir_name="${line%/}"
-        # Only return patterns that contain a path separator (after stripping trailing /)
-        [[ "$dir_name" == */* ]] || continue
-        echo "$dir_name"
-    done < "$exclusions_file"
+    _user_patterns "${1:-$(pwd)}" true false path
 }
 
 # Get user-defined override patterns (files) from .nyiakeeper/exclusions.conf
 # Lines starting with ! negate an exclusion — the file stays visible to the container.
 # !filename      = basename match (matches any path ending in that name)
 # !path/to/file  = exact relative path match
+# Printed without the '!' (a root-anchored basename keeps its '/', '**/a/b' its '**/').
 get_user_override_patterns() {
-    local project_path="${1:-$(pwd)}"
-    local exclusions_file="$project_path/.nyiakeeper/exclusions.conf"
-
-    [[ -f "$exclusions_file" ]] || return 0
-
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ ! "$line" =~ ^[[:space:]]*! ]] && continue  # Only ! lines
-        line=$(echo "$line" | xargs)
-        line="${line#!}"  # Strip leading !
-        [[ -z "$line" ]] && continue
-        [[ "$line" =~ /$ ]] && continue  # Skip dir overrides (handled separately)
-        echo "$line"
-    done < "$exclusions_file"
+    _user_patterns "${1:-$(pwd)}" false true raw
 }
 
 # Get user-defined override patterns (directories) from .nyiakeeper/exclusions.conf
@@ -345,26 +575,17 @@ get_user_override_patterns() {
 # !dirname/       = basename match (any directory with that name)
 # !path/to/dir/   = exact relative path match
 get_user_override_dirs() {
-    local project_path="${1:-$(pwd)}"
-    local exclusions_file="$project_path/.nyiakeeper/exclusions.conf"
-
-    [[ -f "$exclusions_file" ]] || return 0
-
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ ! "$line" =~ ^[[:space:]]*! ]] && continue  # Only ! lines
-        line=$(echo "$line" | xargs)
-        line="${line#!}"  # Strip leading !
-        [[ -z "$line" ]] && continue
-        if [[ "$line" =~ /$ ]]; then
-            echo "${line%/}"  # Remove trailing slash for consistency
-        fi
-    done < "$exclusions_file"
+    _user_patterns "${1:-$(pwd)}" true true raw
 }
 
-# Get common sensitive file patterns
+# Get common sensitive file patterns: the built-ins, then the user's basename patterns.
 get_exclusion_patterns() {
+    get_builtin_exclusion_patterns
+    get_user_exclusion_patterns "${1:-$(pwd)}"
+}
+
+# The built-in sensitive file patterns, space-separated (none holds a space).
+get_builtin_exclusion_patterns() {
     # Core secrets (but preserve .nyiakeeper/creds/ directory - assistants need those)
     # Exclude .env files at project root (security risk) but allow in subdirs
     echo ".env *.key *.pem *.pfx *.p12 *.ppk *secret* *password* id_rsa id_dsa id_ecdsa id_ed25519"
@@ -503,14 +724,16 @@ get_exclusion_patterns() {
     
     # === LICENSES & MISC ===
     echo "*.license license.key license.txt"
-    
-    # === USER-DEFINED PATTERNS ===
-    # Add patterns from .nyiakeeper/exclusions.conf
-    get_user_exclusion_patterns "${1:-$(pwd)}"
 }
 
-# Get sensitive directory patterns  
+# Get sensitive directory patterns: the built-ins, then the user's basename dir patterns.
 get_exclusion_dirs() {
+    get_builtin_exclusion_dirs
+    get_user_exclusion_dirs "${1:-$(pwd)}"
+}
+
+# The built-in sensitive directory names, space-separated.
+get_builtin_exclusion_dirs() {
     # === CLOUD PROVIDERS === (but NOT .nyiakeeper/creds/ - assistants need that)
     echo ".aws .gcloud .azure .digitalocean .linode .vultr"
     
@@ -561,10 +784,6 @@ get_exclusion_dirs() {
 
     # === INFRASTRUCTURE ===
     echo ".packer .kitchen .inspec"
-    
-    # === USER-DEFINED DIRECTORIES ===
-    # Add directory patterns from .nyiakeeper/exclusions.conf
-    get_user_exclusion_dirs "${1:-$(pwd)}"
 }
 
 # Bare-word directory patterns that are only safe near the project root.
@@ -586,6 +805,131 @@ get_shallow_exclusion_dirs() {
 # These use -path "*/$pattern" to match correctly.
 get_exclusion_path_patterns() {
     echo ".github/secrets .gitlab/secrets .devcontainer/secrets .codespaces/secrets"
+}
+
+# === ONE MATCHER (Plan 373, R1/R2) ===
+# A pattern reaches find (positive side) or exclusion_path_matches (`!` side) in one of
+# three shapes, both sides agreeing:
+#   no '/'       → basename match anywhere      (find -name; basename glob)
+#   "**/a/b"     → a/b at any depth, root too    (-path R/a/b -o -path R/*/a/b; suffix glob)
+#   "a/b", "/x"  → root-anchored                 (-path R/a/b, -path R/x; whole-path glob)
+
+# exclusion_set_case_policy <case_flag> — the `!` side follows the scan's case policy:
+# when the scan uses -iname, overrides match with nocasematch.
+exclusion_set_case_policy() {
+    if [[ "$1" == "-iname" ]]; then EXCLUSION_MATCH_NOCASE=true; else EXCLUSION_MATCH_NOCASE=false; fi
+}
+
+# compile_exclusion_patterns <raw_override>... — classify every override ONCE (no fork)
+# into the global array EXCLUSION_COMPILED, for exclusion_matches_any.
+compile_exclusion_patterns() {
+    local p
+    EXCLUSION_COMPILED=()
+    for p in "$@"; do
+        [[ -z "$p" ]] && continue
+        _classify_user_pattern_into "!$p"
+        [[ -n "${REPLY#*:*:*:}" ]] && EXCLUSION_COMPILED+=("$REPLY")
+    done
+    return 0
+}
+
+# exclusion_path_matches <rel_path> <classified> — 0 when the classified pattern matches
+# the relative path. Globs as in find: '*' crosses '/', a backslash escapes.
+exclusion_path_matches() {
+    local rel="$1" strategy="${2%%:*}" cleaned="${2#*:*:*:}" rc=1 restore=false
+    [[ -z "$cleaned" || -z "$rel" ]] && return 1
+    if [[ "${EXCLUSION_MATCH_NOCASE:-false}" == "true" ]] && ! shopt -q nocasematch; then
+        shopt -s nocasematch; restore=true
+    fi
+    # shellcheck disable=SC2053,SC2254  # the pattern side is a glob on purpose
+    if [[ "$strategy" == "root-anchored" ]]; then
+        [[ "$rel" == $cleaned ]] && rc=0
+    elif [[ "$cleaned" == */* ]]; then
+        { [[ "$rel" == $cleaned ]] || [[ "$rel" == */$cleaned ]]; } && rc=0
+    else
+        [[ "${rel##*/}" == $cleaned ]] && rc=0
+    fi
+    [[ "$restore" == "true" ]] && shopt -u nocasematch
+    return "$rc"
+}
+
+# exclusion_matches_any <rel_path> <classified>... — 0 when one of them matches.
+exclusion_matches_any() {
+    local rel="$1" c
+    shift
+    for c in "$@"; do
+        exclusion_path_matches "$rel" "$c" && return 0
+    done
+    return 1
+}
+
+# _exclusion_glob_escape <path> — sets REPLY to <path> with find glob characters escaped,
+# so a project path holding '*', '?', '[' or '\' is matched literally by -path.
+_exclusion_glob_escape() {
+    local s="${1//\\/\\\\}"
+    s="${s//\*/\\*}"; s="${s//\?/\\?}"; s="${s//\[/\\[}"
+    REPLY="$s"
+}
+
+# _exclusion_expr_add <out_array> <root> <pattern> <name_flag> <path_flag> — append the
+# find test for one pattern (shapes above) to <out_array>, joined with -o.
+_exclusion_expr_add() {
+    local -n _xe_out="$1"
+    local p="$3" nf="$4" pf="$5" er
+    [[ -z "$p" ]] && return 0
+    (( ${#_xe_out[@]} )) && _xe_out+=("-o")
+    if [[ "$p" != */* ]]; then _xe_out+=("$nf" "$p"); return 0; fi
+    _exclusion_glob_escape "$2"; er="$REPLY"
+    if [[ "$p" == "**/"* ]]; then
+        _xe_out+=("$pf" "$er/${p#\*\*/}" "-o" "$pf" "$er/*/${p#\*\*/}")
+    elif [[ "$p" == /* ]]; then
+        _xe_out+=("$pf" "$er$p")
+    else
+        _xe_out+=("$pf" "$er/$p")
+    fi
+}
+
+# exclusion_build_find_expr <out_array> <root> <name_flag> <path_flag> — read one
+# pattern per line on stdin into <out_array> (never split on spaces: a user pattern may
+# hold one, Plan 373).
+exclusion_build_find_expr() {
+    local -n _xb_out="$1"
+    local p
+    _xb_out=()
+    while IFS= read -r p; do
+        _exclusion_expr_add "$1" "$2" "$p" "$3" "$4"
+    done
+}
+
+# Pattern sources for the scan, ONE pattern per line. Built-ins never hold a space, so
+# they are split on spaces; a built-in that holds a '/' is matched by path anywhere (R2,
+# N4: find -name never matches a '/').
+_exclusion_file_pattern_lines() {
+    local p
+    local -a words
+    while read -ra words; do
+        for p in "${words[@]}"; do
+            if [[ "$p" == */* ]]; then printf '**/%s\n' "$p"; else printf '%s\n' "$p"; fi
+        done
+    done < <(get_builtin_exclusion_patterns)
+    get_user_exclusion_patterns "$1"
+}
+
+_exclusion_dir_pattern_lines() {
+    get_builtin_exclusion_dirs | tr ' ' '\n'
+    get_user_exclusion_dirs "$1"
+}
+
+_exclusion_shallow_pattern_lines() {
+    get_shallow_exclusion_dirs | tr ' ' '\n'
+}
+
+_exclusion_path_dir_pattern_lines() {
+    local p
+    local -a words
+    while read -ra words; do
+        for p in "${words[@]}"; do printf '**/%s\n' "$p"; done
+    done < <(get_exclusion_path_patterns)
 }
 
 # Global array for volume arguments
@@ -614,7 +958,7 @@ is_nyiakeeper_system_path() {
     if [[ "$project_path" == "$nyia_home" ]] || [[ "$(realpath "$project_path")" == "$(realpath "$nyia_home")" ]]; then
         # Check if file is in protected Nyia Keeper directories
         case "$file_path" in
-            claude/*|codex/*|gemini/*|opencode/*|data/*|config/*|bin/*|lib/*|docker/*)
+            claude/*|codex/*|opencode/*|data/*|config/*|bin/*|lib/*|docker/*)
                 return 0  # True - this is a system path
                 ;;
         esac
@@ -640,6 +984,260 @@ is_path_under_excluded_dir() {
     return 1  # False - not under any excluded directory
 }
 
+# === CONTROL PATH + NAME GUARDS (Plan 373, R0) ===
+
+# nyia_control_path_guard <base> — refuse (1, with an error naming the path) when
+# <base>/.nyiakeeper is a symlink or not a dir, or when the cache, meta or conf is a
+# symlink, not a regular file, or has a second hard link. WHY: the project is
+# container-writable; such a path was planted to redirect a host write or read, to hang
+# the launch (a FIFO), or to keep a writable name for a control file (B2).
+nyia_control_path_guard() {
+    local base="$1" dir="$1/.nyiakeeper" f
+    if [[ -L "$dir" ]] || { [[ -e "$dir" ]] && [[ ! -d "$dir" ]]; }; then
+        echo "Nyia Keeper: refusing to launch: $dir is a symlink or not a directory (remove it on the host)" >&2
+        return 1
+    fi
+    for f in .excluded-files.cache .cache-meta exclusions.conf workspace.conf; do
+        _control_file_guard "$dir/$f" "$base" || return 1
+    done
+    return 0
+}
+
+# _control_file_guard <file> <base> — 0 when <file> is absent, or a regular file with
+# exactly one name. Phase C review B2 (VM-verified): a hard link planted by a container
+# BEFORE the upgrade is a second name for the same inode; the binds cover only the
+# .nyiakeeper name, so writing through the link changes what the next launch hides. A
+# container can no longer create one (EXDEV across the bind), so refusing is never a
+# false alarm caused by Nyia. WHY refuse, not re-create on a fresh inode: the content
+# may already have been rewritten through the link; the user must look at it.
+_control_file_guard() {
+    if [[ -L "$1" ]] || { [[ -e "$1" ]] && [[ ! -f "$1" ]]; }; then
+        echo "Nyia Keeper: refusing to launch: $1 is a symlink or not a regular file (remove it on the host)" >&2
+        return 1
+    fi
+    [[ -e "$1" ]] || return 0
+    _nyia_single_link "$1" && return 0
+    echo "Nyia Keeper: refusing to launch: $1 has a second hard link, a name that a container can write through. On the host, check its content, then remove the other name (find '$2' -samefile '$1') or replace the file with a copy of itself" >&2
+    return 1
+}
+
+# _scan_name_ok <rel_path> <container_base> — the name guard used by every scan loop:
+# 0 when the name is safe; otherwise its nearest safe ancestor is stubbed (or the scan
+# is refused) and 1 tells the loop to skip it. One helper, not twelve pasted copies.
+_scan_name_ok() {
+    _exclusion_name_is_safe "$1" && return 0
+    _stub_unsafe_name_ancestor "$1" "$2" || true
+    return 1
+}
+
+# _volume_args_drop_under <container_dir> — remove every mount whose destination lies
+# under <container_dir>/ (a ro dir stub cannot hold nested mountpoints).
+_volume_args_drop_under() {
+    local prefix="$1/" i dst
+    local -a kept=()
+    for (( i = 0; i < ${#VOLUME_ARGS[@]}; i++ )); do
+        if [[ "${VOLUME_ARGS[i]}" == "-v" || "${VOLUME_ARGS[i]}" == "--mount" ]]; then
+            _volume_arg_destination "${VOLUME_ARGS[i]}" "${VOLUME_ARGS[i+1]}"; dst="$REPLY"
+            if [[ "$dst" == "$prefix"* ]]; then i=$((i + 1)); continue; fi
+            kept+=("${VOLUME_ARGS[i]}" "${VOLUME_ARGS[i+1]}"); i=$((i + 1))
+        else
+            kept+=("${VOLUME_ARGS[i]}")
+        fi
+    done
+    VOLUME_ARGS=("${kept[@]}")
+}
+
+# _stub_unsafe_name_ancestor <rel_path> <container_base> — the name-guard fallback.
+# Stubs the nearest ancestor dir whose relative path is safe (dropping mounts already
+# made inside it); uses the caller's scanned_excluded_dirs. With no safe ancestor (the
+# name sits at the root, or every component is unsafe) the scan is REFUSED: the user
+# renames or deletes the file. Either way the scan is uncacheable.
+_stub_unsafe_name_ancestor() {
+    local rel="$1" container_base="$2" anc="$1"
+    # shellcheck disable=SC2034  # read by write_exclusions_cache (exclusions-cache-utils.sh)
+    EXCLUSION_SCAN_UNCACHEABLE=true
+    while [[ "$anc" == */* ]]; do
+        anc="${anc%/*}"
+        _exclusion_name_is_safe "$anc" || continue
+        # "$anc/x": true when anc IS an excluded dir or lies under one (already hidden).
+        is_path_under_excluded_dir "$anc/x" "${scanned_excluded_dirs[@]}" && return 0
+        _volume_args_drop_under "$container_base/$anc"
+        scanned_excluded_dirs+=("$anc")
+        VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$container_base/$anc:ro")
+        print_verbose "Excluding directory (parent of an unsafe file name): $anc"
+        return 0
+    done
+    _refuse_unsafe_name "$rel"
+}
+
+# _refuse_unsafe_name <rel_path> — mark the scan refused and name the file as typed
+# (escaped only when it holds control characters).
+_refuse_unsafe_name() {
+    EXCLUSION_SCAN_REFUSED=true
+    nyia_display_safe "$1"
+    echo "Nyia Keeper: refusing to launch: $REPLY has a control character, ',' or ':' in its name and no safe parent directory to hide instead; rename or delete it on the host" >&2
+    return 1
+}
+
+# The UTF-8 bidi embedding/override/isolate controls (U+202A-202E, U+2066-2069): not
+# [[:cntrl:]] bytes, but they reorder what the terminal shows (a name can pose as another).
+_NYIA_BIDI_SEQS=($'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae'
+    $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9')
+
+# nyia_display_safe <text> — REPLY = <text> fit for the host terminal (phase D SF1).
+# WHY: file names and conf lines are container-controlled; raw, an ESC sequence moves
+# the cursor, rewrites earlier lines or sets the title, and a newline fakes a line. Text
+# holding a control byte (ESC, CR, LF, TAB, DEL...) or a bidi control is shown as a
+# shell-quoted $'...' string (every such byte visible as an escape); other text as is.
+nyia_display_safe() {
+    local LC_ALL=C seq
+    REPLY="$1"
+    if [[ ! "$1" =~ [[:cntrl:]] ]]; then
+        for seq in "${_NYIA_BIDI_SEQS[@]}"; do [[ "$1" == *"$seq"* ]] && break; seq=""; done
+        [[ -z "$seq" ]] && return 0
+    fi
+    REPLY="$(printf '%q' "$1")"
+}
+
+# === CONTROL FILES (Plan 373 step 9, R4, D-20261018-CONTROL-FILES-MODES) ===
+# In every container, before any user pattern and whatever `!` says: `.nyiakeeper` is
+# bound onto itself (a mount point cannot be renamed or removed, so the file binds below
+# cannot be bypassed by `mv .nyiakeeper x`; N11), the state-dir cache (Plan 363) is bound
+# read-only at the in-project path (the entrypoint reads it), and the conf and meta are stubbed (no container may read or
+# plant what the next launch hides). The host rewrites these files in place only (same
+# inode, nyia_safe_write_under), because a rename would detach the live binds (N12).
+# workspace.conf (Plan 376) is the real file, bound read-only: readable on purpose (it is no secret to the
+# session that mounts those repos), and a container must not choose what the next launch mounts.
+NYIA_CONTROL_FILES=(exclusions.conf .cache-meta .excluded-files.cache workspace.conf)
+
+# _is_control_file_rel <rel> — 0 for a control file of the scanned base: it gets its own
+# mount, so the scan never stubs it (one mount per destination; the control mount wins).
+_is_control_file_rel() {
+    local f
+    for f in "${NYIA_CONTROL_FILES[@]}"; do [[ "$1" == ".nyiakeeper/$f" ]] && return 0; done
+    return 1
+}
+
+# nyia_ensure_control_files <base> <with_cache:true|false> — create `.nyiakeeper/` and
+# any missing control file before the mounts: a bind needs an existing source and
+# target (Docker would create a missing target as root), and a file the container could
+# create itself would be config planted for the next launch. A missing conf gets the
+# init header (never empty); the meta and cache are created empty. The path guard ran
+# first, so nothing here is a link; every write is no-follow. 1 = refuse the launch.
+nyia_ensure_control_files() {
+    local base="$1" with_cache="$2" f
+    nyia_safe_mkdir_control_dir "$base/.nyiakeeper" || return 1
+    if [[ ! -e "$base/.nyiakeeper/exclusions.conf" ]]; then
+        _exclusions_conf_template | _create_absent_control_file "$base" exclusions.conf || return 1
+    fi
+    # Plan 376 R0a: the read-only bind needs a source, or Docker would leave a root-owned one. An
+    # existing file is never rewritten. The comment-only template means normal mode (R0b).
+    if [[ ! -e "$base/.nyiakeeper/workspace.conf" ]]; then
+        nyia_workspace_conf_template | _create_absent_control_file "$base" workspace.conf || return 1
+    fi
+    for f in .cache-meta .excluded-files.cache; do
+        [[ "$f" == .excluded-files.cache && "$with_cache" != true ]] && continue
+        [[ -e "$base/.nyiakeeper/$f" ]] && continue
+        _create_absent_control_file "$base" "$f" < /dev/null || return 1
+    done
+}
+
+# _create_absent_control_file <base> <name>  (body on stdin) — the no-follow writer; on a
+# host with no no-follow tool (rc 3), an O_EXCL create (bash noclobber) in the pinned
+# .nyiakeeper dir instead: it fails on a planted link or on any file that appeared at the
+# name, and creating is all that is needed here. WHY not refuse: then a host without GNU
+# dd or perl could never launch a new project (phase A keeps those hosts working).
+# Residual (no-tool hosts only): a link to a non-regular file raced in after the check is
+# opened by noclobber without O_EXCL; that needs a running pre-upgrade container.
+_create_absent_control_file() {
+    local rc=0 body dir="$1/.nyiakeeper"
+    body="$(cat; printf x)"; body="${body%x}"
+    printf '%s' "$body" | nyia_safe_write_under "$1" ".nyiakeeper/$2" 2>/dev/null || rc=$?
+    (( rc == 3 )) || return "$rc"
+    ( nyia_pinned_cd "$dir" "$(nyia_physical_path "$dir")" && set -C && printf '%s' "$body" > "./$2" ) 2>/dev/null
+}
+
+# _ensure_control_files_or_fail <base> <with_cache> — nyia_ensure_control_files, or an
+# empty VOLUME_ARGS and an error (without them the control mounts cannot be made).
+_ensure_control_files_or_fail() {
+    nyia_ensure_control_files "$1" "$2" && return 0
+    VOLUME_ARGS=()
+    echo "Nyia Keeper: refusing to launch: cannot create the control files in $1/.nyiakeeper safely" >&2
+    _explain_read_only_control_dir "$1"
+    return 1
+}
+
+# _explain_read_only_control_dir <base> — the fix, when the dir to create in is read-only
+# (QA SF-3). WHY no read-only fallback: mode bits do not stop the container, which runs
+# as the owner (or with the owner's rights on Docker Desktop) and can `chmod u+w` the dir,
+# then plant a conf that the next launch would honour. Nyia must own the files first.
+_explain_read_only_control_dir() {
+    local d="$1/.nyiakeeper"
+    [[ -d "$d" ]] || d="$1"
+    [[ -w "$d" ]] && return 0
+    echo "  $d is read-only. Nyia must create its control files before a container starts (a container running as you could make the dir writable again and plant them). Run: chmod u+w '$d'" >&2
+}
+
+# apply_control_file_protections <base> <container_path> <root|repo> [self_mode] — the R4
+# mounts. Any mount already aimed at one of these destinations is replaced. A repo has no
+# cache, so it gets no cache bind. --mount (not -v) for the cache: it fails closed when the
+# source is missing instead of creating it (a project path holding ',' fails too: L4).
+# self_mode (default rw) is the mode of the mount the path lies in: a nested control dir
+# reached through an ro mount (phase C review D) must not become writable by its bind.
+apply_control_file_protections() {
+    local base="$1" n="$2/.nyiakeeper" kind="$3" f src
+    _volume_args_drop_destination "$n"
+    for f in "${NYIA_CONTROL_FILES[@]}"; do _volume_args_drop_destination "$n/$f"; done
+    VOLUME_ARGS+=("-v" "$base/.nyiakeeper:$n:${4:-rw}")
+    VOLUME_ARGS+=("-v" "$NYIA_CONTROL_STUB_FILE:$n/exclusions.conf:ro")
+    VOLUME_ARGS+=("-v" "$NYIA_CONTROL_STUB_FILE:$n/.cache-meta:ro")
+    VOLUME_ARGS+=("--mount" "type=bind,source=$base/.nyiakeeper/workspace.conf,destination=$n/workspace.conf,readonly")
+    [[ "$kind" == root ]] || return 0
+    if ! src="$(_cache_mount_source "$base")"; then
+        VOLUME_ARGS=()
+        echo "Nyia Keeper: refusing to launch: no usable private cache file for $base" >&2
+        return 1
+    fi
+    VOLUME_ARGS+=("--mount" "type=bind,source=$src,destination=$n/.excluded-files.cache,readonly")
+}
+
+# _cache_mount_source <project> — the state-dir cache, created empty when absent: --mount refuses
+# a missing source, and a launch whose cache write was skipped must still start. Nothing but the
+# host reaches the state dir, so a plain exclusive create is enough.
+_cache_mount_source() {
+    local f
+    f="$(exclusions_cache_file "$1")" || return 1
+    [[ ! -L "$f" ]] || return 1
+    [[ -e "$f" ]] || ( umask 077; set -C; : > "$f" ) 2>/dev/null || return 1
+    [[ -f "$f" ]] && printf '%s\n' "$f"
+}
+
+# _volume_arg_destination <-v|--mount> <spec> — sets REPLY to the mount's destination.
+_volume_arg_destination() {
+    REPLY="$2"
+    if [[ "$1" == "--mount" ]]; then
+        REPLY="${REPLY#*destination=}"; REPLY="${REPLY%%,*}"
+    else
+        REPLY="${REPLY#*:}"; REPLY="${REPLY%:*}"
+    fi
+}
+
+# _volume_args_drop_destination <container_path> — remove every mount aimed exactly at it.
+_volume_args_drop_destination() {
+    local i
+    local -a kept=()
+    for (( i = 0; i < ${#VOLUME_ARGS[@]}; i++ )); do
+        if [[ "${VOLUME_ARGS[i]}" == "-v" || "${VOLUME_ARGS[i]}" == "--mount" ]]; then
+            _volume_arg_destination "${VOLUME_ARGS[i]}" "${VOLUME_ARGS[i+1]:-}"
+            [[ "$REPLY" == "$1" ]] || kept+=("${VOLUME_ARGS[i]}" "${VOLUME_ARGS[i+1]:-}")
+            i=$((i + 1))
+        else
+            kept+=("${VOLUME_ARGS[i]}")
+        fi
+    done
+    VOLUME_ARGS=("${kept[@]}")
+}
+
 # Check if a directory exclusion pattern is a package-manager cache dir
 # These get writable tmpfs mounts instead of read-only placeholders,
 # so the container can use them (npm cache, cargo fetch, etc.) without
@@ -654,764 +1252,800 @@ is_package_manager_cache_pattern() {
 }
 
 # Check if a relative path is overridden by a user !pattern in exclusions.conf
-# Two match modes:
-# - Basename match: override has no slash → matches basename of rel_path
-# - Exact path match: override contains slash → must match rel_path exactly
+# (the overrides as get_user_override_patterns/dirs print them, without the '!').
+# Same classifier and matcher as the positive side (Plan 373 F1: the basename branch
+# used to glob the RAW override, so every '!**/x' was dead).
 # Returns 0 (true) if overridden, 1 (false) otherwise
 is_path_overridden() {
     local rel_path="$1"
     shift
-    local -a overrides=("$@")
-    local base
-    base=$(basename "$rel_path")
+    compile_exclusion_patterns "$@"
+    exclusion_matches_any "$rel_path" "${EXCLUSION_COMPILED[@]}"
+}
 
-    for override in "${overrides[@]}"; do
-        [[ -z "$override" ]] && continue
-        # Use classifier to determine anchoring strategy for this override
-        local classified
-        classified=$(classify_user_pattern "!$override")
-        local strategy="${classified%%:*}"
+# === THE SINGLE SCAN (Plan 373, R3) ===
+# scan_exclusions is the one place that walks a project for exclusions: the root mount
+# (create_volume_args) and every workspace repo (append_repo_volume_args) use it, so the
+# two can no longer drift. It APPENDS to VOLUME_ARGS. Phase order matters: every dir
+# phase runs before the file phases, so a file inside an excluded dir is never mounted
+# on its own (OD-1: a `!` line cannot reach inside an excluded dir either).
 
-        if [[ "$strategy" == "root-anchored" ]]; then
-            # Root-anchored override: match against relative path from project root
-            # The cleaned pattern is after the last : in classification output
-            local cleaned="${classified##*:}"
-            # Use glob matching for wildcards
-            # shellcheck disable=SC2254
-            if [[ "$rel_path" == $cleaned ]]; then
-                return 0
-            fi
-        else
-            # Basename override: match against basename only
-            # shellcheck disable=SC2254
-            if [[ "$base" == $override ]]; then
-                return 0
-            fi
-        fi
-    done
+# Dependency trees: never descended into (their names collide with sensitive patterns,
+# and walking them is slow). Each one is still TESTED before the scan stops at it: the
+# match test comes first and ends in -false, so the -prune branch runs for every entry
+# (a dependency dir that a pattern names, `node_modules/`, used to hide nothing).
+_SCAN_PRUNE_EXPR=( -false \) -o \( -name node_modules -o -name vendor -o -name site-packages
+    -o -name __pycache__ -o -name .venv -o -name venv -o -name target \) -prune )
+
+# _scan_find <base> <d|f> <maxdepth> <prune:true|false> <find test>... — NUL-separated
+# matches. -mindepth 1: the base itself is never a match (a '**/' pattern matched it).
+# The stream always ENDS with one "$_SCAN_FIND_RC_TAG=<status>" record (review MF-1):
+# a find that could not run (E2BIG, exec failure, signal) must not read as "no match".
+# A real match always starts with "<base>/", so it cannot be mistaken for the record.
+_SCAN_FIND_RC_TAG="__NYIA_FIND_RC"
+_scan_find() {
+    local base="$1" type="$2" depth="$3" prune="$4" rc=0
+    shift 4
+    if (( $# )); then
+        local -a open=() close=()
+        [[ "$prune" == "true" ]] && open=("(") close=("${_SCAN_PRUNE_EXPR[@]}")
+        find "$base" -mindepth 1 -maxdepth "$depth" ${open[@]+"${open[@]}"} -type "$type" \( "$@" \) -print0 \
+            ${close[@]+"${close[@]}"} 2>/dev/null || rc=$?
+    fi
+    printf '%s=%s\0' "$_SCAN_FIND_RC_TAG" "$rc"
+}
+
+# _scan_check_find_status <status|""> — 1: find could not read part of the tree, so
+# find_partial is set and _scan_hide_unreadable_dirs settles it after the phases (FINAL
+# review MF1: this used to warn and mount what find could not read). A missing record or
+# any other status: the phase did not run, so the scan is REFUSED (fail closed;
+# find_failed and find_partial are scan_exclusions' locals; find_failed stops the phases).
+_scan_check_find_status() {
+    case "$1" in
+        0) return 0 ;;
+        1) find_partial=true; return 0 ;;
+    esac
+    EXCLUSION_SCAN_REFUSED=true
+    find_failed=true
+    echo "Nyia Keeper: refusing to launch: the exclusion scan of $base did not complete (find status ${1:-missing}), so nothing would be hidden; check .nyiakeeper/exclusions.conf" >&2
     return 1
 }
 
-# Main function: populate volume arguments array with exclusions
+# _scan_hide_unreadable_dirs — after a find status 1, hide as a whole (dir stub) every
+# directory under <base> that the host cannot list or search.
+# WHY not warn and go on: the session owns the files, so it can chmod a directory that
+# holds a hidden file; the next scan could not look inside and mounted it as is, and the
+# next session restored the mode and read the secret (VM-verified).
+# WHY a stub and not a refusal: root-owned volume dirs (database data) are common in
+# projects; the container cannot read them either, so the stub changes nothing for them.
+# The test is the shell's -r/-x per dir: BSD find has no -readable.
+_scan_hide_unreadable_dirs() {
+    [[ "$find_partial" == true && "$find_failed" != true ]] || return 0
+    local m rc="" found=0
+    while IFS= read -r -d '' m; do
+        if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
+        [[ -r "$m" && -x "$m" ]] && continue
+        found=$((found + 1))
+        _scan_add_unreadable_dir "${m#"$base"/}"
+    done < <(_scan_find "$base" d "$max_depth" false -name '*')
+    _scan_unreadable_verdict "$rc" "$found"
+}
+
+# _scan_add_unreadable_dir <rel> — hide one unreadable dir (scan_exclusions' scope). No
+# `!` line applies: what lies inside is unknown, so nothing shows it is safe to mount.
+_scan_add_unreadable_dir() {
+    local rel="$1"
+    is_path_under_excluded_dir "$rel/x" "${scanned_excluded_dirs[@]}" && return 0
+    _scan_name_ok "$rel" "$cpath" || return 0
+    _volume_args_drop_under "$cpath/$rel"
+    scanned_excluded_dirs+=("$rel")
+    VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$cpath/$rel:ro")
+    print_verbose "Excluding unreadable directory: $rel"
+}
+
+# _scan_unreadable_verdict <find status> <unreadable dirs found> — go on when the status 1
+# is explained by at least one unreadable dir; else refuse (what find missed is unknown,
+# e.g. a dir that changed during the scan). The scan is uncacheable either way: a cache
+# hit would not see a mode the session changes back and forth.
+_scan_unreadable_verdict() {
+    # shellcheck disable=SC2034  # read by write_exclusions_cache (exclusions-cache-utils.sh)
+    EXCLUSION_SCAN_UNCACHEABLE=true
+    if [[ "$1" == 0 || "$1" == 1 ]] && (( $2 > 0 )); then
+        echo "Nyia Keeper: hiding $2 director$( (( $2 == 1 )) && echo y || echo ies) under $base that the host cannot read (their content could not be checked for exclusions); --verbose lists them" >&2
+        return 0
+    fi
+    EXCLUSION_SCAN_REFUSED=true
+    find_failed=true
+    echo "Nyia Keeper: refusing to launch: the exclusion scan of $base could not read part of the tree and found no unreadable directory to hide (did a directory change during the scan?); run the launch again" >&2
+    return 1
+}
+
+# _scan_compile_overrides <base> — the base's `!` lines, classified once (file_ov, dir_ov
+# are scan_exclusions' locals), and ov_cls/ov_src (classified -> line as written, for the
+# OD-1 warning; indexed arrays: a conf line is never an array subscript).
+_scan_compile_overrides() {
+    local -a raw=()
+    local c line
+    mapfile -t raw < <(get_user_override_patterns "$1")
+    compile_exclusion_patterns "${raw[@]}"
+    file_ov=("${EXCLUSION_COMPILED[@]}")
+    mapfile -t raw < <(get_user_override_dirs "$1")
+    compile_exclusion_patterns "${raw[@]}"
+    dir_ov=("${EXCLUSION_COMPILED[@]}")
+    ov_cls=() ov_src=() EXCLUSION_OD1_WARNINGS=() EXCLUSION_OD1_MORE=0
+    while IFS= read -r -d '' c && IFS= read -r -d '' line; do
+        ov_cls+=("$c"); ov_src+=("$line")
+    done < <(_exclusion_override_entries "$1")
+}
+
+# _scan_od1_blocked <rel> <file|dir> — OD-1 (D-20261018-OD1-GITIGNORE): <rel> lies inside
+# an excluded dir, so a `!` line matching it cannot apply (as in gitignore). Called from
+# the very ancestor test that blocks it, so the warning and the rule cannot disagree.
+# Records one warning per line and path in EXCLUSION_OD1_WARNINGS (scan_exclusions' scope).
+_scan_od1_blocked() {
+    local rel="$1" c
+    local -a ovs=("${file_ov[@]}")
+    [[ "$2" == dir ]] && ovs=("${dir_ov[@]}")
+    (( ${#ovs[@]} )) || return 0
+    for c in "${ovs[@]}"; do
+        exclusion_path_matches "$rel" "$c" || continue
+        _scan_excluded_ancestor "$rel"
+        [[ -n "$REPLY" ]] || continue
+        _scan_od1_record "$rel" "$REPLY" "$c"
+    done
+    return 0
+}
+
+# _scan_excluded_ancestor <rel> — REPLY = the shortest excluded dir strictly above <rel>.
+_scan_excluded_ancestor() {
+    local d
+    REPLY=""
+    for d in "${scanned_excluded_dirs[@]}"; do
+        [[ -n "$d" && "$1" == "$d/"* ]] || continue
+        [[ -z "$REPLY" || ${#d} -lt ${#REPLY} ]] && REPLY="$d"
+    done
+    return 0
+}
+
+# _scan_override_source <classified> — the `!` line as written (ov_src), else rebuilt.
+# Compared on strategy + cleaned: the compiled dir overrides lost their trailing '/'.
+_scan_override_source() {
+    local i want="${1%%:*}:${1#*:*:*:}"
+    for (( i = 0; i < ${#ov_cls[@]}; i++ )); do
+        [[ "${ov_cls[i]%%:*}:${ov_cls[i]#*:*:*:}" == "$want" ]] && { printf '%s' "${ov_src[i]}"; return 0; }
+    done
+    printf '!%s' "${1#*:*:*:}"
+}
+
+# At most this many OD-1 warnings are kept (and printed); the rest are only counted in
+# EXCLUSION_OD1_MORE (phase D SF2: planted files must not flood or slow every launch).
+EXCL_OD1_WARN_CAP=20
+
+# _scan_od1_record <rel> <excluded parent> <classified line> — one warning per line and
+# path. Dedup is one lookup in od1_seen (scan_exclusions' local): the old scan over every
+# earlier message was quadratic. Past the cap only the count grows, so the message (a
+# fork, two escapes) is built at most EXCL_OD1_WARN_CAP times. The path and the line are
+# container-controlled, so both are escaped for the terminal (phase D SF1).
+_scan_od1_record() {
+    local key="$3"$'\x1f'"$1" shown_rel
+    [[ -n "${od1_seen["$key"]+x}" ]] && return 0
+    od1_seen["$key"]=1
+    if (( ${#EXCLUSION_OD1_WARNINGS[@]} >= EXCL_OD1_WARN_CAP )); then
+        EXCLUSION_OD1_MORE=$(( EXCLUSION_OD1_MORE + 1 ))
+        return 0
+    fi
+    nyia_display_safe "$1"; shown_rel="$REPLY"
+    nyia_display_safe "$(_scan_override_source "$3")"
+    EXCLUSION_OD1_WARNINGS+=("'$REPLY' cannot apply to $shown_rel: its parent $2/ is excluded; use '!$2/' to re-include that directory")
+}
+
+# od1_more_line — the line that stands for the uncounted warnings ("" when none).
+od1_more_line() {
+    REPLY=""
+    (( ${EXCLUSION_OD1_MORE:-0} > 0 )) || return 0
+    REPLY="...and $EXCLUSION_OD1_MORE more '!' lines that cannot apply (same cause; run 'nyia exclusions list' after fixing the ones above)"
+}
+
+# print_od1_warnings_verbose — the verbose launch reports the OD-1 lines (`list` always).
+print_od1_warnings_verbose() {
+    local w
+    for w in "${EXCLUSION_OD1_WARNINGS[@]}"; do print_verbose "Warning: $w"; done
+    od1_more_line
+    [[ -z "$REPLY" ]] || print_verbose "Warning: $REPLY"
+    return 0
+}
+
+# _scan_add_dir <rel> <tmpfs_ok> — hide one matched dir (scan_exclusions' scope). Dedup by
+# destination: a dir already hidden (or inside a hidden one) is skipped; a dir found by a
+# later phase ABOVE earlier mounts replaces them (a ro stub cannot hold mountpoints).
+_scan_add_dir() {
+    local rel="$1"
+    if is_path_under_excluded_dir "$rel/x" "${scanned_excluded_dirs[@]}"; then
+        _scan_od1_blocked "$rel" dir
+        return 0
+    fi
+    is_nyiakeeper_system_path "$rel" "$base" 2>/dev/null && return 0
+    [[ "$rel" == .nyiakeeper ]] && { _warn_nyiakeeper_dir_pattern; return 0; }
+    if (( ${#dir_ov[@]} )) && exclusion_matches_any "$rel" "${dir_ov[@]}"; then
+        nyia_display_safe "$rel"   # before the name guard: may hold control bytes
+        print_verbose "Override: keeping directory visible: $REPLY"
+        return 0
+    fi
+    _scan_name_ok "$rel" "$cpath" || return 0
+    _volume_args_drop_under "$cpath/$rel"
+    scanned_excluded_dirs+=("$rel")
+    if [[ "$2" == "true" ]] && is_package_manager_cache_pattern "${rel##*/}"; then
+        VOLUME_ARGS+=("--mount" "type=tmpfs,destination=$cpath/$rel,tmpfs-mode=1777")
+    else
+        VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$cpath/$rel:ro")
+    fi
+    print_verbose "Excluding directory: $rel"
+}
+
+# _warn_nyiakeeper_dir_pattern — a pattern matched `.nyiakeeper/` itself: it stays
+# self-bound (step 9; a stub there would also stop the entrypoint reading the cache),
+# and what lies inside it is still scanned file by file. One warning per scan.
+_warn_nyiakeeper_dir_pattern() {
+    [[ "${nyia_dir_warned:-}" == true ]] && return 0
+    nyia_dir_warned=true
+    echo "Nyia Keeper: Warning: a pattern matches the .nyiakeeper/ directory of $base; it is ignored for that directory (its control files are protected anyway)" >&2
+}
+
+# _scan_add_file <rel> — hide one matched file (scan_exclusions' scope), once.
+_scan_add_file() {
+    local rel="$1"
+    _is_control_file_rel "$rel" && return 0
+    is_nyiakeeper_system_path "$rel" "$base" 2>/dev/null && return 0
+    if is_path_under_excluded_dir "$rel" "${scanned_excluded_dirs[@]}"; then
+        _scan_od1_blocked "$rel" file
+        return 0
+    fi
+    [[ -n "${seen_excluded_files[$rel]+x}" ]] && return 0
+    if (( ${#file_ov[@]} )) && exclusion_matches_any "$rel" "${file_ov[@]}"; then
+        nyia_display_safe "$rel"   # before the name guard: may hold control bytes
+        print_verbose "Override: keeping file visible: $REPLY"
+        return 0
+    fi
+    _scan_name_ok "$rel" "$cpath" || return 0
+    seen_excluded_files["$rel"]=1
+    VOLUME_ARGS+=("-v" "$NYIA_STUB_FILE:$cpath/$rel:ro")
+    print_verbose "Excluding file: $rel"
+}
+
+# _scan_dir_phase <maxdepth> <prune> <tmpfs_ok> <pattern source cmd>...
+_scan_dir_phase() {
+    local depth="$1" prune="$2" tmpfs_ok="$3" m rc=""
+    shift 3
+    [[ "$find_failed" == "true" ]] && return 0
+    local -a expr=()
+    exclusion_build_find_expr expr "$base" "$case_flag" "$path_flag" < <("$@")
+    while IFS= read -r -d '' m; do
+        if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
+        _scan_add_dir "${m#"$base"/}" "$tmpfs_ok"
+    done < <(_scan_find "$base" d "$depth" "$prune" "${expr[@]}")
+    _scan_check_find_status "$rc" || true
+}
+
+# _scan_file_phase <pattern source cmd>...
+_scan_file_phase() {
+    local m rc=""
+    [[ "$find_failed" == "true" ]] && return 0
+    local -a expr=()
+    exclusion_build_find_expr expr "$base" "$case_flag" "$path_flag" < <("$@")
+    while IFS= read -r -d '' m; do
+        if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
+        _scan_add_file "${m#"$base"/}"
+    done < <(_scan_find "$base" f "$max_depth" "$prune" "${expr[@]}")
+    _scan_check_find_status "$rc" || true
+}
+
+# scan_exclusions <base> <container_path> — append the placeholder/tmpfs mounts for every
+# excluded path under <base>. The caller checks EXCLUSION_SCAN_REFUSED (name guard).
+scan_exclusions() {
+    local base="$1" cpath="$2" max_depth="${EXCLUSION_MAX_DEPTH:-5}" case_flag path_flag="-path"
+    case_flag="$(get_find_case_args "$base")"
+    [[ "$case_flag" == "-iname" ]] && path_flag="-ipath"   # same case policy for paths (Plan 303)
+    exclusion_set_case_policy "$case_flag"                  # and for the `!` side
+    local -a scanned_excluded_dirs=() file_ov=() dir_ov=() ov_cls=() ov_src=()
+    local -A seen_excluded_files=() od1_seen=()
+    local find_failed=false find_partial=false nyia_dir_warned=false prune=true
+    exclusion_scan_mode; [[ "$REPLY" == deep ]] && prune=false   # deep: dependency dirs too
+    EXCLUSION_OD1_WARNINGS=() EXCLUSION_OD1_MORE=0
+    # Review MF-1: a conf over the bounds is refused before it reaches find.
+    exclusion_conf_check_limits "$base" || { EXCLUSION_SCAN_REFUSED=true; return 0; }
+    _scan_compile_overrides "$base"
+    _scan_dir_phase "$max_depth" "$prune" true _exclusion_dir_pattern_lines "$base"
+    _scan_dir_phase 2 false false _exclusion_shallow_pattern_lines   # bare words: shallow only
+    _scan_dir_phase "$max_depth" false false _exclusion_path_dir_pattern_lines
+    _scan_dir_phase "$max_depth" false false get_user_exclusion_dir_paths "$base"
+    _scan_file_phase _exclusion_file_pattern_lines "$base"
+    _scan_file_phase get_user_exclusion_file_paths "$base"
+    _scan_hide_unreadable_dirs || true   # MF1: after every phase, so it sees every status
+}
+
+# exclusion_hidden_paths <container_path> — one "file<TAB>rel" or "dir<TAB>rel" line per
+# path VOLUME_ARGS hides under <container_path> (placeholder file, placeholder dir or
+# tmpfs). The ONE reader of the scan's output (cache writer, `list`, `init` status), so
+# they cannot drift. Line-safe: a name with a control char never reaches VOLUME_ARGS.
+exclusion_hidden_paths() {
+    local cpath="$1" i spec rel
+    for (( i = 0; i < ${#VOLUME_ARGS[@]}; i++ )); do
+        spec="${VOLUME_ARGS[i+1]:-}"
+        if [[ "${VOLUME_ARGS[i]}" == "-v" && "$spec" == "$NYIA_STUB_FILE:$cpath/"* ]]; then
+            rel="${spec#"$NYIA_STUB_FILE:$cpath/"}"; rel="${rel%:ro}"
+            [[ -n "$rel" ]] && printf 'file\t%s\n' "$rel"
+        elif [[ "${VOLUME_ARGS[i]}" == "-v" && "$spec" == "$NYIA_STUB_DIR:$cpath/"* ]]; then
+            rel="${spec#"$NYIA_STUB_DIR:$cpath/"}"; rel="${rel%:ro}"
+            [[ -n "$rel" ]] && printf 'dir\t%s\n' "$rel"
+        elif [[ "${VOLUME_ARGS[i]}" == "--mount" && "$spec" == type=tmpfs,*"destination=$cpath/"* ]]; then
+            rel="${spec#*destination="$cpath"/}"; rel="${rel%%,*}"
+            [[ -n "$rel" ]] && printf 'dir\t%s\n' "$rel"
+        fi
+    done
+    return 0
+}
+
+# volume_args_to_exclusion_lists <container_path> — the hidden paths of VOLUME_ARGS as the
+# global sets excluded_files / excluded_dirs (+ empty system_*), for the cache writer.
+volume_args_to_exclusion_lists() {
+    local kind rel
+    # shellcheck disable=SC2034  # read by _build_exclusions_cache_body (exclusions-cache-utils.sh)
+    declare -gA excluded_files excluded_dirs system_files system_dirs
+    excluded_files=() excluded_dirs=() system_files=() system_dirs=()
+    while IFS=$'\t' read -r kind rel; do
+        if [[ "$kind" == file ]]; then excluded_files["$rel"]=1; else excluded_dirs["$rel"]=1; fi
+    done < <(exclusion_hidden_paths "$1")
+    return 0
+}
+
+# exclusion_preview_scan <base> <container_path> — what a fresh launch would hide under
+# <base>, in VOLUME_ARGS, with NOTHING written under <base> (Plan 373 R5: `list` and
+# `init` never write the cache nor create control files; only the mount scan does).
+# Same guard, scan and creds stub as the mount. 1 when a launch would be refused.
+exclusion_preview_scan() {
+    VOLUME_ARGS=()
+    # shellcheck disable=SC2034  # read by write_exclusions_cache (exclusions-cache-utils.sh)
+    EXCLUSION_SCAN_UNCACHEABLE=false
+    EXCLUSION_SCAN_REFUSED=false
+    nyia_control_path_guard "$1" || return 1
+    _stub_setup_or_fail "$1" || return 1
+    scan_exclusions "$1" "$2"
+    if [[ "$EXCLUSION_SCAN_REFUSED" == "true" ]]; then
+        VOLUME_ARGS=()
+        return 1
+    fi
+    apply_builtin_file_exclusions "$1" "$2"
+}
+
+# _cached_lists_exist <base> <files_csv> <dirs_csv> — 0 when every cached path still
+# exists. A missing one means the tree changed since the scan: the caller rescans. PARTIAL
+# by design (risk M2): a renamed dir recreated as a decoy within the TTL is not caught.
+_cached_lists_exist() {
+    local base="$1" rel
+    local -a all=()
+    IFS=',' read -ra all <<< "$2,$3"
+    for rel in "${all[@]}"; do
+        [[ -z "$rel" ]] && continue
+        [[ -e "$base/$rel" || -L "$base/$rel" ]] || return 1
+    done
+    return 0
+}
+
+# _volume_args_from_cache <base> <container_path> — append the mounts listed by the cache
+# snapshot is_exclusions_cache_valid just checked. 1 (nothing appended) when a cached path
+# no longer exists.
+_volume_args_from_cache() {
+    local base="$1" cpath="$2" key value files_csv="" dirs_csv="" rel
+    while IFS='=' read -r key value; do
+        case "$key" in excluded_files) files_csv="$value" ;; excluded_dirs) dirs_csv="$value" ;; esac
+    done <<< "$NYIA_CACHE_SNAPSHOT"
+    _cached_lists_exist "$base" "$files_csv" "$dirs_csv" || return 1
+    exclusion_conf_check_limits "$base" 2>/dev/null || return 1   # the rescan refuses
+    local -a scanned_excluded_dirs=() file_ov=() dir_ov=() ov_cls=() ov_src=() list=()
+    local -A seen_excluded_files=()
+    local nyia_dir_warned=false
+    exclusion_set_case_policy "$(get_find_case_args "$base")"
+    _scan_compile_overrides "$base"
+    IFS=',' read -ra list <<< "$dirs_csv"
+    for rel in "${list[@]}"; do [[ -n "$rel" ]] && _scan_add_dir "$rel" true; done
+    IFS=',' read -ra list <<< "$files_csv"
+    for rel in "${list[@]}"; do [[ -n "$rel" ]] && _scan_add_file "$rel"; done
+    return 0
+}
+
+# Main function: populate volume arguments array with exclusions.
+# create_volume_args <project> [container_path] [rescan] — "rescan" skips a valid cache
+# (`nyia exclusions list --recreate`: same scan, same safe writer as a launch).
 create_volume_args() {
     local project_path="$1"
     local container_path="${2:-/workspace}"
-    
-    print_verbose "create_volume_args called with: $project_path -> $container_path"
-    print_verbose "ENABLE_MOUNT_EXCLUSIONS=$ENABLE_MOUNT_EXCLUSIONS"
-    
-    # Clear the global array
-    VOLUME_ARGS=()
-    
-    # Check if disabled
-    if [[ "$ENABLE_MOUNT_EXCLUSIONS" != "true" ]]; then
-        VOLUME_ARGS=("-v" "$project_path:$container_path:rw")
-        print_verbose "Mount exclusions disabled, returning simple mount"
-        # SECURITY (Plan 314): the creds/env stub is a HARD floor — applied even
-        # when mount exclusions are otherwise disabled, so raw secrets are never
-        # readable in-container regardless of the exclusions toggle.
-        setup_explanation_files
-        apply_builtin_file_exclusions "$project_path" "$container_path"
-        return 0
-    fi
-    
-    # Setup explanation files
-    setup_explanation_files
-    
-    # Start with base mount
+    local cache_mode="${3:-}"
+    print_verbose "create_volume_args: $project_path -> $container_path (ENABLE_MOUNT_EXCLUSIONS=$ENABLE_MOUNT_EXCLUSIONS)"
+
+    _root_mount_preflight "$project_path" || return 1
     VOLUME_ARGS=("-v" "$project_path:$container_path:rw")
-    print_verbose "Base mount added, checking for exclusions..."
-    
-    # Try to use cached exclusion lists if available
-    local cache_file="$project_path/.nyiakeeper/.excluded-files.cache"
-    local config_file="$project_path/.nyiakeeper/exclusions.conf"
-    
-    # Check if cache is valid using the correct validation function
-    if declare -f is_exclusions_cache_valid >/dev/null 2>&1 && is_exclusions_cache_valid "$project_path"; then
-        print_verbose "Cache is valid, using cached exclusions"
 
-        # Load user override patterns for cache path too
-        local -a cache_file_overrides=()
-        local -a cache_dir_overrides=()
-        while IFS= read -r ov; do [[ -n "$ov" ]] && cache_file_overrides+=("$ov"); done < <(get_user_override_patterns "$project_path")
-        while IFS= read -r ov; do [[ -n "$ov" ]] && cache_dir_overrides+=("$ov"); done < <(get_user_override_dirs "$project_path")
-
-        # Read cached lists
-        local excluded_files_str=""
-        local excluded_dirs_str=""
-        while IFS='=' read -r key value; do
-            case "$key" in
-                excluded_files) excluded_files_str="$value" ;;
-                excluded_dirs) excluded_dirs_str="$value" ;;
-            esac
-        done < "$cache_file"
-
-        # First: parse and mount excluded directories (MUST be before files!)
-        local -a excluded_dir_array=()
-        if [[ -n "$excluded_dirs_str" ]]; then
-            IFS=',' read -ra excluded_dir_array <<< "$excluded_dirs_str"
-            for rel_path in "${excluded_dir_array[@]}"; do
-                if [[ -n "$rel_path" ]]; then
-                    # Skip if another excluded dir is an ancestor
-                    # (prevents nested ro mount conflicts — Docker can't create mountpoints inside ro mounts)
-                    if is_path_under_excluded_dir "$rel_path" "${excluded_dir_array[@]}"; then
-                        print_verbose "Skipping directory (parent already excluded, cached): $rel_path"
-                        continue
-                    fi
-                    # Skip if user has overridden this directory
-                    if [[ ${#cache_dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${cache_dir_overrides[@]}"; then
-                        print_verbose "Override: keeping directory visible (cached): $rel_path"
-                        continue
-                    fi
-                    local dir_basename
-                    dir_basename=$(basename "$rel_path")
-                    if is_package_manager_cache_pattern "$dir_basename"; then
-                        VOLUME_ARGS+=("--mount" "type=tmpfs,destination=$container_path/$rel_path,tmpfs-mode=1777")
-                        print_verbose "Excluding directory (cached, writable tmpfs): $rel_path"
-                    else
-                        VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_path/$rel_path:ro")
-                        print_verbose "Excluding directory (cached): $rel_path"
-                    fi
-                fi
-            done
-        fi
-
-        # Second: process files, but skip if under excluded directory
-        if [[ -n "$excluded_files_str" ]]; then
-            IFS=',' read -ra cached_files <<< "$excluded_files_str"
-            for rel_path in "${cached_files[@]}"; do
-                [[ -z "$rel_path" ]] && continue
-                # Skip if file is under an excluded directory
-                if is_path_under_excluded_dir "$rel_path" "${excluded_dir_array[@]}"; then
-                    print_verbose "Skipping file (parent dir excluded): $rel_path"
-                    continue
-                fi
-                # Skip if user has overridden this file
-                if [[ ${#cache_file_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${cache_file_overrides[@]}"; then
-                    print_verbose "Override: keeping file visible (cached): $rel_path"
-                    continue
-                fi
-                VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-file.txt:$container_path/$rel_path:ro")
-                print_verbose "Excluding file (cached): $rel_path"
-            done
-        fi
+    if [[ "$ENABLE_MOUNT_EXCLUSIONS" == "true" ]]; then
+        [[ -n "${EXCLUSION_SCAN_MODE:-}" ]] || exclusion_deep_scan_notice   # once per launch
+        _root_exclusion_mounts "$project_path" "$container_path" "$cache_mode" || return 1
     else
-        print_verbose "Cache invalid or missing, scanning filesystem"
-        # Cache invalid or doesn't exist - scan filesystem
-        local max_depth="${EXCLUSION_MAX_DEPTH:-5}"
-
-        # Load user override patterns (!pattern in exclusions.conf)
-        local -a file_overrides=()
-        local -a dir_overrides=()
-        while IFS= read -r ov; do [[ -n "$ov" ]] && file_overrides+=("$ov"); done < <(get_user_override_patterns "$project_path")
-        while IFS= read -r ov; do [[ -n "$ov" ]] && dir_overrides+=("$ov"); done < <(get_user_override_dirs "$project_path")
-
-        # First: scan and collect excluded directories (MUST be before files!)
-        local -a scanned_excluded_dirs=()
-        local dir_patterns=$(get_exclusion_dirs "$project_path")
-        print_verbose "Directory exclusion patterns: $dir_patterns"
-
-        # Build combined find expression for all directory patterns (single find call)
-        local case_flag=$(get_find_case_args "$project_path")
-        # Path patterns follow the same platform case policy as names (Plan 303).
-        local path_flag="-path"; [[ "$case_flag" == "-iname" ]] && path_flag="-ipath"
-        local -a dir_find_expr=()
-        while IFS=' ' read -r pattern; do
-            [[ -z "$pattern" ]] && continue
-            [[ ${#dir_find_expr[@]} -gt 0 ]] && dir_find_expr+=("-o")
-            dir_find_expr+=("$case_flag" "$pattern")
-        done < <(echo "$dir_patterns" | tr ' ' '\n')
-
-        if [[ ${#dir_find_expr[@]} -gt 0 ]]; then
-            while IFS= read -r -d '' match; do
-                local rel_path="${match#$project_path/}"
-
-                # Skip if already under an excluded parent directory
-                # (prevents nested ro mount conflicts — Docker can't create mountpoints inside ro mounts)
-                if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                    print_verbose "Skipping directory (parent already excluded): $rel_path"
-                    continue
-                fi
-
-                # Skip if this is a Nyia Keeper system directory
-                if is_nyiakeeper_system_path "$rel_path" "$project_path"; then
-                    print_verbose "Skipping Nyia Keeper system directory: $rel_path"
-                    continue
-                fi
-
-                # Skip if user has overridden this directory
-                if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                    print_verbose "Override: keeping directory visible: $rel_path"
-                    continue
-                fi
-
-                scanned_excluded_dirs+=("$rel_path")
-                # Package-manager cache dirs get writable tmpfs (container can use them)
-                # Security-sensitive dirs get read-only placeholder
-                # Check matched dir basename since we no longer track per-pattern
-                local dir_basename
-                dir_basename=$(basename "$rel_path")
-                if is_package_manager_cache_pattern "$dir_basename"; then
-                    VOLUME_ARGS+=("--mount" "type=tmpfs,destination=$container_path/$rel_path,tmpfs-mode=1777")
-                    print_verbose "Excluding directory (writable tmpfs): $rel_path"
-                else
-                    VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_path/$rel_path:ro")
-                    print_verbose "Excluding directory: $rel_path"
-                fi
-            done < <(find "$project_path" -maxdepth "$max_depth" \
-                \( -name node_modules -o -name vendor -o -name site-packages \
-                   -o -name __pycache__ -o -name .venv -o -name venv \
-                   -o -name target \) -prune \
-                -o -type d \( "${dir_find_expr[@]}" \) -print0 2>/dev/null)
-        fi
-
-        # Shallow scan: bare-word patterns at depth 2 only (project root + 1 level)
-        # These match common security dir names but also match legitimate packages,
-        # so we limit depth to avoid false positives inside src/, lib/, etc.
-        local shallow_patterns=$(get_shallow_exclusion_dirs)
-        if [[ -n "$shallow_patterns" ]]; then
-            print_verbose "Shallow exclusion patterns (depth 2): $shallow_patterns"
-            # Build combined find expression for all shallow patterns (single find call)
-            local -a shallow_find_expr=()
-            while IFS=' ' read -r pattern; do
-                [[ -z "$pattern" ]] && continue
-                [[ ${#shallow_find_expr[@]} -gt 0 ]] && shallow_find_expr+=("-o")
-                shallow_find_expr+=("$case_flag" "$pattern")
-            done < <(echo "$shallow_patterns" | tr ' ' '\n')
-
-            if [[ ${#shallow_find_expr[@]} -gt 0 ]]; then
-                while IFS= read -r -d '' match; do
-                    local rel_path="${match#$project_path/}"
-                    # Skip if already under an excluded parent directory
-                    # (prevents nested ro mount conflicts — Docker can't create mountpoints inside ro mounts)
-                    if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                        print_verbose "Skipping directory (parent already excluded): $rel_path"
-                        continue
-                    fi
-                    if is_nyiakeeper_system_path "$rel_path" "$project_path"; then
-                        print_verbose "Skipping Nyia Keeper system directory: $rel_path"
-                        continue
-                    fi
-                    if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                        print_verbose "Override: keeping directory visible: $rel_path"
-                        continue
-                    fi
-                    scanned_excluded_dirs+=("$rel_path")
-                    VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_path/$rel_path:ro")
-                    print_verbose "Excluding directory (shallow): $rel_path"
-                done < <(find "$project_path" -maxdepth 2 -type d \( "${shallow_find_expr[@]}" \) -print0 2>/dev/null)
-            fi
-        fi
-
-        # Path-based scan: slash-containing patterns that need find -path
-        # find -name only matches the final component, so ".github/secrets" needs -path
-        local path_patterns=$(get_exclusion_path_patterns)
-        if [[ -n "$path_patterns" ]]; then
-            print_verbose "Path-based exclusion patterns: $path_patterns"
-            # Build combined find expression for path-based patterns (single find call)
-            local -a path_find_expr=()
-            while IFS=' ' read -r pattern; do
-                [[ -z "$pattern" ]] && continue
-                [[ ${#path_find_expr[@]} -gt 0 ]] && path_find_expr+=("-o")
-                path_find_expr+=("$path_flag" "*/$pattern")
-            done < <(echo "$path_patterns" | tr ' ' '\n')
-
-            if [[ ${#path_find_expr[@]} -gt 0 ]]; then
-                while IFS= read -r -d '' match; do
-                    local rel_path="${match#$project_path/}"
-                    # Skip if already under an excluded parent directory
-                    if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                        print_verbose "Skipping directory (parent already excluded): $rel_path"
-                        continue
-                    fi
-                    if is_nyiakeeper_system_path "$rel_path" "$project_path"; then
-                        continue
-                    fi
-                    if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                        print_verbose "Override: keeping directory visible: $rel_path"
-                        continue
-                    fi
-                    scanned_excluded_dirs+=("$rel_path")
-                    VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_path/$rel_path:ro")
-                    print_verbose "Excluding directory (path): $rel_path"
-                done < <(find "$project_path" -maxdepth "$max_depth" -type d \( "${path_find_expr[@]}" \) -print0 2>/dev/null)
-            fi
-        fi
-
-        # User-defined directory path patterns (containing /, need find -path)
-        # Root-anchored per gitignore semantics: match at project root only
-        local user_dir_paths=$(get_user_exclusion_dir_paths "$project_path")
-        if [[ -n "$user_dir_paths" ]]; then
-            print_verbose "User directory path patterns (root-anchored): $user_dir_paths"
-            local -a user_dir_path_expr=()
-            while IFS= read -r pattern; do
-                [[ -z "$pattern" ]] && continue
-                [[ ${#user_dir_path_expr[@]} -gt 0 ]] && user_dir_path_expr+=("-o")
-                user_dir_path_expr+=("$path_flag" "$project_path/$pattern")
-            done <<< "$user_dir_paths"
-
-            if [[ ${#user_dir_path_expr[@]} -gt 0 ]]; then
-                while IFS= read -r -d '' match; do
-                    local rel_path="${match#$project_path/}"
-                    if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                        print_verbose "Skipping directory (parent already excluded): $rel_path"
-                        continue
-                    fi
-                    if is_nyiakeeper_system_path "$rel_path" "$project_path"; then
-                        continue
-                    fi
-                    if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                        print_verbose "Override: keeping directory visible: $rel_path"
-                        continue
-                    fi
-                    scanned_excluded_dirs+=("$rel_path")
-                    VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_path/$rel_path:ro")
-                    print_verbose "Excluding directory (user path): $rel_path"
-                done < <(find "$project_path" -maxdepth "$max_depth" -type d \( "${user_dir_path_expr[@]}" \) -print0 2>/dev/null)
-            fi
-        fi
-
-        # Dedup tracking for files — prevents duplicate mounts when user path patterns
-        # overlap with built-in basename patterns (e.g. config/credentials.json + credentials.json)
-        declare -A seen_excluded_files=()
-
-        # Second: scan files, skip if under excluded directory
-        local patterns=$(get_exclusion_patterns "$project_path")
-        print_verbose "Exclusion patterns: $patterns"
-
-        # Build combined find expression for all file patterns (single find call)
-        local -a file_find_expr=()
-        while IFS=' ' read -r pattern; do
-            [[ -z "$pattern" ]] && continue
-            [[ ${#file_find_expr[@]} -gt 0 ]] && file_find_expr+=("-o")
-            file_find_expr+=("$case_flag" "$pattern")
-        done < <(echo "$patterns" | tr ' ' '\n')
-
-        if [[ ${#file_find_expr[@]} -gt 0 ]]; then
-            while IFS= read -r -d '' match; do
-                local rel_path="${match#$project_path/}"
-
-                # Skip if this is a Nyia Keeper system file
-                if is_nyiakeeper_system_path "$rel_path" "$project_path"; then
-                    print_verbose "Skipping Nyia Keeper system file: $rel_path"
-                    continue
-                fi
-
-                # Skip if file is under an excluded directory
-                if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                    print_verbose "Skipping file (parent dir excluded): $rel_path"
-                    continue
-                fi
-
-                # Skip if user has overridden this file
-                if [[ ${#file_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${file_overrides[@]}"; then
-                    print_verbose "Override: keeping file visible: $rel_path"
-                    continue
-                fi
-
-                # Dedup: track to prevent duplicate mounts from overlapping user path patterns
-                seen_excluded_files["$rel_path"]=1
-                VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-file.txt:$container_path/$rel_path:ro")
-                print_verbose "Excluding file: $rel_path"
-            done < <(find "$project_path" -maxdepth "$max_depth" \
-                \( -name node_modules -o -name vendor -o -name site-packages \
-                   -o -name __pycache__ -o -name .venv -o -name venv \
-                   -o -name target \) -prune \
-                -o -type f \( "${file_find_expr[@]}" \) -print0 2>/dev/null)
-        fi
-
-        # User-defined file path patterns (containing /, need find -path)
-        # Root-anchored per gitignore semantics: match at project root only
-        local user_file_paths=$(get_user_exclusion_file_paths "$project_path")
-        if [[ -n "$user_file_paths" ]]; then
-            print_verbose "User file path patterns (root-anchored): $user_file_paths"
-            local -a user_file_path_expr=()
-            while IFS= read -r pattern; do
-                [[ -z "$pattern" ]] && continue
-                [[ ${#user_file_path_expr[@]} -gt 0 ]] && user_file_path_expr+=("-o")
-                user_file_path_expr+=("$path_flag" "$project_path/$pattern")
-            done <<< "$user_file_paths"
-
-            if [[ ${#user_file_path_expr[@]} -gt 0 ]]; then
-                while IFS= read -r -d '' match; do
-                    local rel_path="${match#$project_path/}"
-                    if is_nyiakeeper_system_path "$rel_path" "$project_path"; then
-                        continue
-                    fi
-                    if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                        print_verbose "Skipping file (parent dir excluded): $rel_path"
-                        continue
-                    fi
-                    if [[ ${#file_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${file_overrides[@]}"; then
-                        print_verbose "Override: keeping file visible: $rel_path"
-                        continue
-                    fi
-                    # Dedup: skip if already excluded by basename pattern
-                    if [[ -n "${seen_excluded_files[$rel_path]+x}" ]]; then
-                        print_verbose "Skipping file (already excluded by basename): $rel_path"
-                        continue
-                    fi
-                    seen_excluded_files["$rel_path"]=1
-                    VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-file.txt:$container_path/$rel_path:ro")
-                    print_verbose "Excluding file (user path): $rel_path"
-                done < <(find "$project_path" -maxdepth "$max_depth" \
-                    \( -name node_modules -o -name vendor -o -name site-packages \
-                       -o -name __pycache__ -o -name .venv -o -name venv \
-                       -o -name target \) -prune \
-                    -o -type f \( "${user_file_path_expr[@]}" \) -print0 2>/dev/null)
-            fi
-        fi
-
-        # KISS: Write cache for next time (simple approach)
-        if declare -f write_exclusions_cache >/dev/null 2>&1; then
-            # Build simple arrays from VOLUME_ARGS for caching
-            declare -gA excluded_files excluded_dirs system_files system_dirs
-            excluded_files=() excluded_dirs=() system_files=() system_dirs=()
-            
-            # Extract excluded files/dirs from volume arguments
-            local i=0
-            while [[ $i -lt ${#VOLUME_ARGS[@]} ]]; do
-                if [[ "${VOLUME_ARGS[$i]}" == "-v" ]]; then
-                    local mount_spec="${VOLUME_ARGS[$((i+1))]}"
-                    # Parse: /tmp/nyia-excluded-file.txt:/workspace/path:ro
-                    if [[ "$mount_spec" == "/tmp/nyia-excluded-file.txt:$container_path/"* ]]; then
-                        local file_path="${mount_spec#*/tmp/nyia-excluded-file.txt:$container_path/}"
-                        file_path="${file_path%:ro}"
-                        [[ -n "$file_path" ]] && excluded_files["$file_path"]=1
-                    elif [[ "$mount_spec" == "/tmp/nyia-excluded-dir:$container_path/"* ]]; then
-                        local dir_path="${mount_spec#*/tmp/nyia-excluded-dir:$container_path/}"
-                        dir_path="${dir_path%:ro}"
-                        [[ -n "$dir_path" ]] && excluded_dirs["$dir_path"]=1
-                    fi
-                    ((i+=2))
-                elif [[ "${VOLUME_ARGS[$i]}" == "--mount" ]]; then
-                    local mount_spec="${VOLUME_ARGS[$((i+1))]}"
-                    # Parse: type=tmpfs,destination=/workspace/.pnpm,tmpfs-mode=1777
-                    if [[ "$mount_spec" == *"destination=$container_path/"* ]]; then
-                        local dir_path="${mount_spec#*destination=$container_path/}"
-                        dir_path="${dir_path%%,*}"  # Strip trailing options
-                        [[ -n "$dir_path" ]] && excluded_dirs["$dir_path"]=1
-                    fi
-                    ((i+=2))
-                else
-                    ((i++))
-                fi
-            done
-            
-            # Write cache with results
-            write_exclusions_cache "$project_path"
-            print_verbose "Assistant exclusions cache updated"
-        fi
+        print_verbose "Mount exclusions disabled: built-in and control-file protections only"
+        # This launch writes a v6 header: tell about the now-live `!` lines first.
+        read_exclusions_cache_snapshot "$project_path" >/dev/null 2>&1 || true
+        exclusion_upgrade_notice "$project_path" "${NYIA_CACHE_SNAPSHOT_VERSION:-}"
+        _write_control_only_cache "$project_path"
     fi
 
-    # SECURITY (Plan 314): built-in creds/env stub — applied on BOTH the cache-hit
-    # and fresh-scan paths, AFTER the branch, so it is independent of the cache and
-    # of any exclusions.conf `!` override (truly non-overridable).
+    # SECURITY (Plan 314): built-in creds/env stub — applied on every path (cache hit,
+    # fresh scan, exclusions disabled), independent of the cache and of any `!` override.
     apply_builtin_file_exclusions "$project_path" "$container_path"
+    # Plan 373 R4: last, exclusions on or off, so it replaces any mount at its destinations.
+    apply_control_file_protections "$project_path" "$container_path" root
 }
 
-# Backward compatibility wrapper
-create_filtered_volume_args() {
-    create_volume_args "$@"
+# _root_mount_preflight <project> — reset the scan globals, run the control-path guard
+# and set up the stub sources. 1 (VOLUME_ARGS empty) when the launch must not go on.
+_root_mount_preflight() {
+    VOLUME_ARGS=()
+    # shellcheck disable=SC2034  # read by write_exclusions_cache (exclusions-cache-utils.sh)
+    EXCLUSION_SCAN_UNCACHEABLE=false
+    EXCLUSION_SCAN_REFUSED=false
+    EXCLUSION_CACHE_WRITTEN=false   # set by _write_scan_cache (read by list --recreate)
+    # Plan 373: refuse planted symlinks/FIFOs among the control paths, exclusions on or off.
+    nyia_control_path_guard "$1" || return 1
+    # Review SF-1: the workspace root stays mounted while its repos are appended, so
+    # their stub sources must avoid it too (append_repo_volume_args reads this).
+    _NYIA_MOUNT_ROOT="$1"
+    # Phase A R2 should-fix: in a workspace the stub sources must also avoid every repo
+    # mounted after the root (build_workspace_volume_args sets _NYIA_WS_MOUNT_DIRS).
+    _stub_setup_or_fail "$1" ${_NYIA_WS_MOUNT_DIRS[@]+"${_NYIA_WS_MOUNT_DIRS[@]}"} || return 1
+    _NYIA_ROOT_STUB_FILE="$NYIA_STUB_FILE"
+    _ensure_control_files_or_fail "$1" true
+}
+
+# _root_exclusion_mounts <project> <container_path> [rescan] — the cached lists when the
+# cache is valid and every cached path still exists (and no rescan is forced), else a
+# fresh scan (then cached).
+_root_exclusion_mounts() {
+    local project_path="$1" container_path="$2" valid=false
+    NYIA_CACHE_SNAPSHOT_VERSION=""
+    if declare -f is_exclusions_cache_valid >/dev/null 2>&1 && is_exclusions_cache_valid "$project_path"; then
+        valid=true
+    fi
+    # That one snapshot read also gives the header version of an INVALID (older) cache.
+    exclusion_upgrade_notice "$project_path" "${NYIA_CACHE_SNAPSHOT_VERSION:-}"
+    if [[ "$valid" == "true" && "${3:-}" != "rescan" ]] \
+        && _volume_args_from_cache "$project_path" "$container_path"; then
+        print_verbose "Cache is valid, using cached exclusions"
+        return 0
+    fi
+    print_verbose "Cache invalid, stale or missing, scanning filesystem"
+    VOLUME_ARGS=("-v" "$project_path:$container_path:rw")
+    scan_exclusions "$project_path" "$container_path"
+    # Plan 373 name guard: an unsafe matched name with no safe parent refuses the launch.
+    if [[ "$EXCLUSION_SCAN_REFUSED" == "true" ]]; then
+        VOLUME_ARGS=()
+        return 1
+    fi
+    print_od1_warnings_verbose
+    _write_scan_cache "$project_path" "$container_path"
+}
+
+# exclusion_upgrade_notice <project> <cache header version> — Plan 373 step 16
+# (D-20261018-111007): before v6 every `!**/x` override was dead (F1), so upgrading
+# UN-HIDES what those lines name. One stderr block before `docker run`, when the cache was
+# written by an older scan and the conf has `!` lines; it fires once, because the same
+# launch writes a v6 header (a skipped write fires it again: accepted). No cache = no
+# earlier behaviour = no notice.
+exclusion_upgrade_notice() {
+    local v="$2" c line
+    local -a lines=()
+    [[ "$v" =~ ^[0-9]+$ ]] && (( v < 6 )) || return 0
+    exclusion_conf_check_limits "$1" 2>/dev/null || return 0   # the scan refuses it anyway
+    while IFS= read -r -d '' c && IFS= read -r -d '' line; do
+        nyia_display_safe "$line"; lines+=("$REPLY")   # a conf line: escaped (phase D SF1)
+    done < <(_exclusion_override_entries "$1")
+    (( ${#lines[@]} )) || return 0
+    # QA FINAL: only this form changed ('!name', '!a/b' and '!/a/b' worked on dev); every line is
+    # still listed, since telling about one too many is the safe side.
+    echo "Nyia Keeper: this version applies '!' lines of the form '!**/...', which were ignored before, so some files may now become visible. Your '!' lines (check them with 'nyia exclusions list'):" >&2
+    printf '  %s\n' "${lines[@]}" >&2
+}
+
+# _write_scan_cache <project> <container_path> — cache the scan's lists. A refused or
+# skipped write (unsafe path, lock busy, no no-follow tool) is not a launch error: the
+# next launch rescans.
+_write_scan_cache() {
+    declare -f write_exclusions_cache >/dev/null 2>&1 || return 0
+    volume_args_to_exclusion_lists "$2"
+    _exclusion_lists_add_control_files
+    if write_exclusions_cache "$1"; then
+        # shellcheck disable=SC2034  # read by exclusions list --recreate (exclusions-commands.sh)
+        EXCLUSION_CACHE_WRITTEN=true
+        print_verbose "Assistant exclusions cache updated"
+    else
+        print_verbose "Assistant exclusions cache not written; the next launch rescans"
+    fi
+    return 0
+}
+
+# _exclusion_lists_add_control_files — list the stubbed conf and meta in excluded_files
+# (Plan 373 step 12, R11): the entrypoint then marks a TRACKED stub skip-worktree, so it
+# never shows as modified in the container's `git status`. (An untracked one is refused
+# at commit by the pre-commit hook: the stub's first line is its marker.)
+_exclusion_lists_add_control_files() {
+    excluded_files[".nyiakeeper/exclusions.conf"]=1
+    excluded_files[".nyiakeeper/.cache-meta"]=1
+}
+
+# _write_control_only_cache <project> — exclusions disabled: a `nocache` body listing only
+# the control files. WHY write at all: the readonly-bound cache is what the entrypoint
+# reads, and a stale body from an earlier launch would mark files that are now mounted
+# for real skip-worktree (hiding the assistant's edits from git status). `nocache` makes
+# the next enabled launch rescan.
+_write_control_only_cache() {
+    declare -f write_exclusions_cache >/dev/null 2>&1 || return 0
+    declare -gA excluded_files=() excluded_dirs=() system_files=() system_dirs=()
+    _exclusion_lists_add_control_files
+    # shellcheck disable=SC2034  # read by write_exclusions_cache (exclusions-cache-utils.sh)
+    EXCLUSION_SCAN_UNCACHEABLE=true
+    write_exclusions_cache "$1" || print_verbose "Exclusions cache not written; skip-worktree may be stale"
+    return 0
 }
 
 # === WORKSPACE MODE SUPPORT ===
 
+NYIA_WORKSPACE_MEMBERS_BASE=/workspace-repos
+
 # Appends volume mounts for a repo WITHOUT clearing VOLUME_ARGS
-# Unlike create_volume_args(), this ADDS to existing array
-# Mirrors the full exclusion logic from create_volume_args():
-#   Phase 1: Directory exclusions (get_exclusion_dirs)
-#   Phase 2: Shallow-pattern directory scanning (maxdepth 2)
-#   Phase 3: Path-based directory scanning (.github/secrets, etc.)
-#   Phase 4: File exclusions (get_exclusion_patterns)
-# All phases respect overrides, nesting dedup, and tmpfs routing.
+# Unlike create_volume_args(), this ADDS to existing array; the exclusions come from the
+# same scan_exclusions (Plan 373: one scan, no copy to drift). Repos have no cache.
 # Usage: append_repo_volume_args "$repo_path" "$container_base_path" ["$mode"]
 #   mode: "ro" or "rw" (default: "rw")
 append_repo_volume_args() {
     local repo_path="$1"
-    local container_base="$2"  # e.g., /project/ws-{hash}/repos
+    local container_base="$2"  # NYIA_WORKSPACE_MEMBERS_BASE in a launch
     local mount_mode="${3:-rw}"  # Access mode: ro or rw
-
-    # Use hash suffix for collision prevention (Issue #10 - same basename repos)
-    local repo_hash
-    repo_hash=$(echo -n "$repo_path" | portable_sha256sum | cut -c1-8)
-    local repo_name
-    repo_name=$(basename "$repo_path")
-    local container_subpath="${container_base}/${repo_name}-${repo_hash}"
-
+    local container_subpath
+    container_subpath="$(nyia_workspace_member_cpath "$repo_path" "$container_base")"
     print_verbose "Appending repo mount: $repo_path -> $container_subpath"
+    _repo_mount_preflight "$repo_path" "$mount_mode" || return 1
 
     # Add base mount for this repo (does NOT clear VOLUME_ARGS)
     VOLUME_ARGS+=("-v" "$repo_path:$container_subpath:${mount_mode}")
-
-    # Skip exclusion scanning if disabled (repo is still mounted above)
-    if [[ "$ENABLE_MOUNT_EXCLUSIONS" != "true" ]]; then
-        print_verbose "Mount exclusions disabled, skipping repo exclusion scanning"
-        # SECURITY (Plan 314): creds/env stub is a HARD floor — applied even when
-        # exclusions are disabled, for the secondary repo mount too.
-        setup_explanation_files
-        apply_builtin_file_exclusions "$repo_path" "$container_subpath"
+    if [[ "${NYIA_WS_CONSOLIDATED:-}" == true ]]; then
+        _nyia_member_mounts "$repo_path" "$container_subpath" || { VOLUME_ARGS=(); return 1; }
         return 0
     fi
+    _repo_exclusion_mounts "$repo_path" "$container_subpath" || return 1
 
-    # Ensure explanation placeholder files exist (idempotent)
-    setup_explanation_files
-
-    local max_depth="${EXCLUSION_MAX_DEPTH:-5}"
-
-    # Load user override patterns from this repo's exclusions.conf
-    local -a file_overrides=()
-    local -a dir_overrides=()
-    while IFS= read -r ov; do [[ -n "$ov" ]] && file_overrides+=("$ov"); done < <(get_user_override_patterns "$repo_path")
-    while IFS= read -r ov; do [[ -n "$ov" ]] && dir_overrides+=("$ov"); done < <(get_user_override_dirs "$repo_path")
-
-    # === Phase 1: Directory exclusions (get_exclusion_dirs) ===
-    local -a scanned_excluded_dirs=()
-    local dir_patterns
-    dir_patterns=$(get_exclusion_dirs "$repo_path")
-    print_verbose "Repo directory exclusion patterns: $dir_patterns"
-
-    local case_flag
-    case_flag=$(get_find_case_args "$repo_path")
-    # Path patterns follow the same platform case policy as names (Plan 303).
-    local path_flag="-path"; [[ "$case_flag" == "-iname" ]] && path_flag="-ipath"
-    local -a dir_find_expr=()
-    while IFS=' ' read -r pattern; do
-        [[ -z "$pattern" ]] && continue
-        [[ ${#dir_find_expr[@]} -gt 0 ]] && dir_find_expr+=("-o")
-        dir_find_expr+=("$case_flag" "$pattern")
-    done < <(echo "$dir_patterns" | tr ' ' '\n')
-
-    if [[ ${#dir_find_expr[@]} -gt 0 ]]; then
-        while IFS= read -r -d '' match; do
-            local rel_path="${match#$repo_path/}"
-
-            # Skip if already under an excluded parent directory
-            if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                print_verbose "Skipping directory (parent already excluded) in repo: $rel_path"
-                continue
-            fi
-
-            # Skip Nyia Keeper system directories
-            if is_nyiakeeper_system_path "$rel_path" "$repo_path" 2>/dev/null; then
-                print_verbose "Skipping Nyia Keeper system directory in repo: $rel_path"
-                continue
-            fi
-
-            # Skip if user has overridden this directory
-            if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                print_verbose "Override: keeping directory visible in repo: $rel_path"
-                continue
-            fi
-
-            scanned_excluded_dirs+=("$rel_path")
-            local dir_basename
-            dir_basename=$(basename "$rel_path")
-            if is_package_manager_cache_pattern "$dir_basename"; then
-                VOLUME_ARGS+=("--mount" "type=tmpfs,destination=$container_subpath/$rel_path,tmpfs-mode=1777")
-                print_verbose "Excluding directory (writable tmpfs) in repo: $rel_path"
-            else
-                VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_subpath/$rel_path:ro")
-                print_verbose "Excluding directory in repo: $rel_path"
-            fi
-        done < <(find "$repo_path" -maxdepth "$max_depth" \
-            \( -name node_modules -o -name vendor -o -name site-packages \
-               -o -name __pycache__ -o -name .venv -o -name venv \
-               -o -name target \) -prune \
-            -o -type d \( "${dir_find_expr[@]}" \) -print0 2>/dev/null)
-    fi
-
-    # === Phase 2: Shallow-pattern directory scanning (maxdepth 2) ===
-    local shallow_patterns
-    shallow_patterns=$(get_shallow_exclusion_dirs)
-    if [[ -n "$shallow_patterns" ]]; then
-        print_verbose "Repo shallow exclusion patterns (depth 2): $shallow_patterns"
-        local -a shallow_find_expr=()
-        while IFS=' ' read -r pattern; do
-            [[ -z "$pattern" ]] && continue
-            [[ ${#shallow_find_expr[@]} -gt 0 ]] && shallow_find_expr+=("-o")
-            shallow_find_expr+=("$case_flag" "$pattern")
-        done < <(echo "$shallow_patterns" | tr ' ' '\n')
-
-        if [[ ${#shallow_find_expr[@]} -gt 0 ]]; then
-            while IFS= read -r -d '' match; do
-                local rel_path="${match#$repo_path/}"
-                if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                    print_verbose "Skipping directory (parent already excluded) in repo: $rel_path"
-                    continue
-                fi
-                if is_nyiakeeper_system_path "$rel_path" "$repo_path" 2>/dev/null; then
-                    print_verbose "Skipping Nyia Keeper system directory in repo: $rel_path"
-                    continue
-                fi
-                if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                    print_verbose "Override: keeping directory visible in repo: $rel_path"
-                    continue
-                fi
-                scanned_excluded_dirs+=("$rel_path")
-                VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_subpath/$rel_path:ro")
-                print_verbose "Excluding directory (shallow) in repo: $rel_path"
-            done < <(find "$repo_path" -maxdepth 2 -type d \( "${shallow_find_expr[@]}" \) -print0 2>/dev/null)
-        fi
-    fi
-
-    # === Phase 3: Path-based directory scanning (.github/secrets, etc.) ===
-    local path_patterns
-    path_patterns=$(get_exclusion_path_patterns)
-    if [[ -n "$path_patterns" ]]; then
-        print_verbose "Repo path-based exclusion patterns: $path_patterns"
-        local -a path_find_expr=()
-        while IFS=' ' read -r pattern; do
-            [[ -z "$pattern" ]] && continue
-            [[ ${#path_find_expr[@]} -gt 0 ]] && path_find_expr+=("-o")
-            path_find_expr+=("$path_flag" "*/$pattern")
-        done < <(echo "$path_patterns" | tr ' ' '\n')
-
-        if [[ ${#path_find_expr[@]} -gt 0 ]]; then
-            while IFS= read -r -d '' match; do
-                local rel_path="${match#$repo_path/}"
-                if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                    print_verbose "Skipping directory (parent already excluded) in repo: $rel_path"
-                    continue
-                fi
-                if is_nyiakeeper_system_path "$rel_path" "$repo_path" 2>/dev/null; then
-                    continue
-                fi
-                if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                    print_verbose "Override: keeping directory visible in repo: $rel_path"
-                    continue
-                fi
-                scanned_excluded_dirs+=("$rel_path")
-                VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_subpath/$rel_path:ro")
-                print_verbose "Excluding directory (path) in repo: $rel_path"
-            done < <(find "$repo_path" -maxdepth "$max_depth" -type d \( "${path_find_expr[@]}" \) -print0 2>/dev/null)
-        fi
-    fi
-
-    # === Phase 3b: User-defined directory path patterns (containing /) ===
-    # Root-anchored per gitignore semantics: match at repo root only
-    local user_dir_paths
-    user_dir_paths=$(get_user_exclusion_dir_paths "$repo_path")
-    if [[ -n "$user_dir_paths" ]]; then
-        print_verbose "Repo user directory path patterns (root-anchored): $user_dir_paths"
-        local -a user_dir_path_expr=()
-        while IFS= read -r pattern; do
-            [[ -z "$pattern" ]] && continue
-            [[ ${#user_dir_path_expr[@]} -gt 0 ]] && user_dir_path_expr+=("-o")
-            user_dir_path_expr+=("$path_flag" "$repo_path/$pattern")
-        done <<< "$user_dir_paths"
-
-        if [[ ${#user_dir_path_expr[@]} -gt 0 ]]; then
-            while IFS= read -r -d '' match; do
-                local rel_path="${match#$repo_path/}"
-                if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                    print_verbose "Skipping directory (parent already excluded) in repo: $rel_path"
-                    continue
-                fi
-                if is_nyiakeeper_system_path "$rel_path" "$repo_path" 2>/dev/null; then
-                    continue
-                fi
-                if [[ ${#dir_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${dir_overrides[@]}"; then
-                    print_verbose "Override: keeping directory visible in repo: $rel_path"
-                    continue
-                fi
-                scanned_excluded_dirs+=("$rel_path")
-                VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-dir:$container_subpath/$rel_path:ro")
-                print_verbose "Excluding directory (user path) in repo: $rel_path"
-            done < <(find "$repo_path" -maxdepth "$max_depth" -type d \( "${user_dir_path_expr[@]}" \) -print0 2>/dev/null)
-        fi
-    fi
-
-    # Dedup tracking for files in workspace mode
-    declare -A seen_excluded_files=()
-
-    # === Phase 4: File exclusions (get_exclusion_patterns) ===
-    # Uses the full built-in + user-defined pattern set, same as create_volume_args()
-    local patterns
-    patterns=$(get_exclusion_patterns "$repo_path")
-    print_verbose "Repo file exclusion patterns: $patterns"
-
-    local -a file_find_expr=()
-    while IFS=' ' read -r pattern; do
-        [[ -z "$pattern" ]] && continue
-        [[ ${#file_find_expr[@]} -gt 0 ]] && file_find_expr+=("-o")
-        file_find_expr+=("$case_flag" "$pattern")
-    done < <(echo "$patterns" | tr ' ' '\n')
-
-    if [[ ${#file_find_expr[@]} -gt 0 ]]; then
-        while IFS= read -r -d '' match; do
-            local rel_path="${match#$repo_path/}"
-
-            # Skip Nyia Keeper system files
-            if is_nyiakeeper_system_path "$rel_path" "$repo_path" 2>/dev/null; then
-                print_verbose "Skipping Nyia Keeper system file in repo: $rel_path"
-                continue
-            fi
-
-            # Skip if file is under an excluded directory
-            if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                print_verbose "Skipping file (parent dir excluded) in repo: $rel_path"
-                continue
-            fi
-
-            # Skip if user has overridden this file
-            if [[ ${#file_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${file_overrides[@]}"; then
-                print_verbose "Override: keeping file visible in repo: $rel_path"
-                continue
-            fi
-
-            seen_excluded_files["$rel_path"]=1
-            VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-file.txt:$container_subpath/$rel_path:ro")
-            print_verbose "Excluding file in repo: $rel_path"
-        done < <(find "$repo_path" -maxdepth "$max_depth" \
-            \( -name node_modules -o -name vendor -o -name site-packages \
-               -o -name __pycache__ -o -name .venv -o -name venv \
-               -o -name target \) -prune \
-            -o -type f \( "${file_find_expr[@]}" \) -print0 2>/dev/null)
-    fi
-
-    # === Phase 4b: User-defined file path patterns (containing /) ===
-    # Root-anchored per gitignore semantics: match at repo root only
-    local user_file_paths
-    user_file_paths=$(get_user_exclusion_file_paths "$repo_path")
-    if [[ -n "$user_file_paths" ]]; then
-        print_verbose "Repo user file path patterns (root-anchored): $user_file_paths"
-        local -a user_file_path_expr=()
-        while IFS= read -r pattern; do
-            [[ -z "$pattern" ]] && continue
-            [[ ${#user_file_path_expr[@]} -gt 0 ]] && user_file_path_expr+=("-o")
-            user_file_path_expr+=("$path_flag" "$repo_path/$pattern")
-        done <<< "$user_file_paths"
-
-        if [[ ${#user_file_path_expr[@]} -gt 0 ]]; then
-            while IFS= read -r -d '' match; do
-                local rel_path="${match#$repo_path/}"
-                if is_nyiakeeper_system_path "$rel_path" "$repo_path" 2>/dev/null; then
-                    continue
-                fi
-                if is_path_under_excluded_dir "$rel_path" "${scanned_excluded_dirs[@]}"; then
-                    print_verbose "Skipping file (parent dir excluded) in repo: $rel_path"
-                    continue
-                fi
-                if [[ ${#file_overrides[@]} -gt 0 ]] && is_path_overridden "$rel_path" "${file_overrides[@]}"; then
-                    print_verbose "Override: keeping file visible in repo: $rel_path"
-                    continue
-                fi
-                if [[ -n "${seen_excluded_files[$rel_path]+x}" ]]; then
-                    print_verbose "Skipping file (already excluded by basename) in repo: $rel_path"
-                    continue
-                fi
-                seen_excluded_files["$rel_path"]=1
-                VOLUME_ARGS+=("-v" "/tmp/nyia-excluded-file.txt:$container_subpath/$rel_path:ro")
-                print_verbose "Excluding file (user path) in repo: $rel_path"
-            done < <(find "$repo_path" -maxdepth "$max_depth" \
-                \( -name node_modules -o -name vendor -o -name site-packages \
-                   -o -name __pycache__ -o -name .venv -o -name venv \
-                   -o -name target \) -prune \
-                -o -type f \( "${user_file_path_expr[@]}" \) -print0 2>/dev/null)
-        fi
-    fi
-
-    # === Phase 4c: Built-in (NON-OVERRIDABLE) file-path exclusions — SECURITY (Plan 314) ===
+    # SECURITY (Plan 314): creds/env stub — a hard floor, exclusions on or off.
     apply_builtin_file_exclusions "$repo_path" "$container_subpath"
+    # Plan 373 step 10 (R4): last, exclusions on or off, like the root.
+    _repo_gets_control_files "$mount_mode" || return 0
+    apply_control_file_protections "$repo_path" "$container_subpath" repo
+}
+
+# _repo_gets_control_files <mode> — 0 for an rw repo: it gets the root's protections
+# minus the cache bind (repos have no cache). Its .nyiakeeper/ and conf are created when
+# absent (OWNER-1 option (a)), because a repo conf is honoured: a container could
+# otherwise create one in a repo that had none, for the next launch to read. WHY an rw
+# repo: it is one the assistant works in, so the standard conf belongs there like the
+# root's. An ro repo is not written here: its own mount cannot be written from the
+# container (one nested in an rw mount is, so protect_nested_control_dirs creates it).
+_repo_gets_control_files() {
+    [[ "$1" == rw && "${NYIA_WS_CONSOLIDATED:-}" != true ]]   # Plan 391 R5: a member gets none
+}
+
+# _repo_mount_preflight <repo> <mode> — the path guard, the stub sources (outside the
+# root and every repo) and, for an rw repo, its missing .nyiakeeper/ and control files.
+# 1 (VOLUME_ARGS empty) when the launch must not go on.
+_repo_mount_preflight() {
+    # Plan 373: refuse planted symlinks/FIFOs among the repo's control paths.
+    nyia_control_path_guard "$1" || { VOLUME_ARGS=(); return 1; }
+    EXCLUSION_SCAN_REFUSED=false
+    _stub_setup_or_fail "$1" "${_NYIA_MOUNT_ROOT:-}" ${_NYIA_WS_MOUNT_DIRS[@]+"${_NYIA_WS_MOUNT_DIRS[@]}"} || return 1
+    # The root's mounts already point at its stub sources: a repo that resolved others
+    # would leave the root's inside a mounted dir (phase A R2). Same dirs, same answer,
+    # so a difference means the host changed under us: refuse.
+    if [[ -n "${_NYIA_WS_MOUNT_DIRS+x}" && "$NYIA_STUB_FILE" != "${_NYIA_ROOT_STUB_FILE:-}" ]]; then
+        VOLUME_ARGS=()
+        echo "Nyia Keeper: refusing to launch: the placeholder dir changed between the workspace root and $1" >&2
+        return 1
+    fi
+    _repo_gets_control_files "$2" || return 0
+    nyia_ensure_repo_control_files "$1"
+}
+
+# nyia_ensure_repo_control_files <repo> — _ensure_control_files_or_fail for a workspace
+# repo (no cache); when this creates the repo's .nyiakeeper/, it is also git-ignored
+# locally (nyia_repo_git_exclude_control_dir).
+nyia_ensure_repo_control_files() {
+    local created=false
+    [[ -e "$1/.nyiakeeper" || -L "$1/.nyiakeeper" ]] || created=true
+    _ensure_control_files_or_fail "$1" false || return 1
+    [[ "$created" == true ]] && nyia_repo_git_exclude_control_dir "$1"
+    return 0
+}
+
+# nyia_repo_git_exclude_control_dir <repo> — add `/.nyiakeeper/` to <repo>/.git/info/exclude
+# (local, never committed), so the control files the launch just created do not show in
+# `git status`, and `git add -A` does not stage the placeholder (the commit hook would
+# refuse the commit). Best effort, never fails the launch. Skipped when .git is not a
+# plain dir (a worktree or submodule `.git` file is not followed). No-follow at every
+# step, and a second hard link is refused, like the control files. Git itself is not
+# run: the repo's config is container-writable.
+nyia_repo_git_exclude_control_dir() {
+    _nyia_repo_git_exclude_line "$1" "/.nyiakeeper/" || print_verbose "Not adding /.nyiakeeper/ to $1/.git/info/exclude"
+    return 0
+}
+
+# _nyia_repo_git_exclude_line <repo> <line> — the no-follow append. 1 = not written; the caller decides
+# whether that matters.
+_nyia_repo_git_exclude_line() {
+    local repo="$1" f="$1/.git/info/exclude" body="" line="$2"
+    [[ -d "$repo/.git" && ! -L "$repo/.git" ]] || return 1
+    nyia_safe_mkdir_under "$repo" .git/info 2>/dev/null || return 1
+    if [[ -e "$f" || -L "$f" ]]; then
+        _nyia_single_link "$f" && body="$(nyia_safe_read_file "$f")" || return 1
+    fi
+    grep -qxF -- "$line" <<< "$body" && return 0
+    printf '%s%s\n' "${body:+$body$'\n'}" "$line" | nyia_safe_write_under "$repo" .git/info/exclude 2>/dev/null
+}
+
+# nyia_workspace_member_cpath <repo> [base] — prints the member's mount point, the ONE rule for the
+# mount builder, the nested guard, the git-history cutoff and (through NYIA_WORKSPACE_REPO_CPATHS) the
+# entrypoint. WHY outside the project's container path: Docker creates a bind target under another
+# bind on the HOST, root-owned and never cleaned (R18). The hash: same-basename repos never collide
+# (Issue #10). Sanitised like get_canonical_container_path: `:`, `,` or a newline would split a spec.
+nyia_workspace_member_cpath() {
+    local name hash base="${2:-$NYIA_WORKSPACE_MEMBERS_BASE}" REPLY
+    if [[ "${NYIA_WS_CONSOLIDATED:-}" == true ]] && nyia_member_id "$1"; then
+        printf '%s/%s\n' "$base" "$REPLY"
+        return 0
+    fi
+    hash="$(printf '%s' "$1" | portable_sha256sum | cut -c1-8)"
+    name="$(printf '%s' "${1##*/}" | LC_ALL=C tr '[:upper:]\n' '[:lower:]-' | LC_ALL=C tr -s '[:space:]_' '-' \
+        | LC_ALL=C sed 's/[^a-z0-9-]//g; s/-\{2,\}/-/g; s/^-//; s/-$//' | cut -c1-40)"
+    printf '%s/%s-%s\n' "$base" "${name:-repo}" "$hash"
+}
+
+# === CONSOLIDATED MEMBERS (Plan 391) ===
+
+NYIA_MEMBER_MARKER=".nyiakeeper-workspace-member"
+
+# nyia_member_id <real_path> — REPLY = the sanitised basename; 1 when that is not a valid id (empty, or
+# over 40 characters). WHY refuse and not cut: a shortened id would point at another member's state.
+nyia_member_id() {
+    local LC_ALL=C name="${1##*/}"
+    name="${name,,}"
+    name="${name//[^a-z0-9-]/-}"
+    while [[ "$name" == *--* ]]; do name="${name//--/-}"; done
+    name="${name#-}"; name="${name%-}"
+    REPLY="$name"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]]
+}
+
+# nyia_member_nyia_dir <root> <id> — P5: prints <root>/.nyiakeeper/projects/<id>, created no-follow. The
+# root is container-writable, so a link anywhere on the way refuses.
+nyia_member_nyia_dir() {
+    local LC_ALL=C
+    [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || return 1
+    nyia_safe_mkdir_under "$1" ".nyiakeeper/projects/$2" || return 1
+    printf '%s/.nyiakeeper/projects/%s\n' "$1" "$2"
+}
+
+# nyia_member_override_paths — P6: what a member must not bring into the session. WHY the prompt names
+# from hide-footprint's list: one list, so a new assistant cannot be missed here.
+nyia_member_override_paths() {
+    if [[ -z "${NYIA_PROMPT_FILENAMES+x}" ]]; then
+        # shellcheck source=lib/hide-footprint.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/hide-footprint.sh" || return 1
+    fi
+    printf '%s\n' .nyiakeeper .claude .codex .opencode .vibe .mcp.json "${NYIA_PROMPT_FILENAMES[@]}"
+}
+
+# _nyia_member_path_kind <path> — REPLY = absent, dir or file; 1 for anything else, a link included. WHY
+# a link refuses: Docker resolves a bind destination, and a dangling one creates a host path (R7).
+_nyia_member_path_kind() {
+    REPLY=absent
+    [[ -L "$1" ]] && return 1
+    [[ -e "$1" ]] || return 0
+    REPLY=file; [[ -f "$1" ]] && return 0
+    REPLY=dir; [[ -d "$1" ]]
+}
+
+# _nyia_member_conf_has_override <file> — 0 when a line is a `!` override. The classifier's own rule: a
+# quoted "!x" is a literal name. Until Plan 388 a member conf may only hide more.
+_nyia_member_conf_has_override() {
+    local c line
+    while IFS= read -r -d '' c && IFS= read -r -d '' line; do
+        return 0
+    done < <(_NYIA_EXCL_CONF_BASE=/nyia-member-check _NYIA_EXCL_CONF_FILE="$1" _exclusion_override_entries /nyia-member-check)
+    return 1
+}
+
+# nyia_member_conf_read <root> <id> — prints a private temp holding the member's conf, read once through
+# P1: what is checked is what is scanned. Absent = an empty temp. No write in the root. 1 = refused.
+nyia_member_conf_read() {
+    local rel=".nyiakeeper/projects/$2/exclusions.conf" tmp
+    tmp="$(mktemp)" || return 1
+    if [[ -e "$1/$rel" || -L "$1/$rel" ]] && ! nyia_safe_read_control_under "$1" "$rel" "$EXCLUSION_CONF_MAX_BYTES" >"$tmp"; then
+        rm -f -- "$tmp"; return 1
+    fi
+    printf '%s\n' "$tmp"
+}
+
+# _nyia_member_conf_snapshot <root> <id> — nyia_member_conf_read, the file created first when absent:
+# its stub needs a source (R18).
+_nyia_member_conf_snapshot() {
+    local rel=".nyiakeeper/projects/$2/exclusions.conf"
+    nyia_member_nyia_dir "$1" "$2" >/dev/null || return 1
+    if [[ ! -e "$1/$rel" && ! -L "$1/$rel" ]]; then
+        _exclusions_conf_template | nyia_safe_write_under "$1" "$rel" || return 1
+    fi
+    nyia_member_conf_read "$1" "$2"
+}
+
+# _nyia_member_hide <repo> <cpath> — R7: a read-only placeholder over each P6 path that exists. 1 = a
+# link or an odd type there. A dir placeholder drops what was mounted inside it: an ro stub holds none.
+_nyia_member_hide() {
+    local p kind REPLY
+    while IFS= read -r p; do
+        _nyia_member_path_kind "$1/$p" || { echo "Nyia Keeper: refusing to launch: $1/$p is a symlink or not a file or directory (remove it on the host)" >&2; return 1; }
+        kind="$REPLY"
+        [[ "$kind" != absent ]] || continue
+        _volume_args_drop_destination "$2/$p"
+        if [[ "$kind" == dir ]]; then
+            _volume_args_drop_under "$2/$p"
+            VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$2/$p:ro")
+        else
+            VOLUME_ARGS+=("-v" "$NYIA_STUB_FILE:$2/$p:ro")
+        fi
+    done < <(nyia_member_override_paths)
+}
+
+# _nyia_member_mounts <repo> <cpath> — what follows the base mount of a consolidated member: exclusions
+# from the root's copy, the creds floor, the hiding, and the stub over the root's copy. Reads the root
+# and its container path from build_workspace_volume_args (dynamic scope).
+_nyia_member_mounts() {
+    local id conf rc=0 REPLY
+    nyia_member_id "$1" || return 1
+    id="$REPLY"
+    conf="$(_nyia_member_conf_snapshot "$_NYIA_WS_ROOT" "$id")" || { echo "Nyia Keeper: refusing to launch: $_NYIA_WS_ROOT/.nyiakeeper/projects/$id/exclusions.conf is a link or cannot be read safely" >&2; return 1; }
+    if _nyia_member_conf_has_override "$conf"; then
+        echo "Nyia Keeper: refusing to launch: $_NYIA_WS_ROOT/.nyiakeeper/projects/$id/exclusions.conf has a '!' line, which a workspace member cannot use yet" >&2
+        rc=1
+    else
+        local _NYIA_EXCL_CONF_BASE="$1" _NYIA_EXCL_CONF_FILE="$conf"
+        _repo_exclusion_mounts "$1" "$2" || rc=1
+    fi
+    rm -f -- "$conf"
+    (( rc == 0 )) || return 1
+    apply_builtin_file_exclusions "$1" "$2"
+    _nyia_member_hide "$1" "$2" || return 1
+    VOLUME_ARGS+=("-v" "$NYIA_CONTROL_STUB_FILE:$_NYIA_WS_ROOT_CP/.nyiakeeper/projects/$id/exclusions.conf:ro")
+}
+
+# nyia_workspace_member_cpaths — the launch's members, one path per line, in WORKSPACE_REPOS order.
+nyia_workspace_member_cpaths() {
+    local repo
+    for repo in "${WORKSPACE_REPOS[@]}"; do nyia_workspace_member_cpath "$repo"; done
+}
+
+# _repo_exclusion_mounts <repo> <container_subpath> — scan the repo (when exclusions are
+# on). 1 (VOLUME_ARGS emptied) when the scan refuses (name guard, find failure, bounds).
+_repo_exclusion_mounts() {
+    if [[ "$ENABLE_MOUNT_EXCLUSIONS" != "true" ]]; then
+        print_verbose "Mount exclusions disabled, skipping repo exclusion scanning"
+        return 0
+    fi
+    scan_exclusions "$1" "$2"
+    # Plan 373 name guard: an unsafe matched name at the repo root refuses the launch.
+    if [[ "$EXCLUSION_SCAN_REFUSED" == "true" ]]; then
+        VOLUME_ARGS=()
+        return 1
+    fi
+    print_od1_warnings_verbose
+    return 0
 }

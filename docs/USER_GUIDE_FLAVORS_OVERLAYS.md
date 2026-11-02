@@ -116,6 +116,22 @@ nyia-claude --image nyiakeeper/claude-custom-my-app
 
 > **Migration:** Users who built legacy custom images (`nyiakeeper/claude-custom`) before project scoping can still reference them via the `--image` flag.
 
+### Step 4: Rebuild After an Update
+
+Your custom image is built **on top of** the base image as it was at build time. When the base changes
+(`nyia update` pulled a new image, or you pulled or rebuilt it yourself), the custom image keeps the
+old base, with the old skills, prompts and tools, until you rebuild it:
+
+```bash
+nyia-claude --build-custom-image                  # for --flavor custom
+nyia-claude --build-custom-image --flavor php     # for --flavor php-custom
+```
+
+You do not need to remember this: every `--flavor custom` / `--flavor <base>-custom` launch compares
+the custom image with its base and warns when the base has moved (see
+[Custom image built from an older base](#custom-image-built-from-an-older-base)). The launch still
+starts; nothing is rebuilt for you. A launch with `--image <name>` runs the image you named, with no check.
+
 ---
 
 ## Overlay Stacking
@@ -195,10 +211,57 @@ Permission denied: /some/path
 ### Custom image not found
 
 ```
-Error: No such image: nyiakeeper/claude-custom
+❌ Custom image not found locally: nyiakeeper/claude-custom-myproject:latest
+❌ Build it first:  nyia-claude --build-custom-image
+❌ Or run it explicitly:  nyia-claude --image nyiakeeper/claude-custom-myproject:latest
+❌ Custom images are project-scoped: this name belongs to project 'myproject' — an image built in a different project directory uses a different tag
 ```
 
-**Solution:** Did you run `--build-custom-image` or `docker build`? Check with `docker images | grep custom`.
+**Solution:** Run the command the error suggests — `--build-custom-image` builds the image for
+*this* project. Custom image names are **project-scoped**: a slug from the project folder name is
+appended only when that project has its own `.nyiakeeper/<assistant>/overlay/Dockerfile`. An image
+you built in another directory therefore has a different tag and will not be found here. List what
+you actually have with `nyia-claude --list-images` (note the leading `--`).
+
+For a based custom flavor (e.g. `php-custom`) the build line names the base instead: `nyia-claude --build-custom-image --flavor php`.
+
+### Custom image built from an older base
+
+```
+⚠️  Custom image nyiakeeper/claude-custom:latest was built from an older base
+⚠️    base nyiakeeper/claude:latest: built on 3f1c9a2b7d40, now 9e02b4c1a8f3
+⚠️    rebuild it to get the updated base:  nyia-claude --build-custom-image
+⚠️    (launching the current custom image anyway)
+```
+
+**Meaning:** the base image was updated after you built your custom image (typically by `nyia update`),
+so the session runs the previous base. The two short ids are the base image the custom image was built
+on and the one you have now.
+
+**Solution:** run the rebuild command from the message. The next launch is silent again.
+
+After `nyia update` the base usually has a new version tag, so the warning names the two images instead:
+
+```
+⚠️  Custom image nyiakeeper/claude-custom:latest was built on a different base than this launcher uses
+⚠️    built on:       ghcr.io/kaizendofr/nyiakeeper-claude:v0.1.0-beta.16
+⚠️    launcher uses:  ghcr.io/kaizendofr/nyiakeeper-claude:v0.1.0-beta.17
+⚠️    rebuild it to get the current base:  nyia-claude --build-custom-image
+⚠️    (launching the current custom image anyway)
+```
+
+The same warning appears after a channel switch (for example alpha to beta). The fix is the same rebuild.
+
+Two related one-line hints:
+
+- `... has no base record (built before base tracking); rebuild it once ...`: the image was built by an
+  older Nyia Keeper that did not record its base. Rebuild it once; from then on base updates are detected.
+- `... is based on <old ref>; this launcher now uses <new ref>`: the base comes from another repository or
+  registry than before (for example a custom `NYIA_REGISTRY`). Rebuild if you want the custom image on the
+  new base.
+
+`--build-custom-image` reads the current base image; if it is not on your machine it is pulled first, and
+the build stops with an error when it cannot be pulled.
 
 ---
 
@@ -211,6 +274,7 @@ Error: No such image: nyiakeeper/claude-custom
 | Use PHP flavor | `nyia-claude --flavor php` |
 | Build custom overlay | `nyia-claude --build-custom-image` |
 | Rebuild without cache | `nyia-claude --build-custom-image --no-cache` |
+| Rebuild after `nyia update` | `nyia-claude --build-custom-image [--flavor <base>]` |
 | Use custom image | `nyia-claude --image nyiakeeper/claude-custom-my-app` |
 | Check available images | `nyia-claude --list-images` |
 

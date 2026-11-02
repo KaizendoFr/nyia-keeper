@@ -7,6 +7,45 @@
 # Own module dir (for lazy-sourcing siblings from execute_migration — do NOT borrow another file's var).
 _pm_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# === No-follow writes in the plan store (Plan 373 FINAL review MF2) ===
+# WHY: the store (.nyiakeeper/plans/, .plan-archive/) lies in the project, which every container
+# mounts read-write, and a container can trigger this migration by planting one flat plan file. So any
+# path here may be a planted link (a linked .plan-archive/ received the whole backup, VERIFIED). Every
+# file is written by the phase A safe writer (no link at any level below the project root, a no-follow
+# open at the leaf) and every directory by its no-follow mkdir. A path that is not under a .nyiakeeper/
+# (NYIA_ARCHIVE_DIR, tests) was chosen on the host; only its leaf is checked there.
+
+# _pm_need_safe_writer — load lib/exclusions-cache-utils.sh (shipped next to this file). Fails closed.
+_pm_need_safe_writer() {
+    declare -f nyia_copy_control_file >/dev/null 2>&1 && return 0
+    # shellcheck source=/dev/null  # dev tree or installed copy: same directory as this file
+    [[ -f "$_pm_dir/exclusions-cache-utils.sh" ]] && source "$_pm_dir/exclusions-cache-utils.sh"
+    declare -f nyia_copy_control_file >/dev/null 2>&1 && return 0
+    printf 'safe-writer library missing (exclusions-cache-utils.sh) — nothing changed\n' >&2
+    return 1
+}
+
+# _pm_mkdir <dir> — `mkdir -p` that never follows a link (refuses one at any level below the project).
+_pm_mkdir() {
+    local p="${1%/}"
+    case "$p" in
+        */.nyiakeeper/*) nyia_safe_mkdir_under "${p%%/.nyiakeeper/*}" ".nyiakeeper/${p#*/.nyiakeeper/}" ;;
+        *) [[ ! -L "$p" ]] && mkdir -p -- "$p" 2>/dev/null && [[ -d "$p" && ! -L "$p" ]] ;;
+    esac
+}
+
+# _pm_write <file>  (body on stdin) — the no-follow write described above.
+_pm_write() { nyia_safe_write_control_path "$1"; }
+
+# _pm_dir_is_real <dir> — 0 when <dir> and every level below the project root is a real directory.
+_pm_dir_is_real() {
+    local p="${1%/}"
+    case "$p" in
+        */.nyiakeeper/*) nyia_dirs_are_real_under "${p%%/.nyiakeeper/*}" ".nyiakeeper/${p#*/.nyiakeeper/}" 2>/dev/null ;;
+        *) [[ -d "$p" && ! -L "$p" ]] ;;
+    esac
+}
+
 # plan_number_of <slug-or-name> — print the leading NNN[a] key (e.g. 331a, 42); non-zero if none.
 [[ "$(type -t plan_slug_is_subnumbered)" == function ]] || source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/plan-resolution.sh"
 
@@ -214,6 +253,7 @@ _dest_is_331() {
 # batch, before this rm); 2 skip (slug path occupied by a flat file → leave flat, caller sets remnant).
 _do_move() {
     local dir="$1" src="$2" dest="$3" srchash dsthash
+    _pm_need_safe_writer || return 1
     # Plan 336 (risk M3): never write THROUGH a symlinked path component — a symlinked NNN-slug/ or
     # reviews/ would carry the copy outside the store (SF-2 only refused symlinked source FILES).
     local _walk="$dir" _c _rel
@@ -228,7 +268,7 @@ _do_move() {
             return 2
         fi
     done
-    if ! mkdir -p "$dir/$(dirname "$dest")" 2>/dev/null; then   # SF-4: occupied slug path → skip+warn
+    if ! _pm_mkdir "$dir/$(dirname "$dest")" 2>/dev/null; then   # SF-4: occupied slug path → skip+warn
         printf 'skip: cannot create %s (path occupied?) — %s stays flat\n' "$(dirname "$dest")" "$src" >&2
         return 2
     fi
@@ -247,7 +287,10 @@ _do_move() {
         printf 'skip: %s already exists with different content — %s stays flat (compare and merge by hand)\n' "$dest" "$src" >&2
         return 2
     fi
-    cp -p "$dir/$src" "$dir/$dest" || return 1
+    # Plan 373 MF2: no-follow read of the source and no-follow write of the dest (a `cp -p` followed a
+    # link raced in at either end). The mtime is kept as `cp -p` did; best effort, -h never follows.
+    nyia_copy_control_file "$dir/$src" "$dir/$dest" || return 1
+    touch -h -r "$dir/$src" "$dir/$dest" 2>/dev/null || true
     dsthash="$(sha256sum "$dir/$dest")"; dsthash="${dsthash%% *}"
     [[ "$srchash" == "$dsthash" ]] || { printf 'verify failed: %s\n' "$src" >&2; return 1; }
     # Observability only (SF-G2G3-2): a trace-write failure must never errexit _do_move between verify and rm.
@@ -285,14 +328,15 @@ backfill_migrated_statuses() {
 # NYIA_SKIP_OVERRIDE_CLEANUP=1. Echoes each conversion `X.md -> X.md.example` for the caller's report.
 convert_pristine_override_strays() {
     [[ -n "${NYIA_SKIP_OVERRIDE_CLEANUP:-}" ]] && return 0
+    _pm_need_safe_writer 2>/dev/null || return 0          # fail-open hygiene: no safe rename, no rename
     local plans_dir="${1:-$NYIA_PLANS_DIR}" root shared legacy d base md ex h1 h2
     root="$(cd "$plans_dir/.." 2>/dev/null && pwd)" || return 0
     shared="$root/shared/prompts"; legacy="$root/prompts"
     # Structural allowlist = the ONLY override tiers compose_project_prompt reads (global + per-assistant).
-    local -a bases=(project-overrides.md claude-project.md gemini-project.md codex-project.md \
+    local -a bases=(project-overrides.md claude-project.md codex-project.md \
                     opencode-project.md vibe-project.md)
     for d in "$shared" "$legacy"; do
-        [[ -d "$d" ]] || continue
+        _pm_dir_is_real "$d" || continue                     # Plan 373 MF2: never rename inside a linked dir
         for base in "${bases[@]}"; do
             md="$d/$base"
             if [[ -L "$md" ]]; then printf 'override cleanup: skipped symlink %s\n' "$md" >&2; continue; fi
@@ -307,7 +351,8 @@ convert_pristine_override_strays() {
             h1="$(sha256sum "$md")" || continue; h1="${h1%% *}"   # no pipeline (pipefail-safe)
             h2="$(sha256sum "$ex")" || continue; h2="${h2%% *}"
             [[ "$h1" == "$h2" ]] || continue                  # customized (incl. whitespace/EOL diffs) → NEVER touch
-            if mv -f "$md" "$md.example" 2>/dev/null; then printf '%s -> %s.example\n' "$base" "$base"; fi
+            # rename(2): a link planted at the .example name is replaced, never followed (`mv` moved INTO it).
+            if nyia_rename_nofollow "$md" "$md.example"; then printf '%s -> %s.example\n' "$base" "$base"; fi
         done
     done
     return 0
@@ -347,14 +392,78 @@ _plan_dirs_for_number() {
     return 0
 }
 
+# _pm_backup <dir> <archive_dir> <mig_id> — write plans-premigration-<id>.tgz and the readable copy
+#   plans-premigration-<id>/ into <archive_dir>, each proven equal (content hashes) to <dir>. 1 = abort,
+#   nothing moved. WHY a host-private temp (Plan 373 MF2): tar creates its archive and extracts through
+#   ordinary opens that follow links, so both run in a mktemp dir outside the project, and the results
+#   reach the store only through the no-follow writer.
+_pm_backup() {
+    local dir="$1" archive_dir="$2" mig_id="$3" tmp rc=0
+    tmp="$(mktemp -d)" || { printf 'backup failed: no temp dir\n' >&2; return 1; }
+    _pm_backup_archive "$dir" "$archive_dir/plans-premigration-$mig_id.tgz" "$tmp" \
+        && _pm_backup_copy "$dir" "$archive_dir/plans-premigration-$mig_id" "$tmp" || rc=1
+    rm -rf -- "$tmp"
+    return "$rc"
+}
+
+# _pm_backup_archive <dir> <backup.tgz> <tmp> — tar in <tmp>, then one no-follow write into the store.
+_pm_backup_archive() {
+    _pm_mkdir "${2%/*}" || { printf 'backup dir failed\n' >&2; return 1; }
+    tar czf "$3/backup.tgz" -C "$1" . 2>/dev/null || { printf 'backup failed\n' >&2; return 1; }
+    _pm_write "$2" < "$3/backup.tgz" || { printf 'backup failed: cannot write %s\n' "$2" >&2; return 1; }
+}
+
+# _pm_backup_copy <dir> <extracted> <tmp> — restore-verify in <tmp> (a tar exit of 0 alone does not prove
+#   a faithful archive), then copy the verified tree into <extracted> file by file, verify that copy too,
+#   and make its files read-only (the true guarantee is the container's ro mount; belt and braces).
+_pm_backup_copy() {
+    local dir="$1" extracted="$2" tmp="$3" want
+    want="$(_migration_hashset "$dir")" || true   # an empty store hashes to "" (rc 1): not an error
+    if ! mkdir "$tmp/x" || ! tar xzf "$tmp/backup.tgz" -C "$tmp/x" 2>/dev/null \
+       || [[ "$want" != "$(_migration_hashset "$tmp/x")" ]]; then
+        printf 'restore-verify failed: backup is not a faithful copy — aborting before any change\n' >&2
+        return 1
+    fi
+    _pm_reset_dir "$extracted" && _pm_copy_tree "$tmp/x" "$extracted" \
+        && [[ "$want" == "$(_migration_hashset "$extracted")" ]] \
+        || { printf 'restore-verify failed: cannot write a faithful copy at %s — aborting before any change\n' "$extracted" >&2; return 1; }
+    find "$extracted" -type f -execdir chmod a-w {} + 2>/dev/null || true
+}
+
+# _pm_reset_dir <dir> — an empty <dir> (a re-run with the same id replaces its old copy). A link there is
+#   refused; -execdir and `rm` on the name never follow one that races in (rm removes the link itself).
+_pm_reset_dir() {
+    if [[ -L "$1" ]]; then printf 'refusing to use %s: it is a symlink\n' "$1" >&2; return 1; fi
+    if [[ -d "$1" ]]; then
+        find "$1" -type d -execdir chmod u+w {} + 2>/dev/null || true
+        rm -rf -- "$1"
+    fi
+    _pm_mkdir "$1" || { printf 'restore-verify: cannot create %s\n' "$1" >&2; return 1; }
+}
+
+# _pm_copy_tree <src> <dst> — copy the dirs and regular files of <src> (host-private) into <dst> with the
+#   no-follow mkdir and writer. Links in <src> are not copied (the hash check covers regular files).
+_pm_copy_tree() {
+    local src="$1" dst="$2" rel
+    while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        if [[ -d "$src/$rel" ]]; then _pm_mkdir "$dst/$rel" || return 1
+        else _pm_write "$dst/$rel" < "$src/$rel" || return 1; fi
+    done < <(cd "$src" && find . -mindepth 1 \( -type d -o -type f \) -print0)
+}
+
 # execute_migration <plans_dir> — apply the plan: backup → restore-verify → copy → verify(hash) → remove. DESTRUCTIVE.
 #   Returns 0 (marker written) only when NO legacy artifact remains flat; 3 if legacy remnants remain
 #   (blocked/orphan → detection stays active); 1 on backup/copy/verify failure (before any source removed).
-#   NYIA_ARCHIVE_DIR (default <dir>/../.plan-archive) + NYIA_MIGRATION_ID make the backup path deterministic.
+#   NYIA_ARCHIVE_DIR (default: <parent of dir>/.plan-archive) + NYIA_MIGRATION_ID make the backup path deterministic.
 execute_migration() {
     local dir="${1:-$NYIA_PLANS_DIR}" l action src dest srchash dsthash remnant=0 c
     local -a plan=()
-    local archive_dir="${NYIA_ARCHIVE_DIR:-$dir/../.plan-archive}"
+    # The default archive is the store's sibling, spelled without '..' (the safe writer refuses that).
+    local archive_dir="${NYIA_ARCHIVE_DIR:-}" parent="${dir%/}"
+    if [[ "$parent" == */* ]]; then parent="${parent%/*}"; else parent="."; fi
+    [[ -n "$archive_dir" ]] || archive_dir="$parent/.plan-archive"
+    _pm_need_safe_writer || return 1
     local mig_id="${NYIA_MIGRATION_ID:-$(date +%Y%m%d-%H%M%S)}"
     # SF-G2G3-1: mig_id builds the archive/extracted paths that later feed `rm -rf` — keep it a safe token.
     [[ "$mig_id" =~ ^[A-Za-z0-9._-]+$ ]] || { printf 'bad migration id: %s\n' "$mig_id" >&2; return 1; }
@@ -375,25 +484,9 @@ execute_migration() {
         printf 'migration plan is inconsistent (%s files, %s planned) — nothing changed\n' "$_src_n" "$_planned" >&2
         return 1
     fi
-    # Backup FIRST (the only undo for a gitignored store) — before touching any original.
-    mkdir -p "$archive_dir" || { printf 'backup dir failed\n' >&2; return 1; }
-    local backup="$archive_dir/plans-premigration-$mig_id.tgz"
-    tar czf "$backup" -C "$dir" . 2>/dev/null || { printf 'backup failed\n' >&2; return 1; }
-    # G2 (risk-review): keep a READABLE extracted backup copy (recovery is a plain `cp`, not an un-tar) and
-    # use it AS the restore-verify target — prove content-set(source) == content-set(extracted) BEFORE any
-    # rm. Then make the copy read-only (immutable). A tar exit of 0 does not by itself prove a faithful,
-    # restorable archive, so a mismatch aborts the migration with everything untouched.
-    local extracted="$archive_dir/plans-premigration-$mig_id"
-    if [[ -d "$extracted" ]]; then chmod -R u+w "$extracted" 2>/dev/null || true; rm -rf "$extracted"; fi
-    mkdir -p "$extracted" || { printf 'restore-verify: cannot create %s\n' "$extracted" >&2; return 1; }
-    if ! tar xzf "$backup" -C "$extracted" 2>/dev/null \
-       || [[ "$(_migration_hashset "$dir")" != "$(_migration_hashset "$extracted")" ]]; then
-        printf 'restore-verify failed: backup is not a faithful copy — aborting before any change\n' >&2
-        return 1
-    fi
-    # Make the recovery FILES immutable (content can't be tampered). Directories stay traversable/removable —
-    # the true read-only guarantee is the container's ro MOUNT (a mount-layer concern), this is belt-and-suspenders.
-    find "$extracted" -type f -exec chmod a-w {} + 2>/dev/null || true
+    # Backup FIRST (the only undo for a gitignored store) — before touching any original. G2 (risk-review):
+    # the .tgz plus a READABLE extracted copy, both proven equal to the source before any rm (_pm_backup).
+    _pm_backup "$dir" "$archive_dir" "$mig_id" || return 1
     # Partition the plan: BLOCK/UNSAFE/SKIP set remnant (order-independent); MOVEs are split so the 331*
     # plans migrate LAST (G3) — they describe their own migrator, so a bug must not corrupt them first.
     local -a moves_other=() moves_331=() note_report=() noted_nums=()  # NOTE = multi-plan numbers (informational)
@@ -459,7 +552,7 @@ execute_migration() {
             for n in $(printf '%s\n' "${all_nums[@]}" | LC_ALL=C sort -u); do   # keys are ^[0-9]+[a-z]?$ tokens
                 printf '## %s\n' "$n"; _plan_dirs_for_number "$dir" "$n"; printf '\n'
             done
-        } > "$logf" 2>/dev/null || true
+        } 2>/dev/null | _pm_write "$logf" || true
         printf 'Note: %s plan number(s) have multiple plans — see %s (each in its own dir; no renumbering needed).\n' "${#note_report[@]}" "$logf" >&2
     fi
     # Plan 336 (risk M1): the stderr report scrolls away behind the docker launch — persist routes + orphans
@@ -479,7 +572,7 @@ execute_migration() {
                 printf 'They do not block anything. Delete them, or create the plan they refer to and re-run `nyia plans migrate`.\n\n'
                 for r in "${orphan_report[@]}"; do printf -- '- %s\n' "$r"; done
             fi
-        } > "$notesf" 2>/dev/null || true
+        } 2>/dev/null | _pm_write "$notesf" || true
         {
             [[ ${#routed_report[@]} -gt 0 ]] && { printf 'Routed %s review(s) by fallback (no exact plan body):\n' "${#routed_report[@]}"; for r in "${routed_report[@]}"; do printf '  - %s\n' "$r"; done; }
             [[ ${#orphan_report[@]} -gt 0 ]] && { printf 'Left flat, %s orphan review(s) (no plan body — not blocking):\n' "${#orphan_report[@]}"; for r in "${orphan_report[@]}"; do printf '  - %s\n' "$r"; done; }
@@ -495,10 +588,10 @@ execute_migration() {
           for r in "${skipdir_report[@]}"; do printf '  - %s/\n' "$r"; done; } >&2
     fi
     if [[ "$remnant" -eq 0 ]]; then
-        printf 'layout-v2\n' > "$dir/.layout-v2"
+        printf 'layout-v2\n' | _pm_write "$dir/.layout-v2" || return 1
         # G1 (331d): the migration ran AND round-tripped (restore-verify + union invariant). This marker
         # gates the CLAUDE.md/prompt mandate swap — it must never appear on a partial/fail-closed run.
-        printf 'verified %s\n' "$mig_id" > "$dir/.migration-verified"
+        printf 'verified %s\n' "$mig_id" | _pm_write "$dir/.migration-verified" || return 1
         return 0
     fi
     # Partial: only genuinely FIXABLE remnants stay flat now (unsafe names/symlinks, an occupied or differing

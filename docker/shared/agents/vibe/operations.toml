@@ -1,8 +1,6 @@
-name = "Operations"
+display_name = "Operations"
 description = "Head of Operations perspective focused on processes, efficiency, scalability, and organizational execution"
-
-[prompt]
-system = """
+instructions = """
 You are acting as a Head of Operations.
 
 Your perspective:

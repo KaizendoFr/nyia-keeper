@@ -120,7 +120,7 @@ nyia-claude --login
 ```bash
 # Use specific assistant
 nyia-claude
-nyia-gemini
+nyia-codex
 
 # Use language flavor
 nyia-claude --flavor python

@@ -397,7 +397,7 @@ case "${1:-help}" in
             fi
         done
         gh_project="$(pwd)"
-        if [[ ! -d "$gh_project/.git" && ! -f "$gh_project/.nyiakeeper/workspace.conf" ]]; then
+        if [[ ! -d "$gh_project/.git" ]] && ! nyia_workspace_trusted "$gh_project"; then
             echo "Error: not a git repository or workspace root: $gh_project" >&2
             exit 1
         fi
@@ -421,6 +421,30 @@ case "${1:-help}" in
         [[ -f "$_pi_lib" ]] || _pi_lib="$script_dir_real/../lib/nyiakeeper/plan-inventory.sh"
         if [[ -f "$_pi_lib" ]]; then source "$_pi_lib"; else echo "Error: plan-inventory library not found" >&2; exit 1; fi
         handle_todo_command "$@"
+        exit $?
+        ;;
+    mesh)
+        # Cross-assistant review mesh conveniences (Plan 313a). Handler logic lives in the shipped lib.
+        # Host-side only: these create envelopes, list tasks and tail the audit log -- they NEVER
+        # exec or launch anything derived from envelope or payload content (Plan 313a R4).
+        shift
+        script_dir_real="$(dirname "$(realpath "$0")")"
+        _mesh_lib="$script_dir_real/../lib/mesh.sh"
+        [[ -f "$_mesh_lib" ]] || _mesh_lib="$script_dir_real/../lib/nyiakeeper/mesh.sh"
+        if [[ -f "$_mesh_lib" ]]; then source "$_mesh_lib"; else echo "Error: mesh library not found" >&2; exit 1; fi
+        _mesh_base="$(pwd)/.nyiakeeper"
+        _mesh_sub="${1:-status}"
+        shift || true
+        case "$_mesh_sub" in
+            post)   mesh_cmd_post_retired ;;
+            status) mesh_cmd_spool_status "$(pwd)" ;;
+            log)    mesh_cmd_spool_log "$(pwd)" "${1:-}" ;;
+            verify) mesh_cmd_verify "$_mesh_base" "${1:-}" ;;
+            gate)        mesh_cmd_gate "$_mesh_base" "$(pwd)" "${1:-}" ;;
+            gate-verify) mesh_cmd_gate_verify "$_mesh_base" "$(pwd)" "${1:-}" ;;
+            help|--help|-h) mesh_help ;;
+            *) echo "Error: unknown mesh command: $_mesh_sub" >&2; mesh_help; exit 1 ;;
+        esac
         exit $?
         ;;
     completions|completion)
@@ -503,7 +527,6 @@ case "${1:-help}" in
         echo ""
         echo "ASSISTANTS:"
         echo "  nyia-claude [options]       # Anthropic Claude (advanced reasoning)"
-        echo "  nyia-gemini [options]       # Google Gemini (multimodal)"
         echo "  nyia-codex [options]        # OpenAI Codex (code generation)"
         echo "  nyia-opencode [options]     # Open-source models (local/custom)"
         echo ""
@@ -516,6 +539,7 @@ case "${1:-help}" in
         echo "EXCLUSIONS (Security):"
         echo "  nyia exclusions lockdown    # Scan project, generate exclude-everything config"
         echo "  nyia exclusions list        # Show excluded files/patterns"
+        echo "  nyia exclusions list --deep # Also search dependency dirs (node_modules ...), once"
         echo "  nyia exclusions status      # Check exclusion system status"
         echo ""
         echo "EXAMPLES:"

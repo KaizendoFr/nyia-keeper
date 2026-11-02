@@ -207,7 +207,7 @@ nyia list
 
 # Use specific assistant
 nyia-claude
-nyia-gemini
+nyia-codex
 nyia-vibe
 
 # Check status

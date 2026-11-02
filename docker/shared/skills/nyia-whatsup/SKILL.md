@@ -161,10 +161,10 @@ of seen state. Format: `<marker> [<severity>] <title> — <author>, <date> (<id>
 ## Severity Display
 
 ```
-info:      📰 • [info] Title — author, date
-important: 📰 • [important] Title — author, date   (shown at top of list)
+info:      • [info] Title — author, date
+important: • [important] Title — author, date   (shown at top of list)
 breaking:  ╔══════════════════════════════════╗
-           ║ ⚠️  BREAKING — Title              ║
+           ║ BREAKING — Title                 ║
            ║ Author: x | /nyia-whatsup ack <id>    ║
            ╚══════════════════════════════════╝
 ```

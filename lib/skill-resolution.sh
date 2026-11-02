@@ -35,9 +35,6 @@ get_skill_dirs() {
         codex)
             project_dir="$project_path/.codex/skills"
             ;;
-        gemini)
-            project_dir="$project_path/.gemini/skills"
-            ;;
         *)
             project_dir=""
             ;;

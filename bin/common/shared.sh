@@ -3,7 +3,7 @@
 # Copyright (c) 2024 Nyia Keeper Contributors
 
 # shared.sh - Common utility functions for Nyia Keeper multi-provider system
-# Shared across all providers: claude, gemini, codestral, chatgpt
+# Shared across all providers: claude, codex, opencode, vibe
 
 # Colors for output
 RED='\033[0;31m'
@@ -15,23 +15,23 @@ NC='\033[0m'
 
 # Print functions with consistent formatting
 print_status() {
-    echo -e "${BLUE}🔧 $1${NC}"
+    printf '%b🔧 %s%b\n' "${BLUE}" "$1" "${NC}"
 }
 
 print_info() {
-    echo -e "${BLUE}📍 $1${NC}"
+    printf '%b📍 %s%b\n' "${BLUE}" "$1" "${NC}"
 }
 
 print_success() {
-    echo -e "${GREEN}✅ $1${NC}"
+    printf '%b✅ %s%b\n' "${GREEN}" "$1" "${NC}"
 }
 
 print_warning() {
-    echo -e "${YELLOW}⚠️  $1${NC}"
+    printf '%b⚠️  %s%b\n' "${YELLOW}" "$1" "${NC}" >&2
 }
 
 print_error() {
-    echo -e "${RED}❌ $1${NC}"
+    printf '%b❌ %s%b\n' "${RED}" "$1" "${NC}" >&2
 }
 
 # Platform detection and compatibility
@@ -170,20 +170,50 @@ resolve_absolute_path() {
     fi
 }
 
+# _shared_need_safe_writer — load the no-follow writers (lib/exclusions-cache-utils.sh)
+# when this file is used on its own; the launcher has them already. Fails closed.
+_shared_need_safe_writer() {
+    declare -f nyia_safe_write_under >/dev/null 2>&1 && return 0
+    local here c
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    for c in "$here/../../lib/exclusions-cache-utils.sh" "$HOME/.local/lib/nyiakeeper/exclusions-cache-utils.sh"; do
+        # shellcheck source=/dev/null  # dev tree or installed copy, chosen at run time
+        [[ -f "$c" ]] && source "$c" && declare -f nyia_safe_write_under >/dev/null 2>&1 && return 0
+    done
+    echo "Nyia Keeper: safe-writer library missing; not writing under .nyiakeeper/" >&2
+    return 1
+}
+
+# _shared_is_absent <path> — nothing there, not even a dangling link (Plan 373 review
+# SF-2: `[[ ! -f ]]` is true for a dangling link, and the write then CREATED its target).
+_shared_is_absent() {
+    [[ ! -e "$1" && ! -L "$1" ]]
+}
+
 # Initialize .nyiakeeper directory with unified context structure
+# Plan 373 review SF-2: every level is created with the no-follow mkdir and every file
+# with nyia_safe_write_under, so a planted link (todo.md, plans/) is never followed.
 init_nyiakeeper_dir() {
     local project_path="$1"
     local nyia_dir="$project_path/.nyiakeeper"
     local needs_repair=false
 
     # MIGRATION-COMPAT: auto-migrate old project dir if it exists
-    source "$HOME/.local/lib/nyiakeeper/migration-compat.sh" 2>/dev/null && \
-        migrate_project_dir_if_needed "$project_path"
+    local _nyia_dev_migration_ran=""     # declared HERE so the environment can never pre-set it
+    # In a SOURCE checkout both blocks run (the markers are comments). Without this guard the
+    # migration ran a SECOND time with the INSTALLED release's code, right after the dev code — the
+    # same "installed copy wins" defect as the shared.sh load order in bin/common-functions.sh.
+    if [[ -z "${_nyia_dev_migration_ran:-}" ]]; then
+        source "$HOME/.local/lib/nyiakeeper/migration-compat.sh" 2>/dev/null && \
+            migrate_project_dir_if_needed "$project_path"
+    fi
+
+    _shared_need_safe_writer || return 1
 
     # Create directory if it doesn't exist
     if [[ ! -d "$nyia_dir" ]]; then
         print_status "Initializing Nyia Keeper project context directory..."
-        mkdir -p "$nyia_dir"
+        nyia_safe_mkdir_control_dir "$nyia_dir" || return 1
         needs_repair=true
     else
         # Check if essential files are missing
@@ -196,11 +226,14 @@ init_nyiakeeper_dir() {
     # Create or repair structure
     if [[ "$needs_repair" == "true" ]]; then
         # Create plans directory structure
-        mkdir -p "$nyia_dir/plans"/{critical,core,platform,integrations}
+        local plans_sub
+        for plans_sub in critical core platform integrations; do
+            nyia_safe_mkdir_under "$project_path" ".nyiakeeper/plans/$plans_sub" || return 1
+        done
         
         # Create kanban-style todo.md if missing
-        if [[ ! -f "$nyia_dir/todo.md" ]]; then
-            cat > "$nyia_dir/todo.md" << EOF
+        if _shared_is_absent "$nyia_dir/todo.md"; then
+            nyia_safe_write_under "$project_path" ".nyiakeeper/todo.md" << EOF || return 1
 # Project Todo List
 
 ## 🔥 Doing
@@ -224,8 +257,8 @@ EOF
         fi
         
         # Create plans README if missing
-        if [[ ! -f "$nyia_dir/plans/README.md" ]]; then
-            cat > "$nyia_dir/plans/README.md" << EOF
+        if _shared_is_absent "$nyia_dir/plans/README.md"; then
+            nyia_safe_write_under "$project_path" ".nyiakeeper/plans/README.md" << EOF || return 1
 # Implementation Plans
 
 ## Directory Structure
@@ -260,17 +293,20 @@ init_provider_context() {
     local context_dir="$nyia_dir/$provider"
 
     # Ensure .nyiakeeper exists first
-    init_nyiakeeper_dir "$project_path"
+    init_nyiakeeper_dir "$project_path" || return 1
 
+    # Plan 373 review SF-2: a linked (or dangling) provider dir is refused, never followed
+    if [[ -L "$context_dir" ]]; then
+        print_error "Refusing to use $context_dir: it is a symlink (remove it on the host)"
+        return 1
+    fi
     if [[ ! -d "$context_dir" ]]; then
         print_status "Initializing $provider context within .nyiakeeper/..."
-        mkdir -p "$context_dir"
-        
-        # Create commands directory for provider-specific commands
-        mkdir -p "$context_dir/commands"
+        # Create the dir and its commands directory for provider-specific commands
+        nyia_safe_mkdir_under "$project_path" ".nyiakeeper/$provider/commands" || return 1
 
         # Create provider-specific context file (no decisions.md or todo.md)
-        cat > "$context_dir/context.md" << EOF
+        nyia_safe_write_under "$project_path" ".nyiakeeper/$provider/context.md" << EOF || return 1
 # Project: $(basename "$project_path") - $provider Context
 
 ## Architecture Understanding
@@ -546,7 +582,7 @@ get_gnu_command() {
 # Debug helpers
 debug_log() {
     if [[ "${NYIA_DEBUG:-false}" == "true" ]]; then
-        echo -e "${CYAN}🐛 DEBUG: $1${NC}" >&2
+        printf '%b🐛 DEBUG: %s%b\n' "${CYAN}" "$1" "${NC}" >&2
     fi
 }
 
@@ -572,18 +608,24 @@ create_local_context_dir() {
     local context_dir="$nyia_dir/$assistant_cli"
     
     # Ensure base .nyiakeeper directory exists
-    init_nyiakeeper_dir "$project_path"
-    
+    init_nyiakeeper_dir "$project_path" || return 1
+
+    # Plan 373 review MF-1/SF-2: a linked (or dangling) assistant dir is refused here, so
+    # the prompt write that follows never targets a host dir such as ~/.claude
+    if [[ -L "$context_dir" ]]; then
+        print_error "Refusing to use $context_dir: it is a symlink (remove it on the host)"
+        return 1
+    fi
+
     # Create assistant-specific context directory
     if [[ ! -d "$context_dir" ]]; then
         print_status "Creating $assistant_name local context directory..."
-        mkdir -p "$context_dir"
-        
-        # Create commands directory for assistant-specific commands
-        mkdir -p "$context_dir/commands"
+        # Create the dir and its commands directory for assistant-specific commands
+        nyia_safe_mkdir_under "$project_path" ".nyiakeeper/$assistant_cli/commands" || return 1
         
         # Generate context.md using common template
-        generate_context_template "$project_path" "$assistant_cli" "$assistant_name" > "$context_dir/context.md"
+        generate_context_template "$project_path" "$assistant_cli" "$assistant_name" \
+            | nyia_safe_write_under "$project_path" ".nyiakeeper/$assistant_cli/context.md" || return 1
         
         print_success "$assistant_name local context initialized in .nyiakeeper/$assistant_cli/"
     fi
@@ -868,7 +910,7 @@ is_registry_image() {
 
 # Get full image name for flavor images with dev mode support
 # Used by build_docker_image() for consistent flavor tagging in BUILD phase
-# @param assistant - assistant name (e.g., "claude", "gemini")
+# @param assistant - assistant name (e.g., "claude", "codex")
 # @param flavor - flavor name (e.g., "python", "node")
 # @param dev_mode - "true" for branch-tagged image, "false" for :latest (default: false)
 get_flavor_image_name() {
@@ -909,6 +951,16 @@ sanitize_project_slug() {
     local slug
     slug=$(basename "$path")
 
+    # Plan 351: map control bytes to a hyphen BEFORE the class passes below.
+    # `sed` is line-oriented, so a newline never reaches s/[^a-z0-9-]/-/g and would
+    # otherwise survive into the terminal diagnostics that interpolate this slug
+    # (shared.sh :1244, :1250 and the project-scoping line below them).
+    # MAP, do not delete: `tr -d` changes currently-accepted names — proj<TAB>after
+    # goes from "proj-after" to "projafter" — which orphans any custom image already
+    # built under the old name. Mapping is byte-identical for every control char
+    # except LF, and makes LF behave like its siblings.
+    slug=$(printf '%s' "$slug" | tr '\000-\037\177' '[-*]')
+
     # Lowercase
     slug=$(echo "$slug" | tr '[:upper:]' '[:lower:]')
 
@@ -928,6 +980,12 @@ sanitize_project_slug() {
     slug=$(echo "$slug" | sed 's/-$//')
 
     if [[ -z "$slug" ]]; then
+        return 1
+    fi
+
+    # Plan 351: filter AND validate. The gate fails loudly if a future edit weakens
+    # the filter above, instead of silently letting bad bytes reach the terminal.
+    if [[ ! "$slug" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
         return 1
     fi
 
@@ -1082,6 +1140,157 @@ compute_custom_image_name() {
     echo "${custom_image_name}:latest"
 }
 
+# === CUSTOM IMAGE BASE TRACKING (Plan 339) ===
+# A custom overlay image records the base it was built FROM in two labels, so a launch can
+# tell the user when that base was refreshed underneath it (nyia update, a dev --build).
+NYIA_CUSTOM_BASE_REF_LABEL="org.nyia.custom-base-ref"
+NYIA_CUSTOM_BASE_ID_LABEL="org.nyia.custom-base-id"
+
+# resolve_custom_base_image <assistant> [custom_base] — the base image a custom overlay is
+# built FROM. Priority: BASE_IMAGE_OVERRIDE (dev) > flavor > default. The ONE place this
+# rule lives, shared by build_custom_image and the launch-time check so they cannot disagree.
+# Reuses the run-path image helpers so the base follows the same registry + channel-aware
+# tag rules as normal image selection (Plan 269). Pure: prints the ref, nothing else.
+resolve_custom_base_image() {
+    local assistant_name="${1:-}"
+    local custom_base="${2:-}"
+    [[ -n "$assistant_name" ]] || return 1
+    if [[ -n "$custom_base" ]]; then
+        get_flavor_image_name "$assistant_name" "$custom_base" "false"
+    else
+        get_image_name "$assistant_name"
+    fi
+}
+
+# _is_valid_custom_base_ref <ref> — a label value safe to pass to docker and to print:
+# docker reference characters only, starting alphanumeric (never an option-like "-x").
+# LC_ALL=C: under a UTF-8 collating locale [a-z] also matches accented letters.
+_is_valid_custom_base_ref() {
+    local LC_ALL=C
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$ ]]
+}
+
+# _is_valid_image_id <id> — exactly what `docker image inspect --format '{{.Id}}'` prints.
+_is_valid_image_id() {
+    local LC_ALL=C
+    [[ "${1:-}" =~ ^sha256:[0-9a-f]{64}$ ]]
+}
+
+# _normalize_image_ref <ref> — an untagged ref means :latest, as docker reads it.
+_normalize_image_ref() {
+    local ref="$1"
+    local last="${ref##*/}"
+    if [[ "$last" != *:* && "$last" != *@* ]]; then
+        ref="${ref}:latest"
+    fi
+    echo "$ref"
+}
+
+# _image_ref_repository <ref> — the ref without its tag or digest. Only a ':' in the LAST
+# path component is a tag ("localhost:5000/x:1" -> "localhost:5000/x").
+_image_ref_repository() {
+    local ref="${1%%@*}"
+    local last="${ref##*/}"
+    if [[ "$last" == *:* ]]; then
+        ref="${ref%:*}"
+    fi
+    echo "$ref"
+}
+
+# compare_custom_base_labels <label_ref> <label_id> <expected_ref> <current_id> — PURE.
+# label_*: the custom image's labels; expected_ref: the base the launcher would use today;
+# current_id: the CURRENT local Id of label_ref ("" when not present locally).
+# Prints one of:
+#   unlabeled   — no/empty/"<no value>"/malformed label (image predates Plan 339)
+#   stale-id    — the labelled base ref now points to another image
+#   stale-ref   — the launcher now uses another TAG of the same repository: the usual
+#                 result of `nyia update` on a version-pinned install (Plan 346), or of a
+#                 channel switch; the old tag may still be present with its old Id
+#   ref-changed — the launcher now uses another repository/registry (soft hint)
+#   unknown     — the labelled base is not present locally: nothing to compare
+#   match       — up to date
+compare_custom_base_labels() {
+    local label_ref="${1:-}" label_id="${2:-}" expected_ref="${3:-}" current_id="${4:-}"
+    if ! _is_valid_custom_base_ref "$label_ref" || ! _is_valid_image_id "$label_id"; then
+        echo "unlabeled"; return 0
+    fi
+    if [[ -n "$current_id" && "$current_id" != "$label_id" ]]; then
+        echo "stale-id"; return 0
+    fi
+    if [[ -n "$expected_ref" ]]; then
+        local norm_label norm_expected
+        norm_label=$(_normalize_image_ref "$label_ref")
+        norm_expected=$(_normalize_image_ref "$expected_ref")
+        if [[ "$norm_label" != "$norm_expected" ]]; then
+            if [[ "$(_image_ref_repository "$norm_label")" == "$(_image_ref_repository "$norm_expected")" ]]; then
+                echo "stale-ref"
+            else
+                echo "ref-changed"
+            fi
+            return 0
+        fi
+    fi
+    if [[ -z "$current_id" ]]; then
+        echo "unknown"; return 0
+    fi
+    echo "match"
+}
+
+# _read_image_label <image> <label> — the label value ("" when absent); non-zero when the
+# image cannot be inspected.
+_read_image_label() {
+    local value
+    value=$(docker image inspect --format "{{ index .Config.Labels \"$2\" }}" "$1" 2>/dev/null) || return 1
+    [[ "$value" == "<no value>" ]] && value=""
+    echo "$value"
+}
+
+# check_custom_image_base <custom_image> <assistant> [custom_base] — launch-time stale-base
+# check for a custom pseudo-flavor image. Warns, never blocks: always returns 0. All output
+# goes to stderr (the caller's stdout carries the image name). Only bash builtins + docker,
+# so it costs two or three local inspects and stays silent when docker is missing.
+check_custom_image_base() {
+    local custom_image="${1:-}" assistant_name="${2:-}" custom_base="${3:-}"
+    [[ -n "$custom_image" && -n "$assistant_name" ]] || return 0
+    command -v docker >/dev/null 2>&1 || return 0
+
+    local label_ref label_id expected_ref current_id=""
+    label_ref=$(_read_image_label "$custom_image" "$NYIA_CUSTOM_BASE_REF_LABEL") || return 0
+    label_id=$(_read_image_label "$custom_image" "$NYIA_CUSTOM_BASE_ID_LABEL") || return 0
+    expected_ref=$(resolve_custom_base_image "$assistant_name" "$custom_base" 2>/dev/null) || expected_ref=""
+    if _is_valid_custom_base_ref "$label_ref"; then
+        current_id=$(docker image inspect --format '{{.Id}}' "$label_ref" 2>/dev/null) || current_id=""
+        _is_valid_image_id "$current_id" || current_id=""
+    fi
+
+    local rebuild_cmd="nyia-${assistant_name} --build-custom-image"
+    [[ -n "$custom_base" ]] && rebuild_cmd="${rebuild_cmd} --flavor ${custom_base}"
+
+    case "$(compare_custom_base_labels "$label_ref" "$label_id" "$expected_ref" "$current_id")" in
+        stale-id)
+            {
+                print_warning "Custom image ${custom_image} was built from an older base"
+                print_warning "  base ${label_ref}: built on ${label_id:7:12}, now ${current_id:7:12}"
+                print_warning "  rebuild it to get the updated base:  ${rebuild_cmd}"
+                print_warning "  (launching the current custom image anyway)"
+            } >&2 ;;
+        stale-ref)
+            # Neutral wording: an update and a channel switch both land here.
+            {
+                print_warning "Custom image ${custom_image} was built on a different base than this launcher uses"
+                print_warning "  built on:       ${label_ref}"
+                print_warning "  launcher uses:  ${expected_ref}"
+                print_warning "  rebuild it to get the current base:  ${rebuild_cmd}"
+                print_warning "  (launching the current custom image anyway)"
+            } >&2 ;;
+        ref-changed)
+            print_status "Custom image ${custom_image} is based on ${label_ref}; this launcher now uses ${expected_ref}. To switch:  ${rebuild_cmd}" >&2 ;;
+        unlabeled)
+            print_status "Custom image ${custom_image} has no base record (built before base tracking); rebuild it once so base updates are detected:  ${rebuild_cmd}" >&2 ;;
+    esac
+    return 0
+}
+
 # Show helpful error message for missing flavors
 show_flavor_error() {
     local assistant="$1"
@@ -1142,7 +1351,7 @@ resolve_flavor_image() {
     if [[ -n "$flavor" ]]; then
         # Validate flavor name
         if ! validate_flavor_name "$flavor"; then
-            print_error "Invalid flavor name: $flavor"
+            print_error "Invalid flavor name: $flavor" >&2
             return 1
         fi
 
@@ -1151,8 +1360,8 @@ resolve_flavor_image() {
         local custom_base
         if custom_base=$(is_custom_pseudo_flavor "$flavor"); then
             if ! validate_custom_pseudo_flavor "$flavor"; then
-                print_error "Unknown custom flavor base in '$flavor'"
-                print_error "Custom flavors must use a real base: 'custom' or '<base>-custom' (e.g. php-custom)"
+                print_error "Unknown custom flavor base in '$flavor'" >&2
+                print_error "Custom flavors must use a real base: 'custom' or '<base>-custom' (e.g. php-custom)" >&2
                 return 1
             fi
 
@@ -1164,15 +1373,32 @@ resolve_flavor_image() {
             if command -v docker >/dev/null 2>&1; then
                 if ! docker image inspect "$custom_image" >/dev/null 2>&1; then
                     local rebuild_base="${custom_base:-}"
-                    print_error "Custom image not found locally: $custom_image"
+                    print_error "Custom image not found locally: $custom_image" >&2
                     if [[ -n "$rebuild_base" ]]; then
-                        print_error "Build it first:  nyia-${assistant_name} --build-custom-image --flavor ${rebuild_base}"
+                        print_error "Build it first:  nyia-${assistant_name} --build-custom-image --flavor ${rebuild_base}" >&2
                     else
-                        print_error "Build it first:  nyia-${assistant_name} --build-custom-image"
+                        print_error "Build it first:  nyia-${assistant_name} --build-custom-image" >&2
                     fi
-                    print_error "Or run it explicitly:  nyia-${assistant_name} --image ${custom_image}"
+                    print_error "Or run it explicitly:  nyia-${assistant_name} --image ${custom_image}" >&2
+                    # Project-scoped naming (Plan 155): compute_custom_image_name only appends a
+                    # project slug when THIS project has its own overlay Dockerfile, so an image
+                    # built in another project directory carries a different tag. Mirror that exact
+                    # condition — a resolvable slug alone does not mean a suffix was applied.
+                    local _proj_overlay=""
+                    local _proj_slug=""
+                    if [[ -n "${PROJECT_PATH:-}" ]]; then
+                        _proj_overlay="${PROJECT_PATH}/.nyiakeeper/${assistant_name}/overlay/Dockerfile"
+                    fi
+                    if [[ -n "$_proj_overlay" ]] && [[ -f "$_proj_overlay" ]] && _proj_slug=$(sanitize_project_slug "$PROJECT_PATH" 2>/dev/null) && [[ -n "$_proj_slug" ]]; then
+                        print_error "Custom images are project-scoped: this name belongs to project '${_proj_slug}' — an image built in a different project directory uses a different tag" >&2
+                    else
+                        print_error "Custom images are project-scoped by overlay: this project has no overlay Dockerfile, so no project suffix was applied to the name above" >&2
+                    fi
                     return 1
                 fi
+                # Plan 339: the image exists — tell the user if its base was refreshed since
+                # it was built. Warn-only (always returns 0), stderr only.
+                check_custom_image_base "$custom_image" "$assistant_name" "$custom_base"
             fi
 
             echo "$custom_image"

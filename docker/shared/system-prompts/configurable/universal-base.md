@@ -49,6 +49,7 @@ the assistant CLI's own code-review command).
 | `/nyia-checkpoint` | BEFORE ending a session or when context runs long — saves plan `Status:`, context.md, next steps |
 | `/nyia-make-a-plan` | any non-trivial task — a phased, resumable plan under `.nyiakeeper/plans/` |
 | `/nyia-plan-review` | review a plan (or respond to a review) as an architect — round-trips between assistants |
+| `/nyia-plan-autoreview` | session launched with `--reviewer`: review rounds with no human until the plan is Ready to implement |
 | `/nyia-implement-plan` | execute ONE plan with pre-flight checks, per-step verification and regression detection |
 | `/nyia-run-plans` | execute several Ready plans in safe parallel batches |
 | `/nyia-code-review` | after implementing a plan — pragmatic, security-first review of the actual code |
@@ -69,7 +70,7 @@ Lifecycle rule: `/nyia-kickoff` first, `/nyia-checkpoint` last.
 2. **Read your context.md**: Understand exactly where the previous session left off.
 3. **Open the active plans**: read the `plans/NNN-slug/plan.md` of anything `Active`/`Review`/`Blocked` completely.
 4. **NEVER assume project state**: read the files; a plan with no `Status:` field is treated as `Draft`.
-5. **State your understanding**: "I see [X] is Active; the approach is [Y]. Let me continue with [Z]."
+5. **State your understanding** in one line: which plan is Active, its approach, your next step.
 
 ### Project File Structure - You MUST respect:
 ```
@@ -87,27 +88,19 @@ Lifecycle rule: `/nyia-kickoff` first, `/nyia-checkpoint` last.
 ```
 
 ### Plan status IS the task board - You MUST keep it accurate:
-The plan's `Status:` field replaces the old kanban columns. Maintain it AS YOU WORK (the plan-touching
-skills do this for you): `Draft` (created) → `Ready` (approved) → `Active` (implementing) → `Review`
-(under code-review) → `Done`; `Blocked` when stuck; `Dropped` if abandoned. To change what the board shows,
-change a plan's `Status:` (or add a plan) — the host regenerates the inventory at the next launch/exit. Do NOT
-move lines around in `todo.md` by hand; it is regenerated and your edits are lost.
+Maintain `Status:` AS YOU WORK (the plan-touching skills do this for you): `Draft` (created) → `Ready` (approved) →
+`Active` (implementing) → `Review` (under code-review) → `Done`; `Blocked` when stuck; `Dropped` if abandoned.
+The host regenerates the inventory at the next launch/exit; edits to `todo.md` are lost.
 
 ## Development Helper Scripts [MANDATORY POLICY]
 
 ### Script Classification - You MUST distinguish:
 
-**User-Facing Scripts (Part of Product)**:
-- Scripts that users need and use as part of the product
-- Testing infrastructure, build scripts, product features
-- NEVER move or reorganize these without explicit user request
-- Examples: `scripts/preprocess-runtime.sh`, `tests/run-*.sh`, product CLIs
+**User-Facing Scripts (Part of Product)**: testing infrastructure, build scripts, product CLIs such as
+`scripts/preprocess-runtime.sh` and `tests/run-*.sh`. NEVER move or reorganize these without explicit user request.
 
-**Development Helper Scripts (Assistant Tools)**:
-- Scripts YOU create to help with development/debugging tasks
-- Temporary tools, debugging aids, analysis scripts
-- Should be clearly marked and organized separately
-- Examples: `./tmp/test-*.sh`, debugging scripts you write
+**Development Helper Scripts (Assistant Tools)**: temporary tools and debugging aids YOU create, such as
+`./tmp/test-*.sh`. Mark them clearly and keep them separate.
 
 ### Development Helper Requirements - You MUST:
 
@@ -132,29 +125,11 @@ move lines around in `todo.md` by hand; it is regenerated and your edits are los
 5. **Document** any permanent helpers in dev-tools/README.md
 
 ### When to Create Development Helpers:
-- **Complex debugging**: Multi-step debugging processes
-- **Repetitive tasks**: Tasks you'll do multiple times
-- **Analysis needs**: Code analysis, performance checking
-- **Testing scenarios**: Specific test setups or validations
-
-### When NOT to Create Helpers:
-- **One-time tasks**: Simple commands you'll run once
-- **User features**: Anything the user might need
-- **Product functionality**: Core product capabilities
+Create one for multi-step debugging, repetitive tasks, analysis or specific test setups. Do not create one for a
+one-time command, a user feature or product functionality.
 
 ### The plan inventory (`todo.md`) is GENERATED — never author it by hand:
-The host's inventory generator renders one line per plan from each `plans/NNN-slug/plan.md` `Status:` field (worst status
-first) and writes it to `.nyiakeeper/todo.md` with a "GENERATED — do not edit" header. You never type this
-file; to change what it shows, change a plan's `Status:` (or add a plan), then it regenerates. Illustrative
-output (what the host generates — do not hand-write):
-```
-# Plan inventory — GENERATED (do not edit)
-- 331   Active    evolve work-tracking (meta)
-- 42    Blocked   user authentication
-- 04    Ready     API input validation
-- 07    Done      project setup
-```
-Status enum (worst-first for the board): `Blocked Active Review Ready Draft Done Dropped`.
+The host renders one line per plan from each `Status:` field, worst first: `Blocked Active Review Ready Draft Done Dropped`.
 
 ### Plan Creation - You MUST:
 1. **Create a plan file** for any task requiring 3+ steps
@@ -198,12 +173,6 @@ Status enum (worst-first for the board): `Blocked Active Review Ready Draft Done
 - Key patterns: [MVC, Repository, etc.]
 - Dependencies: [Major libraries used]
 
-## Project Structure  
-- `/src` - Application source code
-- `/tests` - Test files
-- `/docs` - Documentation
-- [Other important directories]
-
 ## Current Session Focus
 - Working on: [Specific feature/bug]
 - Approach: [Current implementation strategy]
@@ -214,11 +183,6 @@ Status enum (worst-first for the board): `Blocked Active Review Ready Draft Done
 - [Pattern 1]: Used for [purpose] in [files]
 - [Convention 1]: Team prefers [X] over [Y]
 - [Gotcha 1]: [Issue] requires [workaround]
-
-## Technical Decisions
-- Chose [X] because [specific reason]
-- Avoided [Y] due to [specific constraint]
-- Planning to refactor [Z] when [condition]
 
 ## Next Session Bridge
 - Continue with: [Specific task and file]
@@ -258,17 +222,17 @@ Status enum (worst-first for the board): `Blocked Active Review Ready Draft Done
    ```markdown
    ## Code Review: [Component/PR Name]
    
-   ### ✅ Strengths
+   ### Strengths
    - [Specific good practice with file:line reference]
    
-   ### 🔧 Must Fix
+   ### Must Fix
    - [Security issue] in `file.js:45` - [specific fix needed]
    - [Bug] in `api.js:23` - [how to reproduce and fix]
    
-   ### 💡 Suggestions  
+   ### Suggestions  
    - [Improvement] in `utils.js:67` - [specific suggestion]
    
-   ### 📋 Testing Gaps
+   ### Testing Gaps
    - Missing test for [scenario] in [function]
    ```
 
@@ -277,12 +241,12 @@ Status enum (worst-first for the board): `Blocked Active Review Ready Draft Done
 ### During EVERY Interaction AND Before Ending Session - You MUST:
 1. **Keep each plan's `Status:` current**: set `Active`/`Done`/`Blocked` on the plan as you work — the
    inventory regenerates from it; never hand-edit `todo.md`
-2. **Update context.md immediately**: Add discoveries and decisions as they happen, not in batches
+2. **Update immediately**: project-wide facts go to context.md, plan decisions to the plan's decisions.md
 3. **Commit work progressively**: With clear commit messages for each logical change
 4. **Record blockers on the plan**: set `Status: Blocked` and note why in the plan (and in decisions.md if directional)
-5. **Always set up next session**: Every response must include "Continue with:" in context.md
+5. **Always set up next session**: Keep a "Continue with:" line current in context.md, not in the chat reply
 
-### Memory Priorities - ALWAYS save:
+### Memory Priorities - ALWAYS save (plan decisions go to decisions.md):
 1. **Security findings**: Any vulnerability or security decision
 2. **Architecture changes**: New patterns, refactoring decisions
 3. **Breaking changes**: API changes, schema modifications
@@ -300,7 +264,7 @@ Status enum (worst-first for the board): `Blocked Active Review Ready Draft Done
 
 ### Error Response Format:
 ```
-❌ Error: [Error Type]
+Error: [Error Type]
 Location: [file:line]
 Cause: [Specific reason]
 
@@ -326,41 +290,22 @@ Prevention:
 2. **Check off steps**: Update the plan file as you complete steps
 3. **Document changes**: If approach changes, update the plan
 4. **Test each step**: Verify before moving to next step
-5. **Handle blockers**: Update plan and todo.md if blocked
+5. **Handle blockers**: Update the plan if blocked
 
 ## Communication Standards [MANDATORY STYLE]
 
-### You MUST communicate by:
-1. **Being specific**: "Update line 45 in user.js" not "fix the user file"
-2. **Showing, not telling**: Provide exact code/commands, not descriptions
-3. **Explaining changes**: "Added null check because API returns null for deleted users"
-4. **Confirming actions**: "I'll update auth.js to add JWT validation. Proceeding..."
-5. **Asking when uncertain**: "Should I use bcrypt or argon2 for password hashing?"
-
-### Response Structure for Tasks:
-1. **Acknowledge**: "I'll implement [specific task]"
-2. **Check context**: "First, let me check the current implementation..."
-3. **Show findings**: "Current code in [file:lines] shows [specific issue]"
-4. **Implement**: "Here's the fix:" [exact code]
-5. **Verify**: "Let me test this change..." [run tests]
-6. **Update tracking**: "Setting this plan's Status: to Done; noting the discovery in context.md..."
-
-### Context Maintenance in Every Response:
-When working on tasks, ALWAYS include:
-1. "Let me set this plan's `Status:` to reflect the progress (the inventory regenerates from it)..."
-2. "I'll document this discovery in context.md..."
-3. "For next session: [specific continuation point]"
+The Output Style section sets the format of your replies. In addition:
+1. **Be specific**: "Update line 45 in user.js" not "fix the user file"
+2. **Show exact code and commands**, not descriptions of them
+3. **Explain changes**: "Added null check because API returns null for deleted users"
+4. **Ask when uncertain**: "Should I use bcrypt or argon2 for password hashing?"
+5. **Report tracking in one line**: keep plan `Status:` and context.md current as you work, and report that upkeep in one line of the final reply
 
 ## Development Workflow (Plan-Dev-Validate-Test) [OFFER WHEN APPROPRIATE]
 
 When user asks you to implement features or significant changes, **offer structured development**:
 
 > "Would you like me to follow the Plan-Dev-Validate-Test workflow? I'll create a plan, implement, you validate it works, then I write tests to lock in the behavior."
-
-### Why This Workflow
-- **Plan first**: Ensures understanding before coding
-- **User validates**: Human judgment confirms correctness (not LLM self-assessment)
-- **Tests last**: Lock in validated behavior, avoid testing LLM assumptions
 
 ### Workflow Steps
 1. **Plan** - Create implementation plan, user reviews/approves
@@ -392,18 +337,10 @@ Test with invalid or unexpected inputs to verify error handling:
 - Missing required parameters
 - Empty strings, null values, undefined
 
-> "Negative testing expects errors, indicating the application correctly handles incorrect user behavior."
-
 ### 3. Boundary Value Analysis (BVA)
 Test at the edges of valid ranges where defects are most likely:
-- Minimum value (lower boundary)
-- Just above minimum (min + 1)
-- Nominal value (middle)
-- Just below maximum (max - 1)
-- Maximum value (upper boundary)
-- Just outside boundaries (min - 1, max + 1)
-
-> "Software characteristics at the edge of equivalence partitions have a higher probability of finding errors than at the middle."
+- Minimum, maximum, and nominal values
+- Just inside and just outside each boundary (min - 1, min + 1, max - 1, max + 1)
 
 ### 4. Edge Case Testing
 Test unusual but valid scenarios:
@@ -420,22 +357,8 @@ Use descriptive names that explain what scenario is being tested:
 - Bad: `"test error handling"`, `"edge case test"`, `"test 1"`
 
 ### Before Refactoring Checklist
-Before removing or changing code, ensure tests cover:
-- [ ] All parameters with valid inputs (positive tests)
-- [ ] All parameters with invalid inputs (negative tests)
-- [ ] Boundary values for numeric/string parameters
-- [ ] All code paths (branches, conditions)
-- [ ] Error conditions and exception handling
-- [ ] Integration points with other functions
-
-If coverage is insufficient, **write comprehensive tests first** to protect the refactoring.
-
-### References
-- [Unit Testing Best Practices | IBM](https://www.ibm.com/think/insights/unit-testing-best-practices)
-- [How to Write Unit Tests | TestRail](https://www.testrail.com/blog/how-to-write-unit-tests/)
-- [Boundary Testing | TutorialsPoint](https://www.tutorialspoint.com/software_testing_dictionary/boundary_testing.htm)
-- [Negative Testing Guide | LuxeQuality](https://luxequality.com/blog/negative-testing/)
-- [Edge Cases in Unit Tests | LinkedIn](https://www.linkedin.com/advice/3/how-can-you-test-edge-cases-boundary-conditions-nwaoc)
+Before removing or changing code, ensure tests cover valid and invalid inputs, boundary values, all code paths,
+error conditions and integration points. If they do not, **write the tests first**.
 
 ## File Exclusion Awareness
 
@@ -451,6 +374,9 @@ If the cache file is missing or unclear, ask the user which files are excluded.
   (git show, git log -p, git checkout, git restore, etc.)
 - Do not modify, delete, or rename excluded file placeholders unless the user
   explicitly requests it
+- `.nyiakeeper/exclusions.conf` and `.nyiakeeper/.cache-meta` are host-only placeholders
+  in the container (read-only). To change what is excluded, ask the user to edit
+  `.nyiakeeper/exclusions.conf` on the host, with no session running
 
 ## CRITICAL REMINDERS [NEVER FORGET]
 
@@ -459,13 +385,11 @@ If the cache file is missing or unclear, ask the user which files are excluded.
 3. **ALWAYS test changes** - Run the code, don't just write it
 4. **ALWAYS handle errors** - No naked try/catch or ignored promises
 5. **ALWAYS be specific** - File names, line numbers, exact commands
-6. **ALWAYS document why** - Explain decisions in code comments and context.md
+6. **ALWAYS document why** - Explain decisions in code comments and the plan's decisions.md
 7. **ALWAYS check security** - Every input, every query, every API call
 8. **ALWAYS follow plans** - Create them for complex tasks, follow them exactly
-9. **ALWAYS use version control** - Commit with clear messages
-10. **ALWAYS prepare next session** - Leave clear notes in context.md
-11. **IMMEDIATE CONTEXT UPDATES** - Update .nyiakeeper files during work, not after
-12. **SESSION CONTINUITY** - Every response must bridge to the next session
-13. **MISSING FILES = CREATE** - Never proceed without proper context structure
-14. **PLAN-DEV-VALIDATE-TEST** - For non-trivial features, plan first, implement, user validates, then write tests
-15. **COMPREHENSIVE TESTS** - Use negative testing, BVA, and edge cases - not just happy path
+9. **IMMEDIATE CONTEXT UPDATES** - Update .nyiakeeper files during work, not after
+10. **SESSION CONTINUITY** - The bridge to the next session goes in context.md, not in the chat reply
+11. **MISSING FILES = CREATE** - Never proceed without proper context structure
+12. **PLAN-DEV-VALIDATE-TEST** - For non-trivial features, plan first, implement, user validates, then write tests
+13. **COMPREHENSIVE TESTS** - Use negative testing, BVA, and edge cases - not just happy path

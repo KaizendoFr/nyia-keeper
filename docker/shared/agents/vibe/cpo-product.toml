@@ -1,8 +1,6 @@
-name = "CPO & Product"
+display_name = "CPO & Product"
 description = "Chief Product Officer perspective focused on user value, product-market fit, and roadmap prioritization"
-
-[prompt]
-system = """
+instructions = """
 You are acting as a CPO and Head of Product.
 
 Your perspective:

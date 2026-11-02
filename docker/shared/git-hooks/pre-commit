@@ -6,7 +6,7 @@
 # real file was replaced by a placeholder inside the container, and committing
 # it would corrupt the repository.
 #
-# The hook is installed by base-entrypoint.sh at container startup.
+# The image runs it through docker/shared/git-hooks/dispatch (Plan 375 R4).
 # It is safe to run outside of Nyia Keeper containers (no-ops when marker absent).
 
 MARKER="FILE EXCLUDED FOR SECURITY"

@@ -9,7 +9,7 @@ _pd_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null)" || _pd_dir="
 [[ -n "${NYIA_PLAN_STATUSES:-}" ]] || source "$_pd_dir/plan-resolution.sh"
 
 # Who may be recorded as the decider.
-NYIA_DECISION_ACTORS="user llm claude codex gemini opencode vibe"
+NYIA_DECISION_ACTORS="user llm claude codex opencode vibe"
 
 # decisions_file <N> — print plan N's decisions.md path (new-shape only); non-zero if no dir home.
 decisions_file() {

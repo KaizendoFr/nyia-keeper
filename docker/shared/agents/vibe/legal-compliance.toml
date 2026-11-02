@@ -1,8 +1,6 @@
-name = "Legal & Compliance"
+display_name = "Legal & Compliance"
 description = "General Counsel perspective focused on legal risk, regulatory compliance, and intellectual property protection"
-
-[prompt]
-system = """
+instructions = """
 You are acting as General Counsel and Head of Compliance.
 
 Your perspective:

@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
+# Copyright (c) 2024 Nyia Keeper Contributors
+#
+# Plan 313f: the `--reviewer` host launcher — the one-command front door to auto-review.
+#
+#   nyia-claude --reviewer codex [--reviewer …] [--reviewer-strict]
+#
+# launches the principal's interactive session PLUS one headless `--mesh-worker` peer per reviewer,
+# all on the same project and spool, and tears the peers down when the principal's session ends.
+#
+# HOST-ONLY. This file is sourced by the host wrapper (bin/common-functions.sh) and is never mounted
+# into a container; "the human is the only launcher" holds because every peer here comes from a FLAG
+# the human typed — never from an envelope, a spool file, or anything on the project mount (R7).
+#
+# Shape (313f/decisions.md D-20261008-313F-CALL-SHAPE): each peer is the SIBLING WRAPPER
+# (`bin/nyia-<reviewer> --mesh-worker …`) run as a background child of this process. One launch path
+# means the peer gets the same credential gate, mounts, scrubbed view and its own per-launch signing
+# key (one key per (run, reviewer) — 313g R1-V1). The launcher pins each peer's container NAME through
+# a host-only env override so teardown stops exactly the names it chose. The registry is bash arrays
+# in this process plus per-peer logs under an off-mount run dir — no `mesh/runs/`, no heartbeat-driven
+# kill list (Round 1 review High #1: a peer must never choose what the host kills).
+
+if [[ -n "${_NYIA_REVIEWER_LAUNCHER_LOADED:-}" ]]; then return 0; fi
+_NYIA_REVIEWER_LAUNCHER_LOADED=1
+
+# Plan 369a: the split spool layout (host-only sibling). Checkout first, then the installed copy.
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/reviewer-spool.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$(dirname "${BASH_SOURCE[0]}")/reviewer-spool.sh" || return 1
+elif [[ -f "$HOME/.local/lib/nyiakeeper/reviewer-spool.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$HOME/.local/lib/nyiakeeper/reviewer-spool.sh" || return 1
+else
+    printf 'ERROR: reviewer launcher: reviewer-spool.sh not found\n' >&2; return 1
+fi
+
+# V1 reviewer set = the CLIs the 313d sentinel can run. Any other peer would quarantine every task
+# while looking launched (D-20261008-313F-CALL-POLICY).
+readonly REVIEWER_V1_SET="claude codex"
+# Env may only TIGHTEN these (clamped below); tests tighten them to seconds.
+: "${REVIEWER_READY_TIMEOUT_SECONDS:=90}"; (( REVIEWER_READY_TIMEOUT_SECONDS > 90 )) && REVIEWER_READY_TIMEOUT_SECONDS=90
+: "${REVIEWER_STOP_TIMEOUT_SECONDS:=15}";  (( REVIEWER_STOP_TIMEOUT_SECONDS > 15 ))  && REVIEWER_STOP_TIMEOUT_SECONDS=15
+readonly REVIEWER_RC_STRICT_ABORT=3
+
+# Registry (host memory only).
+_RV_NAMES=(); _RV_PIDS=(); _RV_CLIS=(); _RV_STARTED=(); _RV_FAILED=()
+_RV_RUNDIR=""; _RV_TORN=""
+# Bounds given to an attached reviewer: the worker's own ceilings (lib/mesh.sh MESH_CEIL_*).
+# The idle bound of ONE run may be tightened from the env (Plan 381: the VM check and the owner harness
+# shorten it to see a restart). Digits only (read as decimal: 0099 is 99), never above the worker's
+# ceiling, never below 60: under 60 s every run counts as fast and three fast runs end the reviewer
+# (restart-loop), which would break "a reviewer lives as long as the session" on one typo.
+: "${REVIEWER_PEER_IDLE_SECONDS:=3600}"
+[[ "$REVIEWER_PEER_IDLE_SECONDS" =~ ^[0-9]{1,5}$ ]] && REVIEWER_PEER_IDLE_SECONDS=$((10#$REVIEWER_PEER_IDLE_SECONDS)) \
+    || REVIEWER_PEER_IDLE_SECONDS=3600
+(( REVIEWER_PEER_IDLE_SECONDS > 3600 )) && REVIEWER_PEER_IDLE_SECONDS=3600
+(( REVIEWER_PEER_IDLE_SECONDS < 60 )) && REVIEWER_PEER_IDLE_SECONDS=60
+readonly REVIEWER_PEER_MAX_MINUTES=120 REVIEWER_PEER_MAX_TASKS=20 REVIEWER_PEER_IDLE_SECONDS
+_RV_SENT_NAME=""; _RV_SENT_PID=""      # the plan sentinel: one watch-mode container (Plan 369b)
+_RV_SENT_PROJECT=""                     # the project it serves, for the end-of-session verdict summary
+
+_rv_say()  { if declare -f print_status  >/dev/null 2>&1; then print_status  "$*"; else echo "==> $*"; fi; }
+# ALWAYS stderr. Code review MF-3 (2026-10-08): print_warning writes to STDOUT, and reviewer_validate_set
+# is captured with $(…) — so a de-dup warning became fifteen bogus "reviewers" and the launch died on
+# `nyia-⚠️`. The unit test missed it because print_warning is undefined under bats.
+_rv_warn() { if declare -f print_warning >/dev/null 2>&1; then print_warning "$*" >&2; else echo "WARNING: $*" >&2; fi; }
+_rv_err()  { if declare -f print_error   >/dev/null 2>&1; then print_error   "$*" >&2; else echo "ERROR: $*" >&2; fi; }
+
+# Normalize + validate the reviewer list. Echoes the de-duplicated, ordered list on success.
+# $1 = principal CLI, $2.. = reviewers as typed (`codex` or `nyia-codex`).
+reviewer_validate_set() {
+    local principal="$1"; shift
+    local rv out=() seen=" " bad=0
+    [[ "$principal" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || { _rv_err "reviewer launcher: bad principal '$principal'"; return 1; }
+    for rv in "$@"; do
+        rv="${rv#nyia-}"
+        if [[ ! "$rv" =~ ^[a-z][a-z0-9-]{0,31}$ ]]; then
+            _rv_err "--reviewer: '$rv' is not an assistant name"; bad=1; continue
+        fi
+        if [[ " $REVIEWER_V1_SET " != *" $rv "* ]]; then
+            _rv_err "--reviewer $rv: V1 reviewers are: $REVIEWER_V1_SET (the injection sentinel exists only for these)"; bad=1; continue
+        fi
+        if [[ "$rv" == "$principal" ]]; then
+            _rv_err "--reviewer $rv: a reviewer must differ from the principal (no diversity, and the names would collide)"; bad=1; continue
+        fi
+        if [[ "$seen" == *" $rv "* ]]; then
+            _rv_warn "--reviewer $rv given more than once — one worker per assistant type, collapsing"; continue
+        fi
+        seen+="$rv "; out+=("$rv")
+    done
+    (( bad == 0 )) || return 1
+    (( ${#out[@]} > 0 )) || { _rv_err "--reviewer: no valid reviewer"; return 1; }
+    printf '%s\n' "${out[*]}"
+}
+
+# The image a peer runs. If the principal runs `<anything/>claude:<tag>` or `nyiakeeper-claude:<tag>`,
+# the peer runs the same ref with the reviewer substituted; otherwise "" (the peer resolves its own
+# default). This is what keeps a dev checkout from silently reviewing with a stale published image.
+reviewer_peer_image() {   # <principal> <reviewer> <principal image or "">
+    local principal="$1" reviewer="$2" image="$3"
+    [[ -n "$image" ]] || { printf ''; return 0; }
+    if [[ "$image" =~ ^(.*/)?${principal}:([^/:]+)$ ]]; then
+        printf '%s%s:%s' "${BASH_REMATCH[1]}" "$reviewer" "${BASH_REMATCH[2]}"
+    elif [[ "$image" =~ ^(.*/)?nyiakeeper-${principal}:([^/:]+)$ ]]; then
+        printf '%snyiakeeper-%s:%s' "${BASH_REMATCH[1]}" "$reviewer" "${BASH_REMATCH[2]}"
+    else
+        printf ''
+    fi
+}
+
+# Look a reviewer up in a space-separated "<cli>=<value>" list (the parser's --reviewer-image /
+# --reviewer-flavor pairs). Echoes the value, or nothing.
+_rv_lookup() {   # <cli> <pairs>
+    local cli="$1" pair
+    for pair in $2; do
+        [[ "$pair" == "$cli="* ]] && { printf '%s' "${pair#*=}"; return 0; }
+    done
+    return 0
+}
+
+# ---- Build identity (code review 2026-10-10, A3) -------------------------------------------------
+# A mesh session is one protocol spoken by code in several places: this host process, the session's
+# image and each reviewer's image. Nothing checked that they were built from the same source, and
+# every failed live run of the week had that cause (an image two days older than the checkout, an
+# answer format the host no longer read). The check compares CONTENT, not tags or labels: the host
+# hashes its own copy of each mesh file and asks the image for the hash of the copy it carries.
+#
+# Compared: the five mesh libraries, which both sides always have. In a source checkout also the two
+# image-only entry scripts (docker/shared/, incl. Plan 393 session-config.sh that mesh-mcp-config.sh
+# uses), which an installed runtime does not carry and so cannot
+# vouch for. NOT compared: skills (the host seeds its own copy into the session, which outranks the
+# image's) and the assistant CLI itself.
+readonly REVIEWER_IDENTITY_LIBS="mesh.sh mesh-provenance.sh mesh-commands.sh mesh-plan-gate.sh mesh-sentinel.sh mesh-inbox.sh"
+readonly REVIEWER_IDENTITY_IMAGE_ONLY="mesh-worker.sh mesh_mcp.py mesh-mcp-config.sh mesh-implement-hook.sh session-config.sh"
+readonly REVIEWER_IDENTITY_IMAGE_DIR="/usr/local/share/nyia"
+
+_rv_sha256_of() {   # <file> -> 64 hex chars, or rc 1
+    local file="$1" hash rest
+    if command -v sha256sum >/dev/null 2>&1; then
+        read -r hash rest < <(sha256sum < "$file" 2>/dev/null)
+    else
+        read -r hash rest < <(shasum -a 256 < "$file" 2>/dev/null)
+    fi
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$hash"
+}
+
+# One "<sha256> <file name>" line per mesh file this host can vouch for. A missing or unreadable
+# library is an error, never an empty hash: two empty strings would compare equal.
+_rv_host_identity_lines() {
+    local lib_dir="${BASH_SOURCE[0]%/*}" name hash
+    for name in $REVIEWER_IDENTITY_LIBS; do
+        hash=$(_rv_sha256_of "$lib_dir/$name") \
+            || { _rv_err "build identity: cannot hash the host's $lib_dir/$name"; return 1; }
+        printf '%s %s\n' "$hash" "$name"
+    done
+    for name in $REVIEWER_IDENTITY_IMAGE_ONLY; do
+        [[ -f "$lib_dir/../docker/shared/$name" ]] || continue
+        hash=$(_rv_sha256_of "$lib_dir/../docker/shared/$name") \
+            || { _rv_err "build identity: cannot hash the host's docker/shared/$name"; return 1; }
+        printf '%s %s\n' "$hash" "$name"
+    done
+}
+
+# What to do about a mismatch, true where it is printed: a checkout can rebuild, an install cannot.
+_rv_identity_remedy() {   # <image>
+    local lib_dir="${BASH_SOURCE[0]%/*}" root
+    if [[ -f "$lib_dir/../docker/base/Dockerfile" ]] && root=$(cd "$lib_dir/.." 2>/dev/null && pwd -P); then
+        printf 'rebuild it from this checkout (%s/bin/nyia-<assistant> --build, with the flags it was built with), or name an image built from this tree with --image / --reviewer-image' "$root"
+    else
+        printf 'use the image released with this nyia version (nyia update, then launch without --image), or rebuild a custom image on the current base'
+    fi
+}
+
+# reviewer_image_identity_check <image> <who> — 0 when the image carries this host's mesh code.
+# Fails CLOSED: an image that cannot be asked (not present, no sha256sum, a file missing) is refused
+# with the same message as one that answers differently.
+reviewer_image_identity_check() {
+    local image="$1" who="${2:-container}" expected answer want name got
+    local paths=() stale=()
+    [[ -n "$image" ]] || { _rv_err "build identity: no image given for the $who"; return 1; }
+    command -v docker >/dev/null 2>&1 || { _rv_err "build identity: docker not found"; return 1; }
+    expected=$(_rv_host_identity_lines) || return 1
+    while read -r want name; do paths+=("$REVIEWER_IDENTITY_IMAGE_DIR/$name"); done <<< "$expected"
+    answer=$(docker run --rm --network none --entrypoint sha256sum "$image" "${paths[@]}" 2>/dev/null) || true
+    while read -r want name; do
+        got=$(awk -v path="$REVIEWER_IDENTITY_IMAGE_DIR/$name" '$2 == path || $2 == "*" path { print $1; exit }' <<< "$answer")
+        [[ "$got" == "$want" ]] || stale+=("$name")
+    done <<< "$expected"
+    if (( ${#stale[@]} == 0 )); then
+        _rv_say "Build identity: the $who image $image carries this host's mesh code"
+        return 0
+    fi
+    _rv_err "the $who image '$image' was not built from the code this nyia is running."
+    _rv_err "  Different or missing in the image: ${stale[*]}"
+    _rv_err "  A session started now would speak two versions of the review protocol. To fix: $(_rv_identity_remedy "$image")"
+    return "$REVIEWER_RC_STRICT_ABORT"
+}
+
+_rv_load_mesh_lib() {
+    declare -f _mesh_mkdir_confined >/dev/null 2>&1 && return 0
+    local d="${BASH_SOURCE[0]%/*}"
+    # shellcheck disable=SC1090
+    { [[ -f "$d/mesh.sh" ]] && source "$d/mesh.sh"; } \
+        || { [[ -f "$HOME/.local/lib/nyiakeeper/mesh.sh" ]] && source "$HOME/.local/lib/nyiakeeper/mesh.sh"; } \
+        || { _rv_err "reviewer launcher: lib/mesh.sh not found — cannot provision the spool"; return 1; }
+}
+
+_rv_container_running() {   # <name> -> 0 if docker reports Running=true
+    [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]
+}
+_rv_container_exists() {    # <name> -> 0 if docker knows the name in ANY state (Created, Exited, …)
+    docker inspect -f '{{.State.Status}}' "$1" >/dev/null 2>&1
+}
+
+# Launch the peers and gate on readiness. Sets the registry globals; returns 0 when the policy is
+# satisfied, REVIEWER_RC_STRICT_ABORT when it is not (peers already torn down in that case).
+# $1 principal CLI, $2 project path, $3 principal image ("" = default), $4 wrapper dir (bin/),
+# $5 max-minutes for peers ("" = the worker's default), $6 strict (true/false), $7.. reviewers.
+reviewer_launch_peers() {
+    local principal="$1" project="$2" image="$3" wrapper_dir="$4" max_min="$5" strict="$6"; shift 6
+    local reviewers=("$@") rv i name img wrapper mesh_dir pid
+    command -v docker >/dev/null 2>&1 || { _rv_err "reviewer launcher: docker not found"; return 1; }
+    # Load mesh.sh in THIS shell: the provisioning below runs in a command substitution, so a lib it
+    # sources there is gone when it returns — and mesh_log_decision below would silently be skipped.
+    _rv_load_mesh_lib || return 1
+    # Plan 369a: the spool lives in the Nyia home, split by role; every container launched from here
+    # (peers, then the session) mounts only its own part. Exported so the wrappers inherit it.
+    local root
+    root=$(reviewer_spool_provision "$project" "${reviewers[@]}") || return 1
+    export NYIA_MESH_SPOOL_ROOT="$root"
+    rm -f "$root/session.ended"      # a previous session's end must not make this one look stopped
+    mesh_dir="$root/log/session"
+    _RV_RUNDIR=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/nyia-mesh-run.XXXXXX") \
+        || { _rv_err "reviewer launcher: cannot create the run dir"; return 1; }
+    chmod 0700 "$_RV_RUNDIR"
+    # Stem clamped to 40 chars (code review SF-1): the full name must fit the override's shape or the
+    # peer would run under a name teardown does not know. $RANDOM keeps two launches from the same
+    # shell apart (and shrinks the window in which a stale same-named container could satisfy readiness).
+    local stem; stem=$(basename "$project" | tr -c 'a-zA-Z0-9._\n-' '-' | tr '[:upper:]' '[:lower:]'); stem="${stem:0:40}"
+    _RV_NAMES=(); _RV_PIDS=(); _RV_CLIS=(); _RV_STARTED=(); _RV_FAILED=(); _RV_TORN=""
+    # Traps go in BEFORE the first peer exists (code review MF-1: a Ctrl-C during the readiness wait
+    # used to kill this process with no handler and orphan every peer). INT/TERM tear down and exit.
+    # HUP too: closing the terminal window hangs up the whole foreground group. The principal's own
+    # trap (cleanup_env_file) covers EXIT/INT/TERM/QUIT but not HUP, so without this a closed terminal
+    # left the reviewer running until its own time bound.
+    [[ -n "${REVIEWER_NO_EXIT_TRAP:-}" ]] || { trap '_rv_on_signal INT' INT; trap '_rv_on_signal TERM' TERM; trap '_rv_on_signal HUP' HUP; trap reviewer_teardown EXIT; }
+    for i in "${!reviewers[@]}"; do
+        rv="${reviewers[$i]}"
+        wrapper="$wrapper_dir/nyia-$rv"
+        [[ -x "$wrapper" ]] || { _rv_err "reviewer launcher: no wrapper for '$rv' at $wrapper"; reviewer_teardown; return 1; }
+        name="nyiakeeper-${rv}-reviewer-${stem}-$$-${RANDOM}-$i"
+        # Which image the peer runs, most explicit first:
+        #   1. --reviewer-image for this reviewer   -> the peer's own --image, verbatim
+        #   2. --reviewer-flavor for this reviewer  -> the peer's own --flavor, verbatim
+        #   3. the principal's --image, with the reviewer substituted (dev checkout convenience)
+        #   4. nothing: the peer resolves its own default exactly as a hand-launched worker would
+        local args=(--mesh-worker) flv="" how=""
+        img=$(_rv_lookup "$rv" "${REVIEWER_IMAGE_OVERRIDES:-}")
+        flv=$(_rv_lookup "$rv" "${REVIEWER_FLAVOR_OVERRIDES:-}")
+        if [[ -n "$img" ]]; then
+            args+=(--image "$img"); how=", image $img"
+        elif [[ -n "$flv" ]]; then
+            args+=(--flavor "$flv"); how=", flavor $flv"
+        else
+            img=$(reviewer_peer_image "$principal" "$rv" "$image")
+            [[ -n "$img" ]] && { args+=(--image "$img"); how=", image $img (follows the session's --image)"; }
+        fi
+        # An ATTACHED reviewer lives as long as the session, up to the worker's own ceilings: a
+        # hand-launched worker's defaults (10 idle minutes, 60 minutes, 5 tasks) made a reviewer vanish
+        # in the middle of a working session and the next request wait forever (2026-10-10 review MF-3).
+        # The ceilings themselves are not raised here; the teardown is what ends an attached peer.
+        args+=(--mesh-max-minutes "${max_min:-$REVIEWER_PEER_MAX_MINUTES}" --mesh-max-tasks "$REVIEWER_PEER_MAX_TASKS")
+        _rv_say "Launching reviewer peer: $rv (container $name${how:-, its default image})"
+        # The peer's stdin is /dev/null: it is headless, and its signing key travels on the CONTAINER's
+        # stdin inside the wrapper, not on this one. Only host-set control vars cross; no spool content.
+        # NYIA_MESH_REQUIRE_PROVENANCE: an attached reviewer signs or does not start (F7). The wrapper
+        # refuses the launch if it cannot make or record the key, and forwards the variable so the
+        # worker refuses to publish a round it could not sign.
+        NYIA_MESH_ENABLED=1 NYIA_MESH_PEER=1 NYIA_MESH_REQUIRE_PROVENANCE=1 NYIA_CONTAINER_NAME_OVERRIDE="$name" \
+            MESH_IDLE_SECONDS="$REVIEWER_PEER_IDLE_SECONDS" \
+            "$wrapper" "${args[@]}" </dev/null >"$_RV_RUNDIR/peer-$rv.log" 2>&1 &
+        pid=$!
+        _RV_NAMES+=("$name"); _RV_PIDS+=("$pid"); _RV_CLIS+=("$rv")
+    done
+    _rv_wait_ready
+    local n_req=${#reviewers[@]} n_ok=${#_RV_STARTED[@]}
+    _rv_say "Reviewers requested=[${reviewers[*]}] started=[${_RV_STARTED[*]:-}]"
+    if declare -f mesh_log_decision >/dev/null 2>&1; then
+        mesh_log_decision "$mesh_dir" "-" "launcher: reviewers requested=[${reviewers[*]}] started=[${_RV_STARTED[*]:-}]" || true
+    fi
+    for rv in "${_RV_FAILED[@]:-}"; do
+        [[ -n "$rv" ]] || continue
+        _rv_err "reviewer peer '$rv' did not come up — its log: $_RV_RUNDIR/peer-$rv.log"
+        tail -n 5 "$_RV_RUNDIR/peer-$rv.log" 2>/dev/null | sed 's/^/    /' >&2
+    done
+    # Policy (R3, D-20261008-313F-CALL-POLICY): N=1 is strict by nature; N>1 continues unless strict.
+    if (( n_ok == 0 )) || { [[ "$strict" == "true" ]] && (( n_ok < n_req )); }; then
+        _rv_err "reviewer launcher: $n_ok of $n_req reviewer(s) running — aborting the launch (strict)"
+        reviewer_teardown
+        return "$REVIEWER_RC_STRICT_ABORT"
+    fi
+    (( n_ok == n_req )) || _rv_warn "continuing with $n_ok of $n_req reviewers"
+    # (The traps were installed before the launch loop. The principal's run_docker_container later
+    # installs its own EXIT/INT/TERM trap, which CHAINS reviewer_teardown via cleanup_env_file.)
+    return 0
+}
+
+_rv_on_signal() {   # <SIGNAME>
+    _rv_warn "reviewer launcher: $1 received — tearing the reviewer peers down"
+    reviewer_teardown
+    case "$1" in INT) exit 130 ;; HUP) exit 129 ;; *) exit 143 ;; esac
+}
+
+# Plan 315: attach the PLAN SENTINEL to the session. One container (no network, no mounts — see
+# mesh_plan_gate_docker_argv) plus a relay subshell that owns its two pipes and serves gate requests
+# from the spool. Launched with every --reviewer session (human-typed flag); kept OUT of the reviewer
+# registry on purpose (it must never appear in NYIA_MESH_REVIEWERS — a session could then address a
+# review request to it). Strict: not READY in time => the launch aborts, like a single reviewer.
+# Readiness is read from a status file in the OFF-MOUNT run directory, written by the relay after it
+# has seen the container's READY line on its own pipe — never from anything on the project mount.
+# $1 = project path.
+# Before anything is launched: is the plan sentinel available on this machine? One clear message if not.
+reviewer_sentinel_preflight() {
+    local image
+    # Load the mesh library HERE: this runs before reviewer_launch_peers, which used to be the first
+    # thing that loaded it. Without this line every --reviewer launch stopped with "library not
+    # installed" on a real host — and passed in tests that had already loaded the library themselves.
+    _rv_load_mesh_lib || return 1
+    declare -f mesh_plan_gate_image >/dev/null 2>&1 \
+        || { _rv_err "--reviewer: the plan gate library is not installed (the plan sentinel is part of autoreview)"; return 1; }
+    command -v docker >/dev/null 2>&1 || { _rv_err "--reviewer: docker not found"; return 1; }
+    image=$(mesh_plan_gate_image) || return 1
+    docker image inspect "$image" >/dev/null 2>&1 && return 0
+    _rv_err "--reviewer: the plan sentinel image '$image' is not built on this machine."
+    _rv_err "  Autoreview always runs with the plan sentinel. To get it (once, 5-10 minutes):"
+    _rv_err "      $(mesh_plan_gate_build_hint "$image")"
+    return "$REVIEWER_RC_STRICT_ABORT"
+}
+
+reviewer_launch_sentinel() {   # <project> <principal CLI> <reviewers that came up...>
+    local project="$1" from="$2" root="${NYIA_MESH_SPOOL_ROOT:-}" image stem since t=0 out
+    shift 2
+    local -a argv
+    [[ -n "$root" && -d "$root" ]] || { _rv_err "plan sentinel: no spool (the reviewers were not provisioned)"; return 1; }
+    declare -f mesh_plan_gate_image >/dev/null 2>&1 || { _rv_err "plan sentinel: the plan gate library is not installed"; return 1; }
+    image=$(mesh_plan_gate_image) || return 1
+    _RV_SENT_PROJECT="$project"
+    stem=$(basename "$project" | tr -c 'a-zA-Z0-9._\n-' '-' | tr '[:upper:]' '[:lower:]'); stem="${stem:0:40}"
+    _RV_SENT_NAME="nyiakeeper-sentinel-${stem}-$$-${RANDOM}"
+    mapfile -t argv < <(reviewer_spool_sentinel_argv "$_RV_SENT_NAME" "$image" "$root" "$from" \
+                            "$(date -u +%Y%m%dt%H%M%S)-$$-$RANDOM" "$@") \
+        && (( ${#argv[@]} > 0 )) || { _rv_err "plan sentinel: could not build its launch"; return 1; }
+    rm -f "$root/verdicts/sentinel.heartbeat"            # a previous session's must not count as ready
+    since=$(date +%s)
+    _rv_say "Launching the plan sentinel (container $_RV_SENT_NAME, no network, spool requests read-only) — loading the model..."
+    out=$(docker "${argv[@]}" 2>&1) || { _rv_err "plan sentinel: docker run failed: ${out:0:200}"; _RV_SENT_NAME=""; return "$REVIEWER_RC_STRICT_ABORT"; }
+    # A DEADLINE in seconds (the poll interval is fractional; counting polls cut the budget by 5x).
+    local deadline=$(( since + ${REVIEWER_SENTINEL_READY_SECONDS:-$(( MPG_READY_SECONDS + 15 ))} ))
+    while (( $(date +%s) < deadline )); do
+        reviewer_spool_sentinel_ready "$root" "$since" "$MPG_POLICY_ID" "$MPG_MODEL_SHA256" && break
+        _rv_container_running "$_RV_SENT_NAME" || { t=-1; break; }
+        sleep "${REVIEWER_POLL_SECONDS:-1}"
+    done
+    if reviewer_spool_sentinel_ready "$root" "$since" "$MPG_POLICY_ID" "$MPG_MODEL_SHA256"; then
+        _rv_say "Plan sentinel ready (policy $MPG_POLICY_ID)"
+        declare -f mesh_log_decision >/dev/null 2>&1 && { mesh_log_decision "$root/log/session" "-" "launcher: plan sentinel attached" || true; }
+        return 0
+    fi
+    _rv_err "the plan sentinel did not come up$( (( t == -1 )) && echo ' (its container exited)')"
+    docker logs --tail 4 "$_RV_SENT_NAME" 2>&1 | sed 's/^/    /' >&2 || true
+    _rv_err "reviewer launcher: the plan sentinel is part of autoreview and is not available — aborting the launch (strict)"
+    reviewer_teardown
+    return "$REVIEWER_RC_STRICT_ABORT"
+}
+
+# Readiness: each peer's container must report Running within the timeout. A peer whose wrapper
+# process already exited (credential gate, branch gate, bad image) is failed immediately.
+_rv_wait_ready() {
+    local deadline=$(( $(date +%s) + REVIEWER_READY_TIMEOUT_SECONDS )) i pending
+    local -a done_idx=()
+    while :; do
+        pending=0
+        for i in "${!_RV_NAMES[@]}"; do
+            [[ " ${done_idx[*]:-} " == *" $i "* ]] && continue
+            if _rv_container_running "${_RV_NAMES[$i]}"; then
+                _RV_STARTED+=("${_RV_CLIS[$i]}"); done_idx+=("$i"); continue
+            fi
+            if ! kill -0 "${_RV_PIDS[$i]}" 2>/dev/null; then
+                _RV_FAILED+=("${_RV_CLIS[$i]}"); done_idx+=("$i"); continue
+            fi
+            pending=1
+        done
+        (( pending == 0 )) && return 0
+        if (( $(date +%s) >= deadline )); then
+            for i in "${!_RV_NAMES[@]}"; do
+                [[ " ${done_idx[*]:-} " == *" $i "* ]] || _RV_FAILED+=("${_RV_CLIS[$i]}")
+            done
+            return 0
+        fi
+        sleep "${REVIEWER_POLL_SECONDS:-1}"
+    done
+}
+
+# Idempotent teardown: stop exactly the names this process launched, kill on timeout, reap the child
+# wrappers, report. Safe to call twice (trap + explicit) and from a signal handler.
+# The peers cannot record their own end (teardown stops them first), so the host does, in the spool
+# root, which no container mounts: `nyia mesh status` then says "stopped" instead of an old "up".
+# tmp + rename: whatever is at the final path is replaced, never written through.
+_rv_mark_session_ended() {   # <spool root or "">
+    local root="$1" tmp
+    [[ -n "$root" && -d "$root" && ! -L "$root" ]] || return 0
+    tmp=$(mktemp "$root/.session-ended.XXXXXX" 2>/dev/null) || return 0
+    { printf 'ts=%s\n' "$(date +%s)" > "$tmp" && mv -f -T "$tmp" "$root/session.ended"; } 2>/dev/null || rm -f "$tmp"
+}
+
+reviewer_teardown() {
+    [[ -z "$_RV_TORN" ]] || return 0
+    _RV_TORN=1
+    local i name pid rc failed=0 present=0
+    # The plan sentinel first: stop its container by the name THIS process chose, then its relay.
+    if [[ -n "$_RV_SENT_NAME" ]]; then
+        _rv_container_running "$_RV_SENT_NAME" && { docker stop -t 2 "$_RV_SENT_NAME" >/dev/null 2>&1 || true; }
+        _rv_container_exists "$_RV_SENT_NAME" && { docker rm -f "$_RV_SENT_NAME" >/dev/null 2>&1 || true; }
+        _rv_container_exists "$_RV_SENT_NAME" && { _rv_err "the plan sentinel container is still present after teardown: $_RV_SENT_NAME"; failed=1; present=1; }
+        _rv_say "Plan sentinel torn down"
+        # What the sentinel decided, from the records only it can write (Plan 369b).
+        [[ -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] && { reviewer_spool_summary "$NYIA_MESH_SPOOL_ROOT" >&2 || true; }
+        _RV_SENT_PROJECT=""
+        _RV_SENT_NAME=""; _RV_SENT_PID=""
+    fi
+    for i in "${!_RV_NAMES[@]}"; do
+        name="${_RV_NAMES[$i]}"
+        if _rv_container_running "$name"; then
+            docker stop -t "$REVIEWER_STOP_TIMEOUT_SECONDS" "$name" >/dev/null 2>&1 || true
+            _rv_container_running "$name" && { docker kill "$name" >/dev/null 2>&1 || true; }
+        fi
+        # A peer interrupted between `docker create` and start is left in state Created, which `--rm`
+        # never collects and `stop` never touches (measured on the VM 2026-10-08: a Ctrl-C during the
+        # readiness wait left `nyiakeeper-codex-reviewer-…  Created` behind). Remove by name, any state.
+        _rv_container_exists "$name" && { docker rm -f "$name" >/dev/null 2>&1 || true; }
+    done
+    for i in "${!_RV_PIDS[@]}"; do
+        pid="${_RV_PIDS[$i]}"
+        [[ -n "$pid" ]] || continue
+        kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null
+        # BOUNDED reap (code review SF-1): a wrapper that ignores TERM (stuck in a prompt, or in a
+        # `docker run` whose container ignores signals) used to hold `wait` for up to its whole
+        # max-minutes budget. Give it the stop timeout, then KILL.
+        local _t=0
+        while kill -0 "$pid" 2>/dev/null && (( _t < REVIEWER_STOP_TIMEOUT_SECONDS + 5 )); do sleep 1; _t=$((_t + 1)); done
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+        rc=0; wait "$pid" 2>/dev/null || rc=$?      # `|| rc=$?`: a stopped peer's 143 must not trip errexit
+        # 0 = bounded run finished; 143/130 = we stopped it; anything else is a peer failure.
+        case "$rc" in 0|130|137|143) ;; *) failed=1; _rv_warn "reviewer peer '${_RV_CLIS[$i]}' exited $rc — log: $_RV_RUNDIR/peer-${_RV_CLIS[$i]}.log" ;; esac
+    done
+    if (( ${#_RV_NAMES[@]} > 0 )); then
+        for i in "${!_RV_NAMES[@]}"; do
+            _rv_container_exists "${_RV_NAMES[$i]}" && { _rv_err "reviewer peer container still present after teardown: ${_RV_NAMES[$i]}"; failed=1; present=1; }
+        done
+        _rv_say "Reviewer peers torn down (${#_RV_NAMES[@]})"
+    fi
+    (( present == 0 )) && _rv_mark_session_ended "${NYIA_MESH_SPOOL_ROOT:-}"
+    # Keep the per-peer logs unless EVERY peer both came up and ended cleanly. An interrupted launch
+    # (Ctrl-C during the readiness wait, measured on the VM 2026-10-08) used to wipe the one file that
+    # said why the peer never started.
+    if (( failed == 0 )) && (( ${#_RV_STARTED[@]} == ${#_RV_NAMES[@]} )) \
+       && [[ -n "$_RV_RUNDIR" && -d "$_RV_RUNDIR" && "$_RV_RUNDIR" == */nyia-mesh-run.* ]]; then
+        rm -rf "${_RV_RUNDIR:?}"
+    elif [[ -n "$_RV_RUNDIR" && -d "$_RV_RUNDIR" ]]; then
+        _rv_warn "reviewer peer logs kept at $_RV_RUNDIR"
+    fi
+    return 0
+}

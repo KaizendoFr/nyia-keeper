@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
+# Nyia Keeper (Plan 375 R4): every hook name in the container's core.hooksPath links here.
+#
+# WHY: .git/hooks is read-only in the box, so the placeholder guard cannot live there, and a
+# hooks path set from the environment replaces the repo's own hooks. So this runs the guard, then
+# the hook the repo would have run without Nyia. No guard here is a barrier: --no-verify skips it.
+
+# _repo_hooks_path — the repo's own core.hooksPath: the last value outside the "command" scope,
+# which holds the image's setting. Empty when the repo has none.
+_repo_hooks_path() {
+    local scope value found=""
+    while IFS=$'\t' read -r scope value; do
+        [[ "$scope" == command ]] || found="$value"
+    done < <(git config --type=path --show-scope --get-all core.hooksPath 2>/dev/null)
+    printf '%s' "$found"
+}
+
+# _repo_hook <name> — the program git would run for this repo. Worktrees share the common dir's.
+_repo_hook() {
+    local dir
+    dir="$(_repo_hooks_path)"
+    [[ -n "$dir" ]] || dir="$(git rev-parse --git-common-dir 2>/dev/null)/hooks"
+    printf '%s/%s' "$dir" "$1"
+}
+
+name="${0##*/}"
+here="$(dirname -- "$(readlink -f -- "$0")")"
+# WHY -ef: a copy of this file as a repo's pre-commit finds itself here, not the guard, and would
+# run itself for ever. The image's guard has already run by the time a copy is reached.
+if [[ "$name" == pre-commit && ! "$here/pre-commit" -ef "$0" ]]; then
+    bash "$here/pre-commit" || exit $?
+fi
+hook="$(_repo_hook "$name")"
+# WHY -ef: a repo whose hooks path names this directory must not loop here for ever.
+if [[ -f "$hook" && -x "$hook" && ! "$hook" -ef "$0" ]]; then
+    exec "$hook" "$@"
+fi
+exit 0

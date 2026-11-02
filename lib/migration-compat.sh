@@ -79,8 +79,12 @@ migrate_config_dir_if_needed() {
 }
 
 # Migrate project tracking dir from .nyarlathotia to .nyiakeeper if needed.
-# Called from init_nyiakeeper_dir() in shared.sh.
+# Called from init_nyiakeeper_dir() in shared.sh, so it runs on EVERY launch.
 # After migration, old dir is renamed to *.migrated-to-nyiakeeper as marker.
+# Plan 373 FINAL round 2 (R2-MF1): a running session can create .nyarlathotia/ and plant
+# links in .nyiakeeper/ (both are in the rw project), so nothing here follows a link:
+# a linked dir is refused, the merge copies through the pinned no-follow writers, and an
+# existing .nyiakeeper file is never overwritten (target wins, as for the macOS merge).
 migrate_project_dir_if_needed() {
     local project_path="$1"
     local new_dir="$project_path/.nyiakeeper"
@@ -88,31 +92,95 @@ migrate_project_dir_if_needed() {
     local marker="${old_dir}.migrated-to-nyiakeeper"
 
     # No old dir (fresh install or already migrated) → nothing to do
-    [[ -d "$old_dir" ]] || return 0
+    [[ -d "$old_dir" || -L "$old_dir" ]] || return 0
+    _legacy_project_dirs_are_safe "$old_dir" "$new_dir" || return 0
+    _legacy_need_safe_writer || return 0
 
     echo "[MIGRATION] Migrating project dir: .nyarlathotia/ -> .nyiakeeper/" >&2
-
-    if [[ ! -d "$new_dir" ]]; then
-        # New dir absent → rename old to new, then leave marker
-        _remove_marker_if_exists "$marker"
-        if mv "$old_dir" "$new_dir"; then
-            mkdir "$marker"
-            _migrate_file_contents "$new_dir"
-            echo "[MIGRATION] Complete. Old project dir is now deprecated." >&2
-        else
-            echo "[MIGRATION] ERROR: Failed to move $old_dir -> $new_dir" >&2
-        fi
+    if [[ ! -e "$new_dir" ]]; then
+        _legacy_project_rename "$project_path" "$old_dir" "$new_dir" "$marker"
     else
-        # New dir exists (possibly empty skeleton) → merge old into new
-        cp -a "$old_dir"/. "$new_dir"/
-        _remove_marker_if_exists "$marker"
-        if mv "$old_dir" "$marker"; then
-            _migrate_file_contents "$new_dir"
-            echo "[MIGRATION] Complete. Old project dir is now deprecated." >&2
-        else
-            echo "[MIGRATION] ERROR: Failed to rename $old_dir to marker" >&2
-        fi
+        _legacy_project_merge "$project_path" "$old_dir" "$marker"
     fi
+    return 0
+}
+
+# _legacy_project_dirs_are_safe <old> <new> — refuse (warn, migrate nothing) when either dir
+# is a link or <new> is not a directory: following one would copy a host dir into the project
+# or write the project into a host dir.
+_legacy_project_dirs_are_safe() {
+    if [[ -L "$1" || -L "$2" ]] || { [[ -e "$2" ]] && [[ ! -d "$2" ]]; }; then
+        echo "[MIGRATION] WARNING: $1 or $2 is a link or not a directory; not migrating it" >&2
+        return 1
+    fi
+}
+
+# _legacy_need_safe_writer — the no-follow writers live next to this file (lib/ in the dev
+# tree, ~/.local/lib/nyiakeeper/ installed). Without them, do not migrate (fail closed).
+_legacy_need_safe_writer() {
+    declare -f nyia_copy_tree_under >/dev/null 2>&1 && return 0
+    # shellcheck source=/dev/null  # sibling library, resolved at run time
+    source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null \
+        && declare -f nyia_copy_tree_under >/dev/null 2>&1 && return 0
+    echo "[MIGRATION] WARNING: safe-writer library missing; not migrating .nyarlathotia/" >&2
+    return 1
+}
+
+# _legacy_project_rename <project> <old> <new> <marker> — <new> is absent: one rename(2),
+# which never follows a link that races in at <new> (mv would move INTO its target).
+_legacy_project_rename() {
+    _remove_marker_if_exists "$4"
+    if nyia_rename_nofollow "$2" "$3"; then
+        mkdir -- "$4" 2>/dev/null || true
+        _legacy_rewrite_contents "$1" ".nyiakeeper"
+        echo "[MIGRATION] Complete. Old project dir is now deprecated." >&2
+    else
+        echo "[MIGRATION] ERROR: Failed to move $2 -> $3" >&2
+    fi
+}
+
+# _legacy_project_merge <project> <old> <marker> — copy what .nyiakeeper/ lacks, then keep the
+# old dir as the marker. A refused path stops the merge and leaves <old> for the user.
+_legacy_project_merge() {
+    if ! nyia_copy_tree_under "$1" ".nyarlathotia" "$1" ".nyiakeeper" 1; then
+        echo "[MIGRATION] ERROR: could not merge $2 safely (a link or non-regular file); left in place" >&2
+        return 0
+    fi
+    _remove_marker_if_exists "$3"
+    if nyia_rename_nofollow "$2" "$3"; then
+        _legacy_rewrite_contents "$1" ".nyiakeeper"
+        echo "[MIGRATION] Complete. Old project dir is now deprecated (existing files were kept)." >&2
+    else
+        echo "[MIGRATION] ERROR: Failed to rename $2 to marker" >&2
+    fi
+}
+
+# _legacy_rewrite_contents <project> <rel_dir> — the _migrate_file_contents rename, for a dir a
+# session can write: `sed -i` follows a parent swapped for a link, so each candidate (grep -r
+# does not follow links it meets) is read and rewritten through the pinned no-follow helpers.
+_legacy_rewrite_contents() {
+    local root="$1" base="$2" f rel count=0
+    while IFS= read -r -d '' f; do
+        rel="${f#"$root"/}"
+        _legacy_rewrite_one "$root" "$rel" && count=$((count + 1))
+    done < <(grep -rlZ --include='*.md' --include='*.conf' --include='*.json' \
+        --include='*.yaml' --include='*.yml' --include='*.sh' --include='*.txt' \
+        --exclude-dir='plans' \
+        'nyarlathotia\|Nyarlathotia\|NyarlathotIA\|NYARLATHOTIA' "$root/$base" 2>/dev/null || true)
+    [[ $count -gt 0 ]] && echo "[MIGRATION] Updated content in $count file(s)" >&2
+    return 0
+}
+
+# _legacy_rewrite_one <root> <rel> — 0 when the file was rewritten.
+_legacy_rewrite_one() {
+    local tmp rc=1
+    tmp="$(mktemp)" || return 1
+    if nyia_safe_read_under "$1" "$2" > "$tmp" 2>/dev/null; then
+        sed 's/NyarlathotIA/Nyia Keeper/g; s/NYARLATHOTIA/NYIAKEEPER/g; s/Nyarlathotia/Nyiakeeper/g; s/nyarlathotia/nyiakeeper/g' \
+            "$tmp" | nyia_safe_write_under "$1" "$2" && rc=0
+    fi
+    rm -f -- "$tmp"
+    return "$rc"
 }
 
 # Migrate macOS ~/Library/Application Support/nyiakeeper → ~/.config/nyiakeeper.
@@ -163,70 +231,11 @@ migrate_macos_library_path() {
     fi
 }
 
-# Repair legacy root prompt symlinks left by the pre-rebrand layout.
-#
-# A pre-rebrand project root may contain a generated prompt symlink such as:
-#   OPENCODE.md -> .nyarlathotia/opencode/OPENCODE.md
-# After the .nyarlathotia/ -> .nyiakeeper/ migration, that target no longer
-# exists, so the symlink is broken and crashes RAG indexing (Plan 262).
-#
-# This helper is intentionally CONSERVATIVE. For each known generated prompt
-# filename at the project root, it acts ONLY when ALL of these hold:
-#   1. the path is a SYMLINK (regular files are never touched)
-#   2. its basename is a known generated prompt filename
-#   3. readlink target matches exactly .nyarlathotia/<assistant>/<filename>
-# When matched:
-#   - if .nyiakeeper/<assistant>/<filename> exists -> rewrite the symlink to it
-#   - else (broken legacy link) -> remove the symlink
-# Unrelated symlinks, symlinks with other targets, and regular files are left
-# completely untouched.
-#
-# MIGRATION-COMPAT: remove after v0.2.x
-repair_legacy_prompt_symlinks() {
-    local project_path="$1"
-
-    [[ -n "$project_path" && -d "$project_path" ]] || return 0
-
-    # assistant:prompt-filename map (mirrors get_prompt_filename in
-    # common-functions.sh: claude->CLAUDE.md, gemini->GEMINI.md,
-    # codex->AGENTS.md, opencode->OPENCODE.md, vibe->VIBE.md).
-    local map="claude:CLAUDE.md gemini:GEMINI.md codex:AGENTS.md opencode:OPENCODE.md vibe:VIBE.md"
-
-    local entry assistant filename link_path target expected new_target
-    for entry in $map; do
-        assistant="${entry%%:*}"
-        filename="${entry##*:}"
-        link_path="$project_path/$filename"
-
-        # Guard 1: must be a symlink. Regular files are never touched.
-        [[ -L "$link_path" ]] || continue
-
-        # Guard 3: readlink target must match the legacy layout exactly.
-        target="$(readlink "$link_path" 2>/dev/null)" || continue
-        expected=".nyarlathotia/$assistant/$filename"
-        [[ "$target" == "$expected" ]] || continue
-
-        new_target=".nyiakeeper/$assistant/$filename"
-        if [[ -e "$project_path/$new_target" ]]; then
-            # Rewrite to the migrated target.
-            if rm -f "$link_path" && ln -s "$new_target" "$link_path"; then
-                echo "[MIGRATION] Repaired legacy prompt symlink: $filename -> $new_target" >&2
-            else
-                echo "[MIGRATION] ERROR: Failed to repair prompt symlink: $filename" >&2
-            fi
-        else
-            # Broken legacy link with no migrated target: remove it.
-            if rm -f "$link_path"; then
-                echo "[MIGRATION] Removed broken legacy prompt symlink: $filename" >&2
-            else
-                echo "[MIGRATION] ERROR: Failed to remove broken prompt symlink: $filename" >&2
-            fi
-        fi
-    done
-
-    return 0
-}
+# (Plan 392: repair_legacy_prompt_symlinks is gone; the container's session-cleanup.sh removes the old
+# .nyarlathotia/<cli>/<NAME>.md root links, and the host no longer creates any root link.)
 
 export -f _migrate_file_contents _remove_marker_if_exists \
     migrate_config_dir_if_needed migrate_project_dir_if_needed \
-    migrate_macos_library_path repair_legacy_prompt_symlinks
+    _legacy_project_dirs_are_safe _legacy_need_safe_writer _legacy_project_rename \
+    _legacy_project_merge _legacy_rewrite_contents _legacy_rewrite_one \
+    migrate_macos_library_path

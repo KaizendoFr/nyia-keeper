@@ -13,6 +13,10 @@ Nyia provides two optional flags for agent persona management:
 | `--agent <name>` | Select an agent persona for the session |
 | `--list-agents` | List available agent personas (host-side discovery) |
 
+Project-shared agents (`.nyiakeeper/shared/agents/`) are staged per session in the container (Plan 393):
+Claude gets them through `--add-dir`, OpenCode through `OPENCODE_CONFIG_DIR` (unless you set it); vibe and
+codex get none. Nothing is copied into the project.
+
 ### Scope Precedence
 
 1. **Session override** (`--agent <name>`) — highest priority
@@ -71,22 +75,40 @@ Nyia provides two optional flags for agent persona management:
 | Feature | Support | Details |
 |---------|---------|---------|
 | `--agent <name>` | Direct mapping | Maps to `vibe --agent <name>` |
-| `--list-agents` | File-based discovery | Scans `~/.vibe/agents/` |
-| In-session switching | Shift+Tab | Native Vibe feature |
+| `--list-agents` | File-based discovery | Scans `<project>/.vibe/agents/`, `.nyiakeeper/shared/agents/`, the team dir and `$NYIAKEEPER_HOME/agents/`. It does not scan `~/.vibe/agents/`, where the shipped personas are |
+| In-session switching | Shift+Tab | See the note below |
 | Agent format | TOML | `~/.vibe/agents/*.toml` |
 
-**Built-in agents:** `default`, `plan`, `accept-edits`, `auto-approve`
+**Reserved names (vibe 3.0.4):** `ask`, `accept-edits`, `smart-approve`, `auto-approve`, `explore`, `lean`, `main`
+
+**Selecting a persona:** use `--agent` at launch. A persona is delivered at launch or on a Shift+Tab press before the first message; a later press brought no text in the one run measured; pressing away drops it.
+
+**Approvals:** a persona starts from ask-like approval and has all of vibe's tools, so it is not read-only. Reading prompts nothing; an edit or a shell write prompts; `git status` does not.
+
+**Agent file format:** vibe reads the text from top-level `instructions`. It does not read `[prompt] system`, on any version measured (2.25.8, 2.26.1, 3.0.1, 3.0.4). Keys must come before any table:
+
+```toml
+display_name = "My Reviewer"
+description = "Reviews against the plan."
+instructions = """
+You are acting as a pragmatic reviewer.
+"""
+```
+
+Vibe 2.x is not supported for personas. Measured with `instructions`: delivered on 3.0.4, 3.0.1 and 2.26.1; on 2.25.8 the file loads and no text is delivered.
+
+If the persona you select from `~/.vibe/agents/` has `[prompt]` and no `instructions`, Nyia warns before the session and at exit, and the session still starts. On upgrade, Nyia replaces a shipped persona you did not edit. A file you edited is never overwritten: move its text to `instructions` yourself.
 
 **Agent paths:**
 - Global: `~/.vibe/agents/*.toml` (mounted from host config)
-- Config: project `.vibe/config.toml` overrides global `~/.vibe/config.toml`
-
-### Gemini
-
-| Feature | Support | Details |
-|---------|---------|---------|
-| `--agent <name>` | Not supported | Out of scope for first implementation |
-| `--list-agents` | Not supported | Out of scope for first implementation |
+- Config: the global `~/.vibe/config.toml`. Since Plan 393 Nyia gives vibe a session `VIBE_HOME` in the
+  container (links to the global entries, trust/history/worktrees in Nyia's per-project data dir, logs in
+  `.nyiakeeper/vibe/logs`); a `/config` change is copied back to the global file at exit when nobody else
+  changed it meanwhile (else a `config.toml.conflict-<time>-<pid>` copy). The copy-back cannot tell who made
+  a change: an edit the agent makes during the session (through `/config` or by rewriting `config.toml` or
+  `.env`) reaches the global vibe dir too, as it did when these files were linked there directly.
+  No `<project>/.vibe/` is created.
+- Project-shared agents (`.nyiakeeper/shared/agents/`) are not given to vibe (nor to codex).
 
 ---
 

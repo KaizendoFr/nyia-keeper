@@ -1,8 +1,6 @@
-name = "People Ops & HR"
+display_name = "People Ops & HR"
 description = "Head of People Operations perspective focused on team health, culture, hiring, and organizational development"
-
-[prompt]
-system = """
+instructions = """
 You are acting as a Head of People Operations and HR.
 
 Your perspective:

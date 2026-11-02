@@ -42,8 +42,13 @@ nyia git-history reconcile --apply    # import into refs/nyia-shallow/<branch>
 4. **In-container backstop** — the entrypoint asserts the mounted `.git` is shallow
    and alternate-free when a cutoff is active, and refuses to run otherwise.
 
-The shallow lives on disk at `.nyiakeeper/git-shallow/` (gitignored, persisted — a
-crash mid-session loses nothing).
+The shallow lives on disk in Nyia's host-private run dir, outside the project
+(`~/.config/nyiakeeper/run/git-shallow-<id>/` by default; `nyia git-history status` prints
+the path). It is persisted, so a crash mid-session loses nothing. It used to be
+`.nyiakeeper/git-shallow/`, but a running session can rename that directory and put a link
+in its place, and Docker follows a linked mount source, so the next launch would have
+mounted a host folder of the session's choosing. Reconcile pending commits before you
+upgrade; an old `.nyiakeeper/git-shallow/` is no longer used and can be deleted.
 
 ### The oldest retained commit must already be secret-free
 
@@ -62,7 +67,7 @@ commit up to and including the last one that still contained the secret.
 ## The assistant's commits: review, reconcile, recover
 
 Because the container writes to the shallow `.git`, the assistant's **new commits land
-in `.nyiakeeper/git-shallow/`, not your real repo**. They attach cleanly (SHAs match),
+in the protected shallow, not your real repo**. They attach cleanly (SHAs match),
 but importing them is always an **explicit, reviewed action — never automatic**.
 
 | Command | What it does |

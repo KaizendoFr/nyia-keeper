@@ -32,6 +32,7 @@ Complete reference for all CLI flags and their interactions.
 | `--mcp-auth` | Auth | - | - | OAuth an MCP server (OpenCode, Linux only) |
 | `--check-requirements` | System | - | - | Verify system requirements |
 | `--disable-exclusions` | System | - | - | Disable mount exclusions |
+| `--hide` | Config | - | - | Keep Nyia's ignore rules in `.git/info/exclude` for this launch (`hide_footprint=local`) |
 | `--skip-checks` | System | - | - | Skip startup checks |
 | `--verbose, -v` | Output | - | - | Verbose output |
 | `--help, -h` | Output | - | - | Show help |
@@ -156,7 +157,7 @@ nyia-claude --list-agents
 
 # Use a specific agent
 nyia-claude --agent reviewer
-nyia-vibe --agent plan
+nyia-vibe --agent code-reviewer
 nyia-opencode --agent my-custom-agent
 ```
 
@@ -166,7 +167,7 @@ Semantic code search using local embeddings. Requires Ollama.
 
 | Flag | Description |
 |------|-------------|
-| `--rag` | Enable RAG codebase search |
+| `--rag` | Enable RAG codebase search (the MCP server is given to the assistant for this session only: no `.mcp.json`, no project or global config file is written) |
 | `--rag-verbose` | Enable verbose debug logging for RAG indexing |
 | `--rag-model <name>` | Override embedding model (default: `nomic-embed-text`) |
 
@@ -195,6 +196,14 @@ nyia-opencode --mcp-auth               # or: --mcp-auth <server-name>
 # Credentials are then stored and reused; you do not re-authenticate every run.
 ```
 
+**No URL printed?** OpenCode prints one only when the server needs a login. If credentials are
+already stored, it asks *Re-authenticate?* (answer Yes) or refreshes them silently and prints none.
+To force a fresh login: `nyia-opencode --shell`, then `opencode mcp logout <server-name>`, exit, and
+run `nyia-opencode --mcp-auth <server-name>` again. The server name starts with a letter or digit and may hold only letters, digits,
+`.`, `_` and `-` (at most 64 characters). Before launching OpenCode, `--mcp-auth` checks your
+project's config files and your global one (the path it prints is your profile's when you use
+`--profile`).
+
 Add a server first. The easiest way is to let OpenCode write the file for you:
 
 ```bash
@@ -207,6 +216,11 @@ That writes your **global** config (`~/.config/nyiakeeper/opencode/opencode.json
 Nyia mounts as OpenCode's config dir), so the server is available in every project. To scope it to one
 project instead, put it in that project's own `opencode.json` — and `.gitignore` it if it is personal
 rather than something the team should get.
+
+The interactive `opencode mcp add` also offers *Current project*: OpenCode then writes the project's
+`.opencode/opencode.json` itself. Nyia no longer keeps anything there (Plan 393): the `codebase-search`
+server is handed to OpenCode for the session only (`OPENCODE_CONFIG_CONTENT`). A launch removes an old
+Nyia `codebase-search` entry from that file when it has exactly Nyia's shape, and keeps your servers.
 
 ⚠️ **If you write the file by hand, mind OpenCode's own hint.** When nothing is configured, OpenCode
 prints an example to add — but it shows a **fragment**:
@@ -486,6 +500,7 @@ System-level operations.
 | `--shell` | Open interactive bash shell in container |
 | `--check-requirements` | Verify Docker and system requirements |
 | `--disable-exclusions` | Disable mount exclusions (mount everything) |
+| `--hide` | Hide Nyia's footprint for this launch: ignore rules go to `.git/info/exclude`, not `.gitignore` (see [Configuration](CONFIGURATION.md#hiding-nyias-footprint-hide_footprint)) |
 | `--skip-checks` | Skip startup requirement checks |
 
 ### Output Control
@@ -582,6 +597,12 @@ nyia-claude --build-custom-image --no-cache
 # Then use your custom image
 nyia-claude --image nyiakeeper/claude-custom
 ```
+
+The custom image records the base image it was built on. A `--flavor custom` or `--flavor <base>-custom`
+launch warns when that base has changed since (for example after `nyia update`) and prints the rebuild
+command; the launch still starts. After `nyia update`, rebuild your custom image:
+`nyia-claude --build-custom-image` (add `--flavor <base>` for `<base>-custom`). `--image <name>` launches
+are not checked.
 
 ### Codebase Search
 
@@ -727,11 +748,12 @@ eval "$(nyia completions zsh)"
 | `nyia <TAB>` | `config`, `exclusions`, `profile`, `git-history`, `plans`, `todo`, `update`, `list`, `status`, `clean`, `completions`, `rollback`, `logo`, `help` |
 | `nyia config <TAB>` | `view`, `list`, `dump`, `get`, `project`, `global`, `help` |
 | `nyia exclusions <TAB>` | `list`, `test`, `status`, `patterns`, `lockdown`, `help` |
+| `nyia exclusions list <TAB>` | `--recreate`, `--deep`, `--help` |
 | `nyia update <TAB>` | `status`, `list`, `check`, `install`, `rollback`, `help` |
 | `nyia completions <TAB>` | `bash`, `zsh` |
 | `nyia-claude <TAB>` | All runtime flags (`--status`, `--login`, `--shell`, `--rag`, etc.) |
 
-All `nyia-*` assistant commands (`nyia-claude`, `nyia-gemini`, `nyia-codex`, `nyia-opencode`, `nyia-vibe`) share the same flag completions.
+All `nyia-*` assistant commands (`nyia-claude`, `nyia-codex`, `nyia-opencode`, `nyia-vibe`) share the same flag completions.
 
 ### Subcommand
 

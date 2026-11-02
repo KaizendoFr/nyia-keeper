@@ -11,6 +11,9 @@ if [[ -n "${_NYIA_COMMAND_POLICY_LOADED:-}" ]]; then
     return 0 2>/dev/null || true
 fi
 _NYIA_COMMAND_POLICY_LOADED=1
+# Plan 376: project-side confs are read through the P1 wrapper.
+declare -f nyia_safe_read_project_conf >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
 
 # === USER-MANAGEABLE KEY ALLOWLIST ===
 # Only these keys are exposed via `nyia config` and accepted by the safe parser.
@@ -26,6 +29,8 @@ readonly NYIA_USER_CONFIG_KEYS=(
     "NYIA_GIT_HISTORY_CUTOFF"
     "NYIA_NETWORK_EGRESS_POLICY"
     "NYIA_AUTH_PROFILE"
+    "NYIA_HIDE_FOOTPRINT"
+    "NYIA_OUTPUT_EMOJI"
 )
 
 # === VALID VALUES ===
@@ -40,7 +45,16 @@ readonly NYIA_DEFAULT_AUTO_BRANCH="false"
 readonly NYIA_DEFAULT_GIT_HISTORY_CUTOFF=""
 readonly NYIA_VALID_NETWORK_EGRESS_POLICIES=("off" "restrict-local")
 readonly NYIA_DEFAULT_NETWORK_EGRESS_POLICY="off"
+# Plan 356: keep Nyia's footprint out of the repository. An ENUM rather than a boolean because the rule
+# SET differs per mode — `local` writes the repo's own .git/info/exclude, `global` writes the user's
+# global excludes file (which also covers a fresh clone where Nyia never ran) — and because
+# "hide_footprint=false" would read as a double negative.
+readonly NYIA_VALID_HIDE_FOOTPRINTS=("off" "local" "global")
+readonly NYIA_DEFAULT_HIDE_FOOTPRINT="off"
 readonly NYIA_DEFAULT_AUTH_PROFILE="default"
+# Plan 394: Unicode emojis in chat replies. ASCII emoticons are always allowed.
+readonly NYIA_VALID_OUTPUT_EMOJIS=("off" "on")
+readonly NYIA_DEFAULT_OUTPUT_EMOJI="off"
 
 # === KEY NAME MAPPING ===
 # Maps user-friendly short names to internal variable names
@@ -58,6 +72,8 @@ _map_config_key_name() {
         git_history_cutoff) echo "NYIA_GIT_HISTORY_CUTOFF" ;;
         network_egress_policy) echo "NYIA_NETWORK_EGRESS_POLICY" ;;
         auth_profile) echo "NYIA_AUTH_PROFILE" ;;
+        hide_footprint) echo "NYIA_HIDE_FOOTPRINT" ;;
+        output_emoji) echo "NYIA_OUTPUT_EMOJI" ;;
         NYIA_COMMAND_MODE)  echo "NYIA_COMMAND_MODE" ;;
         NYIA_RAG_MODEL)     echo "NYIA_RAG_MODEL" ;;
         NYIA_TEAM_DIR)      echo "NYIA_TEAM_DIR" ;;
@@ -68,6 +84,8 @@ _map_config_key_name() {
         NYIA_GIT_HISTORY_CUTOFF) echo "NYIA_GIT_HISTORY_CUTOFF" ;;
         NYIA_NETWORK_EGRESS_POLICY) echo "NYIA_NETWORK_EGRESS_POLICY" ;;
         NYIA_AUTH_PROFILE) echo "NYIA_AUTH_PROFILE" ;;
+        NYIA_HIDE_FOOTPRINT) echo "NYIA_HIDE_FOOTPRINT" ;;
+        NYIA_OUTPUT_EMOJI) echo "NYIA_OUTPUT_EMOJI" ;;
         *)             echo "" ;;
     esac
 }
@@ -180,6 +198,24 @@ validate_config_value() {
                 return 1
             fi
             ;;
+        NYIA_HIDE_FOOTPRINT)
+            case "$value" in
+                off|local|global) ;;
+                *)
+                    echo "Error: Invalid hide_footprint value '$value'. Valid values: off, local, global" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
+        NYIA_OUTPUT_EMOJI)
+            case "$value" in
+                off|on) ;;
+                *)
+                    echo "Error: Invalid output_emoji value '$value'. Valid values: off, on" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
         NYIA_NETWORK_EGRESS_POLICY)
             case "$value" in
                 off|restrict-local) ;;
@@ -228,6 +264,10 @@ parse_config_file() {
         echo "Warning: Cannot read config file: $file_path" >&2
         return 1
     fi
+
+    # Plan 376 R2: every caller of this parser reads a project-side file; never through a planted link.
+    local _pcf_text
+    _pcf_text="$(nyia_safe_read_project_conf "$file_path")" || return 1
 
     local line_num=0
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -294,7 +334,7 @@ parse_config_file() {
         else
             echo "${key}=${value}"
         fi
-    done < "$file_path"
+    done <<<"$_pcf_text"
 
     # If filtering and we got here, key was not found
     if [[ -n "$key_filter" ]]; then
@@ -520,7 +560,7 @@ _source_config_key() {
 # Returns CLI flags for a given assistant and mode.
 #
 # Arguments:
-#   $1 - assistant name (claude, codex, gemini, opencode, vibe)
+#   $1 - assistant name (claude, codex, opencode, vibe)
 #   $2 - effective mode (safe|full)
 #
 # Outputs:
@@ -544,9 +584,6 @@ build_assistant_mode_args() {
         codex)
             echo "--yolo"
             ;;
-        gemini)
-            echo "--approval-mode=yolo"
-            ;;
         opencode)
             echo "Info: full mode requested but OpenCode has no permissive override flag; using assistant defaults" >&2
             ;;
@@ -557,6 +594,23 @@ build_assistant_mode_args() {
             echo "Warning: Unknown assistant '$assistant' for mode mapping" >&2
             ;;
     esac
+}
+
+# nyia_codex_safe_mode_notice <assistant> <mode> [sysctl file] — Plan 400. Measured on Ubuntu 24.04:
+# with this sysctl at 1, Codex's sandbox cannot start, so its plain commands fail. WHY only a message:
+# Nyia never asks for a host config change, and turning the sandbox off also removes Codex's prompts.
+nyia_codex_safe_mode_notice() {
+    local assistant="$1" mode="$2" sysctl_file="${3:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}" value=""
+    [[ "$assistant" == "codex" && "$mode" != "full" && -r "$sysctl_file" ]] || return 0
+    IFS= read -r value < "$sysctl_file" || true
+    [[ "$value" == "1" ]] || return 0
+    cat >&2 <<'NOTICE'
+Nyia Keeper: Codex's safe mode cannot run plain commands on this host.
+  They fail with: bwrap: Failed to make / slave: Permission denied
+  Cause: kernel.apparmor_restrict_unprivileged_userns=1 blocks Codex's own sandbox.
+  A command that asks for more rights still prompts you, and runs outside the sandbox if you accept.
+  To run commands with no prompts: --command-mode full. The Nyia container stays around the session.
+NOTICE
 }
 
 # === CONFIG FILE WRITE HELPERS ===
@@ -725,6 +779,20 @@ read_effective_config_value() {
                 echo "(not configured)"
             fi
             ;;
+        NYIA_HIDE_FOOTPRINT)
+            local result
+            result=$(_resolve_whatsup_config "NYIA_HIDE_FOOTPRINT" "$NYIA_DEFAULT_HIDE_FOOTPRINT" "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            echo "$val (source: $src)"
+            ;;
+        NYIA_OUTPUT_EMOJI)
+            local result
+            result=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            echo "$val (source: $src)"
+            ;;
         NYIA_NETWORK_EGRESS_POLICY)
             local result
             result=$(_resolve_whatsup_config "NYIA_NETWORK_EGRESS_POLICY" "$NYIA_DEFAULT_NETWORK_EGRESS_POLICY" "$project_path")
@@ -762,6 +830,16 @@ resolve_config_value_raw() {
         NYIA_GIT_HISTORY_CUTOFF)
             local r
             r=$(_resolve_whatsup_config "NYIA_GIT_HISTORY_CUTOFF" "$NYIA_DEFAULT_GIT_HISTORY_CUTOFF" "$project_path")
+            echo "${r%%	*}"
+            ;;
+        NYIA_HIDE_FOOTPRINT)
+            local r
+            r=$(_resolve_whatsup_config "NYIA_HIDE_FOOTPRINT" "$NYIA_DEFAULT_HIDE_FOOTPRINT" "$project_path")
+            echo "${r%%	*}"
+            ;;
+        NYIA_OUTPUT_EMOJI)
+            local r
+            r=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
             echo "${r%%	*}"
             ;;
         NYIA_NETWORK_EGRESS_POLICY)
@@ -817,40 +895,13 @@ _resolve_workspace_sync_config() {
     local source_label=""
     local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
 
-    # Level 1: workspace.conf directive (closest to code wins)
+    # Level 1: workspace.conf directive (closest to code wins). Plan 376: one parser, one safe read.
     if [[ -z "$sync" && -n "$project_path" ]]; then
-        local conf_file="$project_path/.nyiakeeper/workspace.conf"
-        if [[ -f "$conf_file" ]]; then
-            local directive_val=""
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                [[ -z "$line" ]] && continue
-                [[ "$line" =~ ^[[:space:]]*# ]] && continue
-                # Trim whitespace
-                line="${line#"${line%%[![:space:]]*}"}"
-                line="${line%"${line##*[![:space:]]}"}"
-                [[ -z "$line" ]] && continue
-                # Known-prefix matching for directives
-                if [[ "$line" =~ ^sync_branches= ]]; then
-                    directive_val="${line#sync_branches=}"
-                    # Strip quotes
-                    if [[ "$directive_val" =~ ^\"(.*)\"$ ]]; then
-                        directive_val="${BASH_REMATCH[1]}"
-                    elif [[ "$directive_val" =~ ^\'(.*)\'$ ]]; then
-                        directive_val="${BASH_REMATCH[1]}"
-                    fi
-                fi
-            done < "$conf_file"
-            if [[ -n "$directive_val" ]]; then
-                case "$directive_val" in
-                    true|false)
-                        sync="$directive_val"
-                        source_label="workspace.conf"
-                        ;;
-                    *)
-                        echo "Warning: Invalid value '$directive_val' for sync_branches in workspace.conf, ignoring" >&2
-                        ;;
-                esac
-            fi
+        declare -f parse_workspace_sync_directive >/dev/null 2>&1 \
+            || source "$(dirname "${BASH_SOURCE[0]}")/workspace.sh" 2>/dev/null || true
+        if declare -f parse_workspace_sync_directive >/dev/null 2>&1; then
+            sync="$(parse_workspace_sync_directive "$project_path")"
+            [[ -z "$sync" ]] || source_label="workspace.conf"
         fi
     fi
 

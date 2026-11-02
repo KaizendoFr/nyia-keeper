@@ -85,9 +85,9 @@ If a subagent fails mid-batch:
 - Report results:
 
       Batch Execution Complete:
-        ✅ Plan 212: committed (abc1234)
-        ✅ Plan 213: committed (def5678)
-        ✅ Plan 206: committed (ghi9012)
+        Plan 212: committed (abc1234)
+        Plan 213: committed (def5678)
+        Plan 206: committed (ghi9012)
         Tests: 1038/1038 pass (baseline: 1032)
 
 ## G) Conflict Resolution

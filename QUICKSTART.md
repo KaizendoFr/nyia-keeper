@@ -32,7 +32,7 @@ See [Windows (WSL2) Setup Guide](docs/WSL2_SETUP.md). (WSL1 is not supported.)
 nyia list                    # Show available assistants
 ```
 
-Available options: `claude`, `gemini`, `codex`, `opencode`, `vibe`
+Available options: `claude`, `codex`, `opencode`, `vibe`
 
 ## Setup Authentication
 
@@ -42,11 +42,6 @@ Each assistant requires one-time authentication:
 ```bash
 nyia-claude --login          # Follow prompts to authenticate
 nyia-claude --status         # Verify setup
-```
-
-**Gemini:**
-```bash
-nyia-gemini --login          # OAuth setup
 ```
 
 **Codex:**
@@ -71,7 +66,7 @@ Navigate to your project directory and start an interactive session:
 
 ```bash
 cd /your/project
-nyia-claude                  # Or nyia-gemini, nyia-codex, etc.
+nyia-claude                  # Or nyia-codex, nyia-opencode, etc.
 ```
 
 ## Branch Management
@@ -108,6 +103,7 @@ prefixed **`nyia-`** — type `/nyia-` to list them. Any other slash command is 
 | **nyia-checkpoint** | `/nyia-checkpoint` | Save session state before ending or when context runs long |
 | **nyia-make-a-plan** | `/nyia-make-a-plan` | Turn a goal into a phased, resumable plan under `.nyiakeeper/plans/` |
 | **nyia-plan-review** | `/nyia-plan-review` | Architect-level plan review, round-tripping between assistants |
+| **nyia-plan-autoreview** | `/nyia-plan-autoreview` | Review rounds with an attached reviewer and no human until the plan is ready to implement (needs `--reviewer`) |
 | **nyia-implement-plan** | `/nyia-implement-plan` | Execute one plan with pre-flight checks, per-step verification, regression detection |
 | **nyia-run-plans** | `/nyia-run-plans` | Execute several Ready plans in safe parallel batches |
 | **nyia-code-review** | `/nyia-code-review` | Pragmatic, security-first review of the code written for a plan |
@@ -130,6 +126,8 @@ RUN apt-get update && apt-get install -y python3-dev build-essential
 EOF
 
 nyia-claude --build-custom-image
+nyia-claude --flavor custom          # run it
+# after `nyia update`, rebuild it (the launch warns when its base is outdated)
 ```
 
 ## Troubleshooting

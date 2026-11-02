@@ -1,5 +1,5 @@
 site_name: Nyia Keeper
-site_description: Multi-Assistant AI on a leash — run Claude, Gemini, Codex, OpenCode & Vibe in safe, dockerized dev environments.
+site_description: Multi-Assistant AI on a leash — run Claude, Codex, OpenCode & Vibe in safe, dockerized dev environments.
 site_url: https://nyia-keeper.com/
 # Published from the PUBLIC repo (where end users go + where docs/ sync to). The header
 # repo link points at the public project; no edit_uri (the public docs/ is a synced mirror
@@ -62,6 +62,7 @@ nav:
       - Profiles (accounts & personas): PROFILES.md
       - Workspace Mode: WORKSPACE.md
       - Team Sharing: TEAM_SHARING.md
+      - Output style and accessibility: OUTPUT_STYLE.md
       - Mount Exclusions: MOUNT_EXCLUSIONS.md
       - Flavors & Overlays: USER_GUIDE_FLAVORS_OVERLAYS.md
       - Git History Cutoff: GIT_HISTORY_CUTOFF.md
@@ -88,4 +89,5 @@ exclude_docs: |
   RELEASE_OPS.md
   IMAGE_NAMING.md
   flavor-system.md
+  MESH.md
   requirements.txt

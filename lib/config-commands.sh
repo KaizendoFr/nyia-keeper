@@ -44,6 +44,13 @@ _config_show_help() {
     echo "  team_dir         Path to team shared directory (skills, agents, prompts)"
     echo "  workspace_sync   Auto-sync branches in workspace mode (true or false)"
     echo "  auto_branch      Auto-create a timestamped work branch (true or false)"
+    echo "  whatsup_enabled  Team news feed (true or false)"
+    echo "  whatsup_auto_read  When to read team news (kickoff or never)"
+    echo "  git_history_cutoff  Limit git history exposed to the assistant"
+    echo "  network_egress_policy  LAN egress restriction (off or restrict-local; Linux only)"
+    echo "  auth_profile     Active auth profile (global scope only)"
+    echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)"
+    echo "  output_emoji     Unicode emojis in chat replies (off or on)"
     echo ""
     echo "Examples:"
     echo "  nyia config view                          # All effective values"
@@ -51,6 +58,7 @@ _config_show_help() {
     echo "  nyia config project claude command_mode=full"
     echo "  nyia config global command_mode=safe"
     echo "  nyia config project rag_model=mxbai-embed-large"
+    echo "  nyia config project hide_footprint=local  # Ignore rules in .git/info/exclude, not .gitignore"
     echo ""
     echo "Flags:"
     echo "  --yes    Skip confirmation for dangerous changes (non-interactive)"
@@ -108,6 +116,9 @@ _config_handle_write() {
         echo "User-manageable keys:" >&2
         echo "  command_mode     Command approval mode (safe or full)" >&2
         echo "  rag_model        Embedding model for RAG search" >&2
+        echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)" >&2
+        echo "  output_emoji     Unicode emojis in chat replies (off or on)" >&2
+        echo "Run 'nyia config --help' for the full list." >&2
         exit 1
     fi
 
@@ -161,6 +172,20 @@ _config_handle_write() {
     fi
     echo "Set $short_key=$value (scope: $scope_label)"
     echo "  File: $target_file"
+    [[ "$internal_key" == "NYIA_HIDE_FOOTPRINT" ]] && _config_preview_footprint
+    return 0
+}
+
+# _config_preview_footprint — Plan 356 R11: after hide_footprint is set, show (read-only) what the
+# current directory's project looks like under the new value. Nothing moves until the next launch.
+_config_preview_footprint() {
+    local lib; lib="$(dirname "${BASH_SOURCE[0]}")/footprint-policy.sh"
+    # shellcheck source=lib/footprint-policy.sh
+    [[ -f "$lib" ]] && source "$lib" 2>/dev/null && declare -f nyia_footprint_report >/dev/null 2>&1 || return 0
+    _fp_in_worktree "$(pwd)" || return 0
+    echo ""
+    echo "Preview for $(pwd) (applied at the next launch; nothing has been moved yet):"
+    NYIA_HIDE_FOOTPRINT_CLI="" nyia_footprint_report "$(pwd)" full || true
 }
 
 # Handle view: nyia config view [assistant]
@@ -197,6 +222,8 @@ _config_handle_view() {
             NYIA_GIT_HISTORY_CUTOFF) short_name="git_history_cutoff" ;;
             NYIA_NETWORK_EGRESS_POLICY) short_name="network_egress_policy" ;;
             NYIA_AUTH_PROFILE) short_name="auth_profile" ;;
+            NYIA_HIDE_FOOTPRINT) short_name="hide_footprint" ;;
+            NYIA_OUTPUT_EMOJI) short_name="output_emoji" ;;
             *) short_name="$key" ;;
         esac
 

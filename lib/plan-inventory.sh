@@ -3,12 +3,14 @@
 #
 # `todo.md` becomes a persisted, GENERATED file: one line per plan, Status DERIVED from each
 # plans/NNN-*/plan.md `Status:` field (331a) — never hand-edited. A single generator entry point
-# (write_todo_inventory, atomic temp+rename), deterministic ordering by plan number, a GENERATED
+# (write_todo_inventory, in-memory body + one no-follow write, Plan 373), deterministic ordering by plan number, a GENERATED
 # header, and a stale check (a plan Status newer than todo.md). No lock: the same Status inputs
 # always produce identical bytes, so last-writer-wins is safe (per the plan's Round-2 contract).
 
 _pi_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null)" || _pi_dir="."
 [[ -n "${NYIA_PLAN_STATUSES:-}" ]] || source "$_pi_dir/plan-resolution.sh"
+# Plan 373 R0: every write under .nyiakeeper/ goes through the no-follow writer.
+declare -f nyia_safe_write_control_path >/dev/null 2>&1 || source "$_pi_dir/exclusions-cache-utils.sh"
 
 NYIA_INVENTORY_HEADER="# Project Inventory — GENERATED, do not edit (regenerate: nyia todo)"
 
@@ -66,34 +68,37 @@ generate_todo_inventory() {
     fi
 }
 
-# write_todo_inventory <plans_dir> <out_file> [tasks_file] — atomic generation (temp+rename).
+# write_todo_inventory <plans_dir> <out_file> [tasks_file] — generate in memory, then ONE no-follow write.
 #   On generation failure the previous out_file is left intact (Round-3 contract).
+#   Plan 373: no same-dir temp + rename: a container can swap the temp for a symlink between the two
+#   (plan titles are the content), and a rename detaches live binds. The body is built in memory.
 write_todo_inventory() {
-    local dir="${1:-$NYIA_PLANS_DIR}" out="$2" tasks="${3:-}" tmp first=""
+    local dir="${1:-$NYIA_PLANS_DIR}" out="$2" tasks="${3:-}" body
     [[ -n "$out" ]] || return 2
+    _todo_out_is_writable "$dir" "$out" || return 4
+    # The trailing "x" keeps the body's final newline(s) through the command substitution.
+    body="$(generate_todo_inventory "$dir" "$tasks" && printf x)" || return 1
+    printf '%s' "${body%x}" | nyia_safe_write_control_path "$out" || return 1
+}
+
+# _todo_out_is_writable <plans_dir> <out_file> — the two refusals of write_todo_inventory (rc 4 there).
+_todo_out_is_writable() {
+    local dir="$1" out="$2" first=""
     # 337 security review: this now fires automatically at launch/exit, on clones the user has not inspected.
     # Never write through a link: a symlinked todo.md (or a symlinked parent / plans dir) would carry
-    # attacker-chosen content OUTSIDE the project (`mv` into a linked directory). Refuse, rc 4, name it.
-    if [[ -L "$out" || -d "$out" || -L "$(dirname "$out")" || -L "${dir%/}" ]]; then
+    # attacker-chosen content OUTSIDE the project. Refuse and name it (any linked parent: Plan 373 MF-1).
+    if [[ -L "$out" || ( -e "$out" && ! -f "$out" ) || -L "$(dirname "$out")" || -L "${dir%/}" ]]; then
         printf 'refusing to write %s: it (or its directory) is a symlink/directory\n' "$out" >&2
-        return 4
+        return 1
     fi
     # MF-1: NEVER clobber a hand-maintained file. Only (re)write a file that is absent or already generated
     # (first line == the GENERATED header). NYIA_TODO_FORCE=1 overrides. The live todo.md is gitignored, so
     # a blind overwrite of the pre-migration monolith would be unrecoverable.
-    if [[ -f "$out" && "${NYIA_TODO_FORCE:-0}" != "1" ]]; then
-        IFS= read -r first < "$out" || first=""
-        [[ "$first" == "$NYIA_INVENTORY_HEADER" ]] || {
-            printf 'refusing to overwrite non-generated %s (archive it, or set NYIA_TODO_FORCE=1)\n' "$out" >&2
-            return 4
-        }
-    fi
-    tmp="$(mktemp "${out}.XXXXXX")" || return 1
-    if generate_todo_inventory "$dir" "$tasks" > "$tmp"; then
-        mv -f "$tmp" "$out" || { rm -f "$tmp"; return 1; }   # SF-3: clean up the temp on mv failure
-    else
-        rm -f "$tmp"; return 1
-    fi
+    [[ -f "$out" && "${NYIA_TODO_FORCE:-0}" != "1" ]] || return 0
+    IFS= read -r first < "$out" || first=""
+    [[ "$first" == "$NYIA_INVENTORY_HEADER" ]] && return 0
+    printf 'refusing to overwrite non-generated %s (archive it, or set NYIA_TODO_FORCE=1)\n' "$out" >&2
+    return 1
 }
 
 # _plan_has_explicit_status <plan_file> — 0 iff the file carries an explicit valid `Status:` line OUTSIDE a
@@ -172,6 +177,21 @@ _plan_has_status_line() {
     return 1
 }
 
+# _plan_write_checked <file> <body> — the in-place no-follow write, then a size check.
+#   WHY: plan files have no undo (.nyiakeeper/ is gitignored) and the in-place rewrite replaced an atomic
+#   rename (Plan 373), so a short write (ENOSPC, a kill mid-stream) must be loud, naming the file.
+_plan_write_checked() {
+    local f="$1" body="$2" want got
+    printf '%s' "$body" | nyia_safe_write_control_path "$f" || return 1
+    want="$(printf '%s' "$body" | wc -c)"
+    got="$(wc -c < "$f" 2>/dev/null)" || got=0
+    if (( want != got )); then
+        printf 'ERROR: %s is incomplete after the Status rewrite (%s of %s bytes); restore it from a copy\n' \
+            "$f" "$(( got ))" "$(( want ))" >&2
+        return 1
+    fi
+}
+
 # backfill_plan_status <file> <apply:0|1> — if the file lacks a CANONICAL `Status: <enum>` line, derive one
 #   and (apply=1) insert it right after the first line (atomic). Prints "<action>\t<status>\t<file>".
 #   TEMPORARY migration aid — see the legacy-Status sunset in plan-resolution.sh.
@@ -210,21 +230,25 @@ backfill_plan_status() {
     fi
     [[ -n "$s" ]] || s="Draft"
     if [[ "$apply" == "1" ]]; then
-        tmp="$(mktemp "${f}.XXXXXX")" || return 1
+        # Plan 373 R0: the body is built in memory and written in place by ONE no-follow open (no temp
+        # + rename: a container could swap the temp; a symlinked plan.md is refused, never followed).
+        # The trailing "x" keeps the body's final newline(s) through the command substitution.
         if [[ "$fix_line" -gt 0 ]]; then
             # In-place: everything before the stamped line, the repaired line (CR preserved), everything after.
-            if { [[ $fix_line -eq 2 ]] && printf '%s\n' "$first"; printf 'Status: %s%s\n' "$s" "$cr"; tail -n +$(( fix_line + 1 )) "$f"; } > "$tmp" && mv -f "$tmp" "$f"; then
+            tmp="$( { [[ $fix_line -eq 2 ]] && printf '%s\n' "$first"; printf 'Status: %s%s\n' "$s" "$cr"; tail -n +$(( fix_line + 1 )) "$f"; } && printf x)" || return 1
+            if _plan_write_checked "$f" "${tmp%x}"; then
                 printf 'fixed\t%s\t%s\n' "$s" "$f"; return 0
             fi
-            rm -f "$tmp"; return 1
+            return 1
         fi
         # F1: `IFS= read` returns non-zero at EOF on a no-trailing-newline file even though it populated
         # $first — the old `&& printf` then DROPPED that line (data loss on a single-line stub). Emit it
         # whenever non-empty, independent of read's exit status; an empty file still gets no leading blank.
-        if { [[ -n "$first" ]] && printf '%s\n' "$first"; printf 'Status: %s\n' "$s"; tail -n +2 "$f"; } > "$tmp" && mv -f "$tmp" "$f"; then
+        tmp="$( { [[ -n "$first" ]] && printf '%s\n' "$first"; printf 'Status: %s\n' "$s"; tail -n +2 "$f"; } && printf x)" || return 1
+        if _plan_write_checked "$f" "${tmp%x}"; then
             printf 'wrote\t%s\t%s\n' "$s" "$f"; return 0
         fi
-        rm -f "$tmp"; return 1
+        return 1
     else
         if [[ "$fix_line" -gt 0 ]]; then printf 'would-fix\t%s\t%s\n' "$s" "$f"; else printf 'would-write\t%s\t%s\n' "$s" "$f"; fi
     fi

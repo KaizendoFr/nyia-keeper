@@ -59,10 +59,35 @@ The team directory follows the same layout as `.nyiakeeper/shared/`:
 
 ### Skills
 
-Each skill is a subdirectory containing a `SKILL.md` file. Nyia's own built-ins are named `nyia-*` and are
-refreshed on every upgrade; to customize one under its own name, put your version in the team directory or in
-the project's `.nyiakeeper/shared/skills/` (a copy from there is user-owned and never replaced) — a same-name copy
-in your global skills directory would be overwritten by the installer. Skills are automatically discovered and listed by `--list-skills`. They are propagated to each assistant's project directory at launch (no-clobber: existing project skills take precedence).
+Each skill is a subdirectory containing a `SKILL.md` file. Skills are automatically discovered and listed by
+`--list-skills`. Project-shared skills and agents (`.nyiakeeper/shared/`) are **staged for each session inside
+the container** and handed to the assistant there; nothing is copied into the project's `.claude/`,
+`.opencode/` or `.vibe/` any more, so an edit to a shared skill reaches the next session of every teammate.
+Team and user skills (team directory, `~/.config/nyiakeeper/skills/`) are still copied into the assistant's
+global skills directory at launch.
+
+### Precedence matrix per assistant
+
+When two copies of a skill share a NAME, each assistant decides which one it shows. Measured on 2026-10-31
+(claude 2.1.289, codex-cli 0.160.1, opencode 1.18.34: Plan 393 spike S1; vibe 3.0.4: Plan 393 follow-up, in a
+real session):
+
+| Assistant | Built-in `nyia-*` and team/user copies (global skills dir) | Project-shared (`.nyiakeeper/shared/skills`, staged) | Project's own (`.<cli>/skills`, `.agents/skills`) | Same name in several places |
+|---|---|---|---|---|
+| Claude | `~/.claude/skills` — **wins** | `--add-dir` session dir — loses to both others | `.claude/skills` — beats project-shared (`.agents/skills` is not read) | global > project's own > project-shared; one copy shown |
+| Codex | `~/.codex/skills` | `~/.agents/skills` | `.agents/skills`, `.codex/skills` | **every copy is listed** (no de-duplication) |
+| OpenCode | `~/.config/opencode/skills` | `~/.agents/skills` — **loses** to all others | `.opencode/skills` — **wins**, then `.agents/skills`, then `.claude/skills` | project's own > global > project-shared |
+| Vibe | `~/.vibe/skills` | `~/.agents/skills` — **loses** to all others | `.vibe/skills` — **wins**, then `.agents/skills` (trusted folders only) | project's own > global > project-shared; one copy shown |
+
+Overriding a built-in: put your version under the SAME name in the team directory or your user skills
+(`~/.config/nyiakeeper/skills/`): that unmarked copy in the global skills directory is kept by the installer and
+is what Claude, OpenCode and Vibe show. A project-shared skill cannot override a built-in on Claude, OpenCode or
+Vibe.
+
+**Recommendation: give team and project-shared skills a different name from the built-in `nyia-*` ones**
+(for example `team-review`, not `nyia-code-review`). Then every assistant shows both, and nothing depends on
+the per-assistant order above. Codex note: built-ins are installed in `~/.codex/skills`, which current Codex
+still reads but no longer documents; if a Codex update stops reading it, the built-ins disappear for Codex only.
 
 ### Agents
 
@@ -74,7 +99,10 @@ Agent personas are assistant-specific files placed directly in the `agents/` dir
 | OpenCode | `*.md`, `*.json` | `architect.md` |
 | Vibe | `*.toml` | `debugger.toml` |
 | Codex | Config-based | (uses `~/.codex/config.toml` sections) |
-| Gemini | Not yet supported | -- |
+
+Project-shared agents reach Claude (`*.md`) and OpenCode (`*.md`, `*.json`) only:
+**vibe and codex get no shared agents** (vibe agents are TOML profiles, codex agents live in its config).
+A `README.md` is never an agent.
 
 ### Prompts
 
@@ -86,19 +114,17 @@ Prompt overlays placed in `prompts/` are propagated to each assistant at launch.
 
 ## Precedence
 
-Resources are resolved in strict precedence order. Higher-precedence sources win:
+For agents and prompts, Nyia resolves the sources in this order (higher wins):
 
 ```
-1. Project-local    (.claude/skills/, .claude/agents/, etc.)
-2. Project-shared   (.nyiakeeper/shared/skills/, etc.)
+1. Project-local    (the assistant's own project files, e.g. .claude/agents/)
+2. Project-shared   (.nyiakeeper/shared/, staged per session)
 3. Team             (team_dir/skills/, team_dir/agents/, etc.)
 4. Global user      (~/.config/nyiakeeper/skills/, etc.)
 ```
 
-This means:
-- A project-local skill named `deploy` shadows a team skill with the same name.
-- A project-shared agent named `reviewer` shadows a team agent with the same name.
-- Team resources shadow global user resources.
+Team resources shadow global user resources (no-clobber copy). For SKILLS the assistant itself decides
+between same-name copies: see the precedence matrix above, and prefer distinct names.
 
 ## Configuration
 
