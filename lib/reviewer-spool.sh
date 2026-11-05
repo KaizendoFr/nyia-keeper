@@ -170,6 +170,10 @@ reviewer_spool_argv_backstop() {
 
 # --- the plan sentinel in watch mode (Plan 369b) ----------------------------------------------
 
+# Plan 420: the watch sentinel's memory limit. = MPG_SENTINEL_MEMORY in lib/mesh-plan-gate.sh (the
+# one-shot gate runs the same model): one value, drift-tested. Measured, see that constant.
+readonly SPOOL_SENTINEL_MEMORY="3g"
+
 # The sentinel container's argv, as a PURE function (tests assert the real thing). Same hardening as
 # the one-shot (no network, read-only root, no capabilities, this user), plus ONLY the sentinel's role
 # mounts and the launcher's settings; `watch` selects the mode. $1 name, $2 image, $3 root, $4 the
@@ -177,10 +181,11 @@ reviewer_spool_argv_backstop() {
 # up. One word per line.
 reviewer_spool_sentinel_argv() {
     local name="$1" image="$2" root="$3" from="$4" session="$5"; shift 5
-    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$ && -n "$image" && "$from" =~ $SPOOL_PARTY_RE \
+    # $2 is an image ID (Plan 372 MF-2): the image the preflight checked, never a name to re-resolve.
+    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$ && "$image" =~ ^sha256:[0-9a-f]{64}$ && "$from" =~ $SPOOL_PARTY_RE \
        && "$session" =~ ^[a-z0-9-]{1,40}$ ]] || { _spool_err "spool: bad sentinel launch settings"; return 1; }
     printf '%s\n' run -d --init --name "$name" --network none --read-only --tmpfs /tmp:rw,size=256m,mode=1777 \
-        --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 12g --user "$(id -u):$(id -g)" \
+        --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory "$SPOOL_SENTINEL_MEMORY" --user "$(id -u):$(id -g)" \
         -e "NYIA_SENTINEL_REVIEWERS=$*" -e "NYIA_SENTINEL_FROM=$from" -e "NYIA_SENTINEL_SESSION=$session"
     reviewer_spool_mount_args "$root" sentinel "" "$@" || return 1
     printf '%s\n' "$image" watch
@@ -194,19 +199,70 @@ reviewer_spool_sentinel_ready() {
     [[ -f "$hb" && ! -L "$hb" ]] || return 1
     line=$(head -c 512 "$hb" 2>/dev/null | head -n 1)
     [[ "$line" =~ ^ts=([0-9]{1,12})\ state=.*\ model=([0-9a-f]{64})\ policy=([a-z0-9-]+)(\ cap=[0-9]{1,4})?$ ]] || return 1
+    [[ "$line" != *" state=down "* ]] || return 1          # Plan 420: a sentinel whose model died is not ready
     ts="${BASH_REMATCH[1]}"
     (( ts >= $2 )) && [[ "${BASH_REMATCH[2]}" == "$4" && "${BASH_REMATCH[3]}" == "$3" ]]
 }
 
+# One line of a sentinel-written file: no symlink, no FIFO, at most <max> bytes, within 2 s (the same
+# rules as _mesh_small_line). The caller matches it against a strict pattern before using any of it.
+_spool_small_line() {   # <path> <max bytes>
+    [[ -f "$1" && ! -L "$1" && ! -p "$1" ]] || return 0
+    timeout 2 head -c "$2" -- "$1" 2>/dev/null | head -n 1
+}
+
+# Plan 420: what the sentinel's model went through, in plain words.
+_spool_model_said() {   # <cause> <memory limit>
+    case "$1" in
+        model-oom)            printf 'ran out of memory (limit %s)' "$2" ;;
+        model-killed)         printf 'was killed' ;;
+        model-restart-failed) printf 'could not be restarted' ;;
+        *)                    printf 'exited unexpectedly' ;;
+    esac
+}
+
+# Plan 420: ONE line at session end when the sentinel's model died, naming the cause and the memory
+# limit; nothing for a healthy session. From the last heartbeat (`state=down cause=<w>`: the LATEST
+# death, the sentinel stopped) and verdicts/sentinel.health (`restarts=<n> cause=<w>`: the FIRST death,
+# restarted). Both are sentinel-written: only fixed words and digits are ever printed. $1 root, $2 limit.
+reviewer_spool_sentinel_notice() {
+    local root="$1" limit="$2" hb hl down="" first="" restarts=0 words='(model-oom|model-killed|model-exited|model-restart-failed)'
+    [[ "$limit" =~ ^[1-9][0-9]?g$ ]] || limit="?"
+    hb=$(_spool_small_line "$root/verdicts/sentinel.heartbeat" 512)
+    hl=$(_spool_small_line "$root/verdicts/sentinel.health" 128)
+    [[ "$hb" =~ ^ts=[0-9]{1,12}\ state=down\ cause=$words\ model=[0-9a-f]{64}\ policy=[a-z0-9-]+$ ]] && down="${BASH_REMATCH[1]}"
+    [[ "$hl" =~ ^restarts=([0-9]{1,3})\ cause=$words$ ]] && { restarts="${BASH_REMATCH[1]}"; first="${BASH_REMATCH[2]}"; }
+    if [[ -n "$down" ]]; then
+        if [[ "$down" == model-restart-failed && -n "$first" ]]; then
+            printf 'Plan sentinel: its model %s and could not be restarted; review requests after that were not scored.\n' \
+                "$(_spool_model_said "$first" "$limit")"
+        elif [[ -n "$first" && "$first" != "$down" ]]; then
+            printf 'Plan sentinel: its model %s and stopped (earlier it %s and was restarted); review requests after that were not scored.\n' \
+                "$(_spool_model_said "$down" "$limit")" "$(_spool_model_said "$first" "$limit")"
+        else
+            printf 'Plan sentinel: its model %s%s and stopped; review requests after that were not scored.\n' \
+                "$(_spool_model_said "$down" "$limit")" "$( (( restarts > 0 )) && printf ' again')"
+        fi
+    elif (( restarts > 0 )) && [[ -n "$first" ]]; then
+        printf 'Plan sentinel: its model %s once and was restarted; reviews kept being scored.\n' "$(_spool_model_said "$first" "$limit")"
+    fi
+    return 0
+}
+
 # What the sentinel decided this session, from the records only it can write. Fixed vocabulary only.
+# The records persist across sessions (only rejections rotate), so the list is bounded by
+# <root>/session.started, written by the launcher in the spool root no container mounts. Without a
+# readable marker (a link counts as none) every record is listed, and the heading does not say "this session".
 reviewer_spool_summary() {   # <root>
-    local f n=0 line
+    local f n=0 line marker="$1/session.started" scope="this session"
+    [[ -f "$marker" && ! -L "$marker" ]] || { marker=""; scope="recorded requests"; }
     for f in "$1"/verdicts/requests/*.json; do
         [[ -f "$f" && ! -L "$f" ]] || continue
+        [[ -z "$marker" || "$f" -nt "$marker" ]] || continue
         line=$(head -c 2048 "$f" | jq -r '"\(.id) \(.state) \(.cause) \(.sha256[0:12])"' 2>/dev/null) || continue
         [[ "$line" =~ ^[0-9A-Za-z-]+\ (delivered|blocked|rejected|error)\ [a-z0-9-]+\ [0-9a-f]{0,12}$ ]] || continue
-        (( n++ == 0 )) && printf 'Plan sentinel, this session (request state cause plan-sha):\n'
+        (( n++ == 0 )) && printf 'Plan sentinel, %s (request state cause plan-sha):\n' "$scope"
         printf '  %s\n' "$line"
     done
-    (( n > 0 )) || printf 'Plan sentinel, this session: no review request.\n'
+    (( n > 0 )) || printf 'Plan sentinel, %s: no review request.\n' "$scope"
 }

@@ -167,8 +167,14 @@ _mesh_stopped_since() {   # <record ts> <ended ts or ""> -> 0 and prints the age
 _mesh_status_sentinel() {   # <root> <ended ts>
     local hb age
     hb=$(_mesh_small_line "$1/verdicts/sentinel.heartbeat" 512)
-    if [[ ! "$hb" =~ ^ts=([0-9]{1,12})\ state=(idle|scoring\ [0-9A-Za-z-]+)\ model=[0-9a-f]{64}\ policy=([a-z0-9-]+)(\ cap=[0-9]{1,4})?$ ]]; then
+    # Plan 420: `starting` (model restart) and `down cause=<word>` (the model died for good).
+    if [[ ! "$hb" =~ ^ts=([0-9]{1,12})\ state=(idle|scoring\ [0-9A-Za-z-]+|starting|down\ cause=[a-z0-9-]{1,40})\ model=[0-9a-f]{64}\ policy=([a-z0-9-]+)(\ cap=[0-9]{1,4})?$ ]]; then
         printf 'plan sentinel: no heartbeat\n'
+    elif [[ "${BASH_REMATCH[2]}" == down\ * ]]; then
+        local cause="${BASH_REMATCH[2]#down cause=}"     # fixed words only (code review SF-2)
+        case "$cause" in model-oom|model-killed|model-exited|model-restart-failed) ;; *) cause=unknown ;; esac
+        printf 'plan sentinel: down (%s), its model stopped %ss ago, policy %s\n' "$cause" \
+            "$(( $(date +%s) - BASH_REMATCH[1] ))" "${BASH_REMATCH[3]}"
     elif age=$(_mesh_stopped_since "${BASH_REMATCH[1]}" "$2"); then
         printf 'plan sentinel: stopped (session ended %ss ago), policy %s\n' "$age" "${BASH_REMATCH[3]}"
     else

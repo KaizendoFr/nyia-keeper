@@ -1,7 +1,7 @@
 # Output style and accessibility
 
-Nyia tells every assistant to answer in a fixed, short, explicit style. It suits all developers, and it is built for
-ADHD, autism, giftedness and dys profiles. There is no profile to pick, so you never disclose a diagnosis.
+Nyia tells every assistant to answer in a fixed, short, explicit style. It suits all developers, is
+neurodivergent-compatible, and is restful for everyone.
 
 ## What you get
 
@@ -46,6 +46,29 @@ nyia config project output_emoji=off    # this project; wins over global
 ```
 
 An invalid value gives a warning and `off`. Humour stays on: it is a short aside, marked with an ASCII emoticon such as `;)`.
+
+## Language
+
+Two settings choose the language. Both default to English.
+
+```
+nyia config global language=fr          # chat replies in French, every project
+nyia config project docs_language=en    # this project's Nyia files stay English
+```
+
+| Setting | Governs | Default |
+|---|---|---|
+| `language` | Chat replies | `en` |
+| `docs_language` | Nyia plans, `decisions.md`, `context.md`, checkpoint notes | follows `language` |
+| (none) | Code, comments, identifiers, branch names, commit messages | always English |
+| (none) | Field names, `Status:` values, template headings, `MUST-FIX` lines | always English |
+
+If you write in another language, the reply follows your message. Nyia files keep `docs_language`.
+The fixed English parts are read by Nyia's own tools, so they never change.
+
+Values are codes from a closed list: `nyia config --help` prints it. An unknown value gives a warning and English.
+A team pins `docs_language` in `.nyiakeeper/shared/config/nyia.conf`, which wins over each member's global setting.
+For a tone or dialect the list does not have, write it in a prompt override file.
 
 ## When the style does not apply
 

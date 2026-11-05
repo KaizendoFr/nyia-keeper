@@ -93,7 +93,7 @@ _emit_decision() {
     # every field is scrubbed (secret redaction + CR/LF fold) at RENDER time, so the display guard never depends
     # on who wrote the file.
     if [[ -z "$topic" || -z "$dec" ]]; then
-        printf 'warning: malformed entry %s in %s: missing %s\n' "$id" "$f" "$([[ -z "$topic" ]] && printf Topic || printf Decision)" >&2; bad=1
+        printf 'warning: malformed entry %s in %s: missing %s\n' "$(nyia_show_config_text "$id")" "$(nyia_show_config_text "$f")" "$([[ -z "$topic" ]] && printf Topic || printf Decision)" >&2; bad=1
     fi
     [[ -n "$want_by" && "$by" != "$want_by" ]] && return 0
     [[ -n "$since" && "$date" < "$since" ]] && return 0     # ISO dates compare lexically
@@ -169,7 +169,7 @@ show_decisions() {
     for d in "$NYIA_PLANS_DIR"/*/; do
         f="${d}decisions.md"; [[ -f "$f" ]] || continue
         any=1
-        printf '=== %s ===\n' "${d%/}"
+        printf '=== %s ===\n' "$(nyia_show_config_text "${d%/}")"
         render_decisions "$f" "${pass[@]}" || true          # aggregate view: warnings on stderr, rc stays 0 (337)
     done
     [[ "$any" -eq 0 ]] && printf 'No decisions recorded in any plan.\n'

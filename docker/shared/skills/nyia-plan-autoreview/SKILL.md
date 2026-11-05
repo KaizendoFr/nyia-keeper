@@ -79,6 +79,11 @@ with `Rounds: 0` and, as the changes since the start, the Status line only (`Sta
    - `quarantined` (the reviewer's own screening refused the plan or could not run: no review exists),
      `rejected`, `error` (causes include `sha-mismatch` — NOT retried here), `failed`, `refused`, `sentinel-down`, `reviewer-gone` (the reviewer failed:
      an attached reviewer otherwise lives as long as the session), `unknown` → relay the state and cause.
+     For `sentinel-down`, its `cause` (also `mesh_status.sentinel_cause`) becomes ONE sentence:
+     `model-oom` "the plan sentinel's model ran out of memory", `model-killed` "its model was killed",
+     `model-exited` "its model stopped unexpectedly", `model-restart-failed` "its model died and could
+     not be restarted", `no-heartbeat` "the plan sentinel is not running", `unknown` "it stopped for an
+     unknown reason". Do not retry: the human relaunches with `--reviewer`.
 5. **Find this round's review:** exactly ONE new round file must exist, numbered the noted R + 1, and
    the returned `review_path` must lie in the same `reviews/` directory as `rounds/`. Otherwise (no new
    file, several, a gap: another review of this plan ran meanwhile) → stop: "cannot identify this

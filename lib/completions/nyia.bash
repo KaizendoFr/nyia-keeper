@@ -17,7 +17,7 @@ _nyia() {
     _init_completion || return
 
     # Top-level subcommands
-    local commands="config exclusions mesh profile git-history plans todo update list status clean completions rollback logo help"
+    local commands="config exclusions workspace protected-config mesh profile git-history plans todo update list status ps restart clean completions rollback logo help"
 
     # Global flags
     local global_flags="--help --verbose --version --path"
@@ -64,6 +64,18 @@ _nyia() {
                         COMPREPLY=($(compgen -W "--force --workspace" -- "$cur"))
                         ;;
                 esac
+            fi
+            ;;
+        protected-config)
+            # Plan 389: an assistant name
+            [[ "$cword" -eq 2 ]] && COMPREPLY=($(compgen -W "claude codex opencode vibe" -- "$cur"))
+            ;;
+        workspace)
+            # Plan 407: this project's workspace (init, edit, status).
+            if [[ "$cword" -eq 2 ]]; then
+                COMPREPLY=($(compgen -W "init edit status help" -- "$cur"))
+            elif [[ "$cword" -ge 3 && "$prev" != "--path" && "${words[2]}" != "help" ]]; then
+                COMPREPLY=($(compgen -W "--path" -- "$cur"))
             fi
             ;;
         profile)
@@ -137,7 +149,6 @@ _nyia_assistant() {
         --hide
         --skip-checks
         --rag --rag-verbose
-        --workspace-init --workspace-edit
         --build-custom-image --egress --no-cache
         --setup --set-api-key
     "

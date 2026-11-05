@@ -73,8 +73,6 @@ export LIST_AGENTS="false"
 export LIST_SKILLS="false"
 
 # Workspace init (Plan 199)
-export WORKSPACE_INIT="false"
-export WORKSPACE_EDIT="false"
 
 # Command approval mode (Plan 145)
 export NYIA_COMMAND_MODE_CLI=""
@@ -211,8 +209,6 @@ get_assistant_arg_desc() {
         "--agent") echo "Select agent persona for this session (e.g., reviewer, planner)" ;;
         "--list-agents") echo "List available agent personas for this assistant" ;;
         "--list-skills") echo "List available skills for this assistant" ;;
-        "--workspace-init") echo "Create workspace.conf template for multi-repository mode" ;;
-        "--workspace-edit") echo "Edit workspace.conf safely and record your approval" ;;
         "--command-mode") echo "Set command approval mode for this session (safe or full)" ;;
         "--rag") echo "Enable RAG codebase search (requires Ollama + NYIA_RAG_MODEL in config)" ;;
         "--rag-verbose") echo "Enable verbose debug logging for RAG indexing" ;;
@@ -222,7 +218,7 @@ get_assistant_arg_desc() {
 
 # Get all assistant arguments (for iteration)
 get_assistant_args() {
-    echo "--image --profile --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --agent --list-agents --list-skills --workspace-init --rag --rag-verbose"
+    echo "--image --profile --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --agent --list-agents --list-skills --rag --rag-verbose"
 }
 
 # Get description for dispatcher arguments
@@ -231,7 +227,11 @@ get_dispatcher_arg_desc() {
         "config") echo "Configuration management (list, dump, view, get)" ;;
         "list") echo "List available assistants (add --compact for one-line output)" ;;
         "status") echo "Show global Nyia Keeper status" ;;
+        "ps") echo "List Nyia's running containers (role, health, uptime)" ;;
+        "restart") echo "Restart a plan sentinel container (other roles are refused)" ;;
         "exclusions") echo "Manage mount exclusions for security" ;;
+        "workspace") echo "This project's multi-repository workspace (init, edit, status)" ;;
+        "protected-config") echo "Which config files of an assistant are read-only in sessions, and where to edit them" ;;
         "mesh") echo "Cross-assistant review mesh (post, status, log)" ;;
         "profile") echo "Manage profiles: list, create (auth-only account, or --persona for its own content)" ;;
         "plans") echo "Manage the plan store: migrate flat plans to per-plan directories, show layout" ;;
@@ -247,7 +247,7 @@ get_dispatcher_arg_desc() {
 
 # Get all dispatcher arguments (for iteration)
 get_dispatcher_args() {
-    echo "config list status exclusions mesh profile plans todo git-history update rollback completions logo"
+    echo "config list status ps restart exclusions workspace protected-config mesh profile plans todo git-history update rollback completions logo"
 }
 
 # === HELP SYSTEM ===
@@ -424,8 +424,7 @@ Command Approval Mode:
   --command-mode <mode>    # Set mode: safe (default) or full
 
 Workspace Mode (Multi-Repository):
-  --workspace-init         # Create workspace.conf template (recommended first step)
-  --workspace-edit         # Edit workspace.conf; validates, then records your approval
+  Set up with: nyia workspace init | edit | status   (see: nyia workspace help)
   Create .nyiakeeper/workspace.conf with: <path> <ro|rw> (one per line)
   RW repos: full git guards, branch sync; RO repos: read-only, no git needed
   Workspace is auto-detected; repos mounted at /workspace-repos/<name>-<hash>
@@ -458,8 +457,10 @@ Mesh / auto-review:
                            #   session, the reviewer follows it (nyiakeeper/claude:X -> nyiakeeper/codex:X)
   --reviewer-strict        # Abort unless every --reviewer peer comes up (default: strict only when N=1)
                            #   Every --reviewer session also starts the local plan sentinel
-                           #   (Shieldstral: no network, ~4 GB RAM, image nyiakeeper/sentinel) so the
-                           #   session can gate a plan: /nyia-plan-review gate <N>. No sentinel, no session.
+                           #   (Shieldstral: no network, ~4 GB RAM, x86-64 with AVX2) so the session
+                           #   can gate a plan: /nyia-plan-review gate <N>. No sentinel, no session.
+                           #   Installed: ghcr.io/kaizendofr/nyiakeeper-sentinel:<your version>, pulled
+                           #   on first use (~2.3 GB). Override: NYIA_SENTINEL_IMAGE (never pulled).
   --mesh-worker            # Run headless as a cross-assistant mesh reviewer (Plan 313a)
   --mesh-max-tasks <n>     # Stop after n tasks (bounds one worker run)
   --mesh-max-minutes <n>   # Stop after n minutes (bounds one worker run; --reviewer passes it to peers)
@@ -538,18 +539,15 @@ parse_dispatcher_args() {
                 shift
                 ;;
             --path)
-                if [[ -n "$2" ]] && validate_file_path "$2"; then
-                    PROJECT_PATH="$2"
-                    shift 2
-                else
-                    print_error "Invalid or unsafe path: $2"
-                    exit 1
-                fi
+                # Plan 412: a host directory; the canonical path is kept, the raw value only for --verbose.
+                _NYIA_PATH_ARG="${2-}"
+                PROJECT_PATH="$(validate_host_dir_arg "${2-}")" || exit 1
+                shift 2
                 ;;
             exclusion)  COMMAND="exclusions";  shift; REMAINING_ARGS=("$@"); return 0 ;;   # singular aliases → canonical (334)
             plan)       COMMAND="plans";       shift; REMAINING_ARGS=("$@"); return 0 ;;
             completion) COMMAND="completions"; shift; REMAINING_ARGS=("$@"); return 0 ;;
-            config|list|status|clean|exclusions|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
+            config|list|status|ps|restart|clean|exclusions|workspace|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
                 COMMAND="$1"
                 shift
                 REMAINING_ARGS=("$@")
@@ -592,13 +590,10 @@ parse_assistant_args() {
                 shift
                 ;;
             --path)
-                if [[ -n "$2" ]] && validate_file_path "$2"; then
-                    PROJECT_PATH="$2"
-                    shift 2
-                else
-                    print_error "Invalid or unsafe path: $2"
-                    exit 1
-                fi
+                # Plan 412: a host directory; the canonical path is kept, the raw value only for --verbose.
+                _NYIA_PATH_ARG="${2-}"
+                PROJECT_PATH="$(validate_host_dir_arg "${2-}")" || exit 1
+                shift 2
                 ;;
             --egress)
                 # Build the egress-hardened variant. Pairs with --build (dev) OR
@@ -844,13 +839,11 @@ parse_assistant_args() {
                 export LIST_SKILLS="true"
                 shift
                 ;;
-            --workspace-init)
-                export WORKSPACE_INIT="true"
-                shift
-                ;;
-            --workspace-edit)
-                export WORKSPACE_EDIT="true"
-                shift
+            --workspace-init|--workspace-edit)
+                # Plan 407 (beta, no compatibility): a workspace is the project's, not an assistant's.
+                # Refused at parse time, before anything reads or writes the project.
+                echo "Error: $1 moved to: nyia workspace ${1#--workspace-}" >&2
+                exit 1
                 ;;
             --command-mode)
                 if [[ -z "${2:-}" || "$2" == -* ]]; then
@@ -922,7 +915,7 @@ parse_assistant_args() {
                 done
                 
                 # Check for common dispatcher commands used incorrectly
-                if [[ "$1" == "exclusions" || "$1" == "mesh" || "$1" == "profile" || "$1" == "config" || "$1" == "list" || "$1" == "status" || "$1" == "clean" ]]; then
+                if [[ "$1" == "exclusions" || "$1" == "mesh" || "$1" == "profile" || "$1" == "config" || "$1" == "list" || "$1" == "status" || "$1" == "clean" || "$1" == "workspace" || "$1" == "plans" || "$1" == "todo" || "$1" == "git-history" ]]; then
                     echo "Error: '$1' is a system command, not an assistant command" >&2
                     echo "" >&2
                     echo "For system commands, use the dispatcher:" >&2
@@ -992,11 +985,10 @@ parse_args() {
     export NYIA_AGENT=""
     export LIST_AGENTS="false"
     export LIST_SKILLS="false"
-    export WORKSPACE_INIT="false"
-    export WORKSPACE_EDIT="false"
     export DISABLE_EXCLUSIONS="false"
     export NYIA_HIDE_FOOTPRINT_CLI=""
     export PROJECT_PATH=""
+    _NYIA_PATH_ARG=""
     export FLAVOR=""
     export BASE_BRANCH=""
         export COMMAND=""
@@ -1022,33 +1014,24 @@ parse_args() {
 validate_args() {
     # Validate and normalize paths if provided
     if [[ -n "$PROJECT_PATH" ]]; then
-        # Check if path exists first (before normalization)
-        if [[ ! -d "$PROJECT_PATH" ]]; then
-            echo "Error: Project path does not exist: $PROJECT_PATH" >&2
-            exit 1
-        fi
-        
-        # Convert to absolute path (Docker requirement) - transparent for users
-        local original_path="$PROJECT_PATH"
-        PROJECT_PATH=$(realpath "$PROJECT_PATH" 2>/dev/null)
-        
-        if [[ -z "$PROJECT_PATH" ]]; then
-            echo "Error: Failed to resolve absolute path for: $original_path" >&2
-            exit 1
-        fi
-        
+        # Plan 412: the same validator as the parser, again on the value it produced (idempotent) or
+        # on a PROJECT_PATH set another way; the canonical path is what every later guard sees.
+        local original_path="${_NYIA_PATH_ARG:-$PROJECT_PATH}" REPLY _np_raw
+        PROJECT_PATH="$(validate_host_dir_arg "$PROJECT_PATH")" || exit 1
+
         # Show conversion for transparency (only if verbose)
         if [[ "$VERBOSE" == "true" && "$original_path" != "$PROJECT_PATH" ]]; then
-            echo "🔧 Normalized path: $original_path → $PROJECT_PATH" >&2
+            _iv_escape "$original_path"; _np_raw="$REPLY"; _iv_escape "$PROJECT_PATH"
+            echo "🔧 Normalized path: $_np_raw → $REPLY" >&2
         fi
-        
+
         # Export the normalized path
         export PROJECT_PATH
     fi
 
 
     # Info-only flags bypass build validation (they exit before any build runs)
-    if [[ "$LIST_FLAVORS" == "true" || "$SHOW_STATUS" == "true" || "$LIST_IMAGES" == "true" || "$SHOW_HELP" == "true" || "$LIST_AGENTS" == "true" || "$LIST_SKILLS" == "true" || "$WORKSPACE_INIT" == "true" || "$WORKSPACE_EDIT" == "true" ]]; then
+    if [[ "$LIST_FLAVORS" == "true" || "$SHOW_STATUS" == "true" || "$LIST_IMAGES" == "true" || "$SHOW_HELP" == "true" || "$LIST_AGENTS" == "true" || "$LIST_SKILLS" == "true" ]]; then
         return 0
     fi
 

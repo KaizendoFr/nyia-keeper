@@ -6,6 +6,13 @@
 # Resolves agent persona paths and lists available agents per assistant
 # 4-scope precedence: project > shared > team > global
 
+# Plan 415: a file name below the project (box-writable) reaches the terminal only through
+# nyia_show_config_text. Lib missing -> the fixed marker, never the raw name.
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
+
 # Get assistant-specific agent directories (project-local, project-shared, team, and global)
 # Returns four paths (one per line): project, shared, team, global
 # Team line is empty if team_dir is not provided
@@ -134,7 +141,7 @@ list_agents() {
             for agent_file in "${project_agents[@]}"; do
                 local name
                 name=$(basename "$agent_file" | sed 's/\.[^.]*$//')
-                printf "    %-20s %s\n" "$name" "($(basename "$agent_file"))"
+                printf "    %-20s %s\n" "$(nyia_show_config_text "$name")" "($(nyia_show_config_text "$(basename "$agent_file")"))"
             done
             echo ""
             found_any=true
@@ -154,7 +161,7 @@ list_agents() {
             for agent_file in "${shared_agents[@]}"; do
                 local name
                 name=$(basename "$agent_file" | sed 's/\.[^.]*$//')
-                printf "    %-20s %s\n" "$name" "($(basename "$agent_file"))"
+                printf "    %-20s %s\n" "$(nyia_show_config_text "$name")" "($(nyia_show_config_text "$(basename "$agent_file")"))"
             done
             echo ""
             found_any=true
@@ -174,7 +181,7 @@ list_agents() {
             for agent_file in "${team_agents[@]}"; do
                 local name
                 name=$(basename "$agent_file" | sed 's/\.[^.]*$//')
-                printf "    %-20s %s\n" "$name" "($(basename "$agent_file"))"
+                printf "    %-20s %s\n" "$(nyia_show_config_text "$name")" "($(nyia_show_config_text "$(basename "$agent_file")"))"
             done
             echo ""
             found_any=true
@@ -194,7 +201,7 @@ list_agents() {
             for agent_file in "${global_agents[@]}"; do
                 local name
                 name=$(basename "$agent_file" | sed 's/\.[^.]*$//')
-                printf "    %-20s %s\n" "$name" "($(basename "$agent_file"))"
+                printf "    %-20s %s\n" "$(nyia_show_config_text "$name")" "($(nyia_show_config_text "$(basename "$agent_file")"))"
             done
             echo ""
             found_any=true

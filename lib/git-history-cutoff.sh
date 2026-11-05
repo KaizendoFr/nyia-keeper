@@ -16,15 +16,20 @@ if [[ -n "${_NYIA_GIT_HISTORY_CUTOFF_LOADED:-}" ]]; then
 fi
 _NYIA_GIT_HISTORY_CUTOFF_LOADED=1
 
-# build_protected_shallow_git <repo_path> <cutoff> <dest_dir>
+# build_protected_shallow_git <repo_path> <cutoff> <dest_dir> [tag_sha]
 # Builds an object-isolated shallow clone of <repo_path>'s current branch since
 # <cutoff> (date YYYY-MM-DD or tag) into <dest_dir>. FAIL-CLOSED: returns non-zero
 # and removes <dest_dir> on any error or failed isolation check — callers MUST NOT
 # fall back to the full `.git`.
+# [tag_sha] (Plan 388): the commit the tag named when the launch checked (and the host approved) it. A
+# container can move a tag, and `--shallow-exclude` takes a ref name only (git refuses a sha: "ambiguous
+# deepen-not"), so the clone is then verified to hold no commit that <tag_sha> reaches; a tag moved in
+# between fails the launch instead of exposing more history.
 build_protected_shallow_git() {
     local repo_path="$1"
     local cutoff="$2"
     local dest="$3"
+    local tag_sha="${4:-}"
 
     if [[ -z "$repo_path" || -z "$cutoff" || -z "$dest" ]]; then
         echo "build_protected_shallow_git: repo_path, cutoff and dest are required" >&2
@@ -42,8 +47,14 @@ build_protected_shallow_git() {
         return 1
     }
 
-    # Date -> --shallow-since; anything else (a tag/ref) -> --shallow-exclude.
+    # Date -> --shallow-since; anything else (a tag/ref) -> --shallow-exclude. Plan 388 review MF1: git
+    # misreads an out-of-range date (9999-12-31, 2999-99-99) and keeps the WHOLE history: refuse it.
     local shallow_arg
+    if [[ "$cutoff" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
+        && ! _ghc_valid_date "$cutoff"; then
+        echo "build_protected_shallow_git: '$cutoff' is not a date between 1970 and 2099; refusing" >&2
+        return 1
+    fi
     if [[ "$cutoff" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
         shallow_arg="--shallow-since=$cutoff"
     else
@@ -62,9 +73,29 @@ build_protected_shallow_git() {
     local tmp rc=0
     tmp="$(mktemp -d)" || { echo "build_protected_shallow_git: no temp dir" >&2; return 1; }
     _ghc_clone_isolated "$abs_repo" "$shallow_arg" "$branch" "$tmp/clone" \
+        && { [[ -z "$tag_sha" ]] || _ghc_verify_tag_commit "$abs_repo" "$branch" "$tag_sha" "$tmp/clone"; } \
         && _ghc_place_shallow "$tmp" "$dest" || rc=1
     rm -rf -- "$tmp"
     return "$rc"
+}
+
+# _ghc_valid_date <v> — a calendar-shaped date git reads correctly (LC_ALL=C: byte classes).
+_ghc_valid_date() {
+    local -x LC_ALL=C
+    [[ "$1" =~ ^(19[7-9][0-9]|20[0-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]]
+}
+
+# _ghc_verify_tag_commit <repo> <branch> <sha> <clone> — 0 when every commit of the clone is one that
+# <sha> does not reach (what --shallow-exclude=<sha> would give). 1 = the tag moved since it was checked.
+_ghc_verify_tag_commit() {
+    local -x LC_ALL=C
+    local want got extra
+    want="$(nyia_host_git "$1" rev-list "$2" "^$3" -- 2>/dev/null)" || { echo "build_protected_shallow_git: cannot list the history after $3" >&2; return 1; }
+    got="$(nyia_host_git "$4" rev-list HEAD -- 2>/dev/null)" || { echo "build_protected_shallow_git: cannot list the shallow history" >&2; return 1; }
+    extra="$(comm -23 <(printf '%s\n' "$got" | sort) <(printf '%s\n' "$want" | sort))"
+    [[ -z "$extra" ]] && return 0
+    echo "build_protected_shallow_git: the cutoff tag no longer names commit $3 (it moved during the launch); refusing" >&2
+    return 1
 }
 
 # _ghc_need_safe_writer — the no-follow writers (lib/exclusions-cache-utils.sh, a sibling in
@@ -158,7 +189,7 @@ _ghc_copy_index_safely() {
     return 0
 }
 
-# prepare_git_history_cutoff_mount <project_path> <container_path> <cutoff> <dest>
+# prepare_git_history_cutoff_mount <project_path> <container_path> <cutoff> <dest> [tag_sha]
 # When <cutoff> is set, builds the protected shallow at <dest>, copies the real
 # index (so uncommitted changes show), and prints the docker volume SPEC to layer
 # the shallow `.git` over the container's `<container_path>/.git`. The caller does:
@@ -170,10 +201,11 @@ prepare_git_history_cutoff_mount() {
     local container_path="$2"
     local cutoff="$3"
     local dest="$4"
+    local tag_sha="${5:-}"   # Plan 388: the commit a tag cutoff was checked at
 
     [[ -z "$cutoff" ]] && return 0  # feature off — full history, today's behavior
 
-    if ! build_protected_shallow_git "$project_path" "$cutoff" "$dest"; then
+    if ! build_protected_shallow_git "$project_path" "$cutoff" "$dest" "$tag_sha"; then
         return 1  # fail-closed: caller must refuse to launch with the full .git
     fi
 

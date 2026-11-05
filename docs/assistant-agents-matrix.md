@@ -102,8 +102,8 @@ If the persona you select from `~/.vibe/agents/` has `[prompt]` and no `instruct
 **Agent paths:**
 - Global: `~/.vibe/agents/*.toml` (mounted from host config)
 - Config: the global `~/.vibe/config.toml`. Since Plan 393 Nyia gives vibe a session `VIBE_HOME` in the
-  container (links to the global entries, trust/history/worktrees in Nyia's per-project data dir, logs in
-  `.nyiakeeper/vibe/logs`); a `/config` change is copied back to the global file at exit when nobody else
+  container (links to the global entries; trust, history, worktrees and logs in the project's own folder,
+  `/data/vibe`, Plan 418; old logs stay in `.nyiakeeper/vibe/logs` and can be deleted by hand); a `/config` change is copied back to the global file at exit when nobody else
   changed it meanwhile (else a `config.toml.conflict-<time>-<pid>` copy). The copy-back cannot tell who made
   a change: an edit the agent makes during the session (through `/config` or by rewriting `config.toml` or
   `.env`) reaches the global vibe dir too, as it did when these files were linked there directly.

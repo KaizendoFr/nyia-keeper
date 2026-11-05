@@ -7,6 +7,13 @@
 # 4-scope precedence: project > shared > team > global
 # Scans raw source directories (not post-propagation targets)
 
+# Plan 415: a file name below the project (box-writable) reaches the terminal only through
+# nyia_show_config_text. Lib missing -> the fixed marker, never the raw name.
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
+
 # Get skill source directories for an assistant
 # Returns 4 paths (one per line): project, shared, team, global
 # Team line is empty if team_dir is not provided
@@ -130,7 +137,7 @@ list_skills() {
         if [[ ${#scope_skills[@]} -gt 0 ]]; then
             echo "  $scope_label ($scope_dir/):"
             for skill_name in "${scope_skills[@]}"; do
-                printf "    %-20s %s\n" "$skill_name" "(SKILL.md)"
+                printf "    %-20s %s\n" "$(nyia_show_config_text "$skill_name")" "(SKILL.md)"
                 seen_skills="$seen_skills $skill_name"
             done
             echo ""

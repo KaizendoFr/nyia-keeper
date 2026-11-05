@@ -948,6 +948,10 @@ sanitize_project_slug() {
         return 1
     fi
 
+    # [a-z] also matches accented letters under a UTF-8 collating locale, and Docker
+    # image names are ASCII only: force C for the sed and =~ classes below.
+    local -x LC_ALL=C
+
     local slug
     slug=$(basename "$path")
 
@@ -959,7 +963,9 @@ sanitize_project_slug() {
     # goes from "proj-after" to "projafter" — which orphans any custom image already
     # built under the old name. Mapping is byte-identical for every control char
     # except LF, and makes LF behave like its siblings.
-    slug=$(printf '%s' "$slug" | tr '\000-\037\177' '[-*]')
+    # A bare '-' relies on tr padding SET2 with its last char. The '[-*]' form is a
+    # GNU extension: uutils coreutils (Ubuntu's default tr) rejects it.
+    slug=$(printf '%s' "$slug" | tr '\000-\037\177' '-')
 
     # Lowercase
     slug=$(echo "$slug" | tr '[:upper:]' '[:lower:]')
@@ -1166,13 +1172,13 @@ resolve_custom_base_image() {
 # docker reference characters only, starting alphanumeric (never an option-like "-x").
 # LC_ALL=C: under a UTF-8 collating locale [a-z] also matches accented letters.
 _is_valid_custom_base_ref() {
-    local LC_ALL=C
+    local -x LC_ALL=C
     [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$ ]]
 }
 
 # _is_valid_image_id <id> — exactly what `docker image inspect --format '{{.Id}}'` prints.
 _is_valid_image_id() {
-    local LC_ALL=C
+    local -x LC_ALL=C
     [[ "${1:-}" =~ ^sha256:[0-9a-f]{64}$ ]]
 }
 

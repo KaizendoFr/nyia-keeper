@@ -411,13 +411,13 @@ exclusions_test() {
             if [[ "${VOLUME_ARGS[$i]}" == "-v" ]]; then
                 local mount_arg="${VOLUME_ARGS[$((i+1))]}"
                 if [[ "$mount_arg" == *"/nyia-excluded-"* ]]; then
-                    echo "  -v $mount_arg  # 🔒 EXCLUDED"
+                    echo "  -v $(nyia_show_config_text "$mount_arg")  # 🔒 EXCLUDED"
                 else
-                    echo "  -v $mount_arg"
+                    echo "  -v $(nyia_show_config_text "$mount_arg")"
                 fi
                 i=$((i + 2))
             else
-                echo "  ${VOLUME_ARGS[$i]}"
+                echo "  $(nyia_show_config_text "${VOLUME_ARGS[$i]}")"
                 i=$((i + 1))
             fi
         done
@@ -450,18 +450,18 @@ exclusions_test() {
                 if [[ "${VOLUME_ARGS[$i]}" == "-v" ]]; then
                     local mount_arg="${VOLUME_ARGS[$((i+1))]}"
                     if [[ "$mount_arg" == *"/nyia-excluded-"* ]]; then
-                        echo "  -v $mount_arg  # 🔒 EXCLUDED"
+                        echo "  -v $(nyia_show_config_text "$mount_arg")  # 🔒 EXCLUDED"
                     elif [[ "$mount_arg" == *"tmpfs"* ]] || [[ "${VOLUME_ARGS[$i]}" == "--tmpfs" ]]; then
-                        echo "  -v $mount_arg  # tmpfs"
+                        echo "  -v $(nyia_show_config_text "$mount_arg")  # tmpfs"
                     else
-                        echo "  -v $mount_arg"
+                        echo "  -v $(nyia_show_config_text "$mount_arg")"
                     fi
                     i=$((i + 2))
                 elif [[ "${VOLUME_ARGS[$i]}" == "--tmpfs" ]]; then
-                    echo "  --tmpfs ${VOLUME_ARGS[$((i+1))]}"
+                    echo "  --tmpfs $(nyia_show_config_text "${VOLUME_ARGS[$((i+1))]}")"
                     i=$((i + 2))
                 else
-                    echo "  ${VOLUME_ARGS[$i]}"
+                    echo "  $(nyia_show_config_text "${VOLUME_ARGS[$i]}")"
                     i=$((i + 1))
                 fi
             done
@@ -1127,6 +1127,11 @@ _generate_lockdown_config() {
         print_error "Cannot write $exclusions_file safely"
         return 1
     }
+    # Plan 388: the user's own host command wrote these bytes (its `!` lines included): approved on this host.
+    if declare -f nyia_pt_record_exclusions >/dev/null 2>&1; then
+        nyia_pt_record_exclusions "$project_path" "$config" \
+            || print_warning "The new exclusions.conf is not recorded as approved: the next launch asks about its '!' lines"
+    fi
 
     # Print summary
     local total_excluded=$(( ${#_LOCKDOWN_DIRS[@]} + ${#_LOCKDOWN_FILES[@]} ))
@@ -1264,7 +1269,7 @@ Examples:
   # Specify project path:
   nyia exclusions list ~/project
   nyia exclusions lockdown ~/project
-  nyia --path ~/project exclusions status
+  nyia --path ~/code/my-project exclusions status
 
   # Workspace mode (auto-detected from workspace.conf):
   nyia exclusions list              # Shows root + per-repo sections

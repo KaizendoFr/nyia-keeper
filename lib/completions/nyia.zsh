@@ -18,6 +18,8 @@ _nyia() {
     commands=(
         'config:Configuration management (list, dump, view, get)'
         'exclusions:Manage mount exclusions for security'
+        'workspace:Multi-repository workspace of this project (init, edit, status)'
+        'protected-config:Config files of an assistant that are read-only in sessions'
         'mesh:Cross-assistant review mesh (post, status, log)'
         'profile:Manage per-assistant auth profiles'
         'git-history:Manage the git-history cutoff'
@@ -26,6 +28,8 @@ _nyia() {
         'update:Update management (status, list, check, install)'
         'list:List all available assistants'
         'status:Show global Nyia Keeper status'
+        'ps:List Nyia running containers'
+        'restart:Restart a plan sentinel container'
         'clean:Clean up old development images'
         'completions:Generate shell auto-completion scripts (bash, zsh)'
         'rollback:Rollback to previous version'
@@ -107,6 +111,20 @@ _nyia() {
                         compadd -- --force --workspace
                         ;;
                 esac
+            fi
+            ;;
+        workspace)
+            # Plan 407: this project's workspace (init, edit, status).
+            if (( CURRENT == 3 )); then
+                local -a ws_cmds=(
+                    'init:Write the workspace.conf template'
+                    'edit:Edit, validate and approve workspace.conf'
+                    'status:Show mode, repositories and approval'
+                    'help:Show workspace help'
+                )
+                _describe 'workspace command' ws_cmds
+            elif (( CURRENT >= 4 )) && [[ "${words[CURRENT-1]}" != "--path" && "${words[3]}" != "help" ]]; then
+                compadd -- --path
             fi
             ;;
         profile)
@@ -213,8 +231,6 @@ _nyia_assistant() {
         '--skip-checks:Skip automatic requirements checking'
         '--rag:Enable RAG codebase search'
         '--rag-verbose:Enable verbose debug logging for RAG'
-        '--workspace-init:Create workspace.conf template'
-        '--workspace-edit:Edit workspace.conf and record your approval'
         '--build-custom-image:Build custom Docker image with overlays'
         '--egress:Build/use the egress-filtered image variant'
         '--no-cache:Force Docker rebuild without cache'

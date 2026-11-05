@@ -66,6 +66,7 @@ nav:
       - Mount Exclusions: MOUNT_EXCLUSIONS.md
       - Flavors & Overlays: USER_GUIDE_FLAVORS_OVERLAYS.md
       - Git History Cutoff: GIT_HISTORY_CUTOFF.md
+      - Autoreview (Nyia Mesh): MESH.md
       - Network Egress:
           - Overview: NETWORK_EGRESS.md
           - Test Sidecar Access: SIDECAR_ACCESS.md
@@ -89,5 +90,4 @@ exclude_docs: |
   RELEASE_OPS.md
   IMAGE_NAMING.md
   flavor-system.md
-  MESH.md
   requirements.txt

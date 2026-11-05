@@ -157,7 +157,22 @@ This shows:
 - No secrets or credentials should be placed in the team directory.
 - **Propagation is guarded** (see the [Security model](THREAT_MODEL.md)): a shared skill/agent/prompt that
   is a symlink, contains a nested symlink, or uses a traversal path is refused — it cannot be used to read
-  files from your host. This is a structural guard, not content review.
+  files from your host. This is a structural guard, not content review. The check is repeated at the copy:
+  each file is read from the team directory without following a link, so an item swapped for a link after
+  the check (for example by a session, when the team directory sits inside a project you opened in a box)
+  is refused too. The team directory's own path, as set in your global `nyia.conf`, is trusted.
+- **Links: what Nyia copies at launch** (Plan 405). This applies to user, team and built-in skills and agents.
+
+  | Item | Result |
+  |---|---|
+  | Your own skill folder is a link (`~/.config/nyiakeeper/skills/<name>` → elsewhere) | Followed: the skill is copied |
+  | Your own agent file is a link | Followed: the agent is copied |
+  | A link **inside** your own skill folder | Skipped: not copied, no warning |
+  | A team skill, agent or prompt that is a link, contains a link, or uses `..` | Refused |
+  | A team file swapped for a link after the check | Refused |
+  | The target in the assistant's config dir is a link (planted by a session) | Refused: one `Not propagating ...` warning, the launch continues |
+  | Anything outside the assistant's config dir | Never written or deleted |
+
 - **Content is a trust decision.** The guard above stops the *mechanism* being abused; it does not judge
   whether a shared prompt's *text* is safe. Treat a shared source like any shared repo you'd point an AI
   tool at. On-device content review is planned next.
@@ -267,6 +282,8 @@ mkdir -p /path/to/team-shared/skills
 2. Check that skills have a `SKILL.md` file in their subdirectory
 3. Check that agent files use the correct format for your assistant
 4. Check precedence: a project-local resource with the same name takes priority
+5. Look for `Not propagating ...` at launch: the target in the assistant's config dir is a link (a session
+   can plant one). Remove it as the message says (`rm -- <path>`) and relaunch.
 
 ## Testing team sharing (helper script)
 

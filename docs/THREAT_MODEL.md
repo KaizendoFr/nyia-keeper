@@ -21,6 +21,15 @@ layer on top. See [How Nyia compares](COMPARISON.md).
 - **Your branches.** Work runs on a work branch; protected branches are guarded
   ([Branch Management](BRANCH_MANAGEMENT.md)).
 
+- **Your provider keys, one box at a time.** A Claude box receives Anthropic credentials only, a Vibe box
+  Mistral only, a Codex box OpenAI only; OpenCode receives all of them. Other allow-listed `creds/env` names
+  reach every box. A session that runs hostile code can take only the keys it was given
+  ([Configuration](CONFIGURATION.md#provider-keys-each-box-gets-its-own-plan-342)).
+  - `creds/env` is read without following links. A container that plants `creds/env` (or `private/`) as a link
+    to a host file gets a warning at the next launch, not the file's content.
+  - The launcher does not export `creds/env` values, so host programs it starts do not inherit them.
+  - Limit: the assistant config directory is shared by all your projects, so its stored logins are too.
+
 - **What the next session mounts.** `workspace.conf` is read-only in the container, and a new or changed
   conf needs your confirmation with its real paths shown ([Workspace](WORKSPACE.md)). The bind protects the
   mounted file. A conf recreated after an ancestor directory rename, or shipped by a clone, is caught by the
@@ -43,12 +52,38 @@ layer on top. See [How Nyia compares](COMPARISON.md).
 
 ## The edges (know these)
 
+- **Project settings cannot weaken the next session without you (Plan 388).** A session can write its
+  project's files. A project value that gives the next session more (command mode `full`, egress `off`,
+  an allowlist entry, an older history cutoff, a `!` line or removed line in `exclusions.conf`, the
+  project overlay) is used only after you approved it in a terminal; the approval is a record on the
+  host, over the file's exact bytes. Otherwise the host value applies, with one notice. Limits: a value
+  you approve is then trusted until the file changes; a workspace member's own `nyia.conf` is only
+  checked, never asked about (open the member as a project to approve it).
+
 - **Exclusion ≠ history redaction.** A secret already committed is recoverable from git history
   unless you enable [Git History Cutoff](GIT_HISTORY_CUTOFF.md).
 - **Network is a separate, opt-in axis.** By default the container has ordinary network access; it can
   exfiltrate what's in the box and reach your LAN, host services, and cloud metadata. Turn on
   [restrict-local](NETWORK_EGRESS.md) (Linux) when that matters — but note it closes the **LAN/host**
   half only: public web egress stays open, so it does not stop exfiltration.
+- **One assistant config dir is shared by every project.** `~/.config/nyiakeeper/<assistant>/` (or
+  `profiles/<p>/<assistant>/`) is mounted read-write in every session of every project: login data,
+  conversation history and the CLI's own state are shared. Since Plan 389 the files and dirs the CLI
+  runs or reads as instructions at start (hooks, `settings.json`, `CLAUDE.md`, `AGENTS.md`, skills,
+  agents, plugins, MCP-bearing configs: the list is in [CONFIGURATION.md](CONFIGURATION.md#protected-assistant-config))
+  are read-only in sessions, at every path the dir is mounted at; you edit them on the host. Limits:
+  - Still writable by sessions (open owner decision, OWNER-6): files that mix login/state with
+    executing settings: Claude `.claude.json` (its `mcpServers` run commands), Codex `config.toml`,
+    Vibe `config.toml` and `.env`, OpenCode `config.json`. A session of one project can still add an MCP
+    command there that another project's session starts.
+  - CLI-written state that is sent as instructions: Claude's auto memory
+    (`projects/<path>/memory/`) and Codex's `memories_1.sqlite` (open, OWNER-7).
+  - The list was measured on claude 2.1.316, codex-cli 0.166.0, opencode 1.19.5, vibe 3.0.4. Another
+    version launches with the known paths protected and one warning; a new path of that version is
+    writable until Nyia's list is updated (the config-surface check of the E2E run, `tests/e2e/run-all.sh`,
+    fails when it sees one; it is not part of `nyia --build`).
+  - The shell snapshots and session env files a running CLI sources (Claude `shell-snapshots/`,
+    `session-env/`; Codex `shell_snapshots/`) are fresh for each launch, never shared.
 - **Exclusions are patterns, not magic.** They can't know a custom-named secret is sensitive — you
   extend the list.
 - **The assistant's own project config is repository content.** OpenCode reads `opencode.json` from
@@ -69,6 +104,13 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   editor and your prompt do not, so the box must not be able to change what they run:
   - `.git/config`, `.git/hooks` and `.git/commondir` are read-only in the container, and `.git` cannot be
     renamed. Example: `git config core.fsmonitor /tmp/x` fails in the box.
+  - When `.git/commondir` is absent, the launch writes it with `./` (meaning: this `.git`), so the box cannot
+    plant one. The file stays after the session. Git and nix (libgit2) both open the repository with it.
+    - beta.17 wrote `.`, which nix cannot open (`libgit2 error code = 6`). The next launch replaces
+      it with `./` when the file is exactly `.` plus one newline, a regular file, and has one name (no hard
+      link). The replacement is a new file renamed over the old one. If it fails, the launch warns and goes on.
+    - `.` without a newline is accepted but not converted: nix still fails on it. Nyia never wrote that form.
+    - Any other value is reported at launch, and Nyia's own git and `hide_footprint` skip that repository.
   - What git does in the container, measured:
     - Work, rc=0: `commit`, `checkout -b`, `push origin HEAD`, `fetch`, `pull --ff-only`, `tag`, `stash`,
       `rebase`, `gc`, `worktree add`, `worktree remove`, `git init` in a subfolder.
@@ -110,6 +152,52 @@ layer on top. See [How Nyia compares](COMPARISON.md).
     - A nested repository the index does not name is not checked. The root's `git status` does not enter it,
       but git run inside it obeys it. Example: `sub/.git/config`, with a host editor open on `sub/`. `git init`
       in a project with no `.git` is the same until the next launch shows it.
+
+- **Agents and skills copied into the assistant's config dir.** At each launch Nyia copies your agents and
+  skills (`~/.config/nyiakeeper/agents`, `skills`) and the team's into `~/.config/nyiakeeper/<assistant>/`,
+  which the box can write. The box cannot make that copy write anywhere else:
+  - A link at `agents/`, `skills/` or one item there is refused and left alone; nothing is written through
+    it. The warning: `Not propagating <what>: <path> is a link or not a real directory/file inside the
+    assistant's config dir`. The fix: `rm -- <path>` (it removes the link, not what it points to), then
+    relaunch.
+  - Every write, delete and rename acts from inside the checked directory and never follows a link, at any
+    level. A link swapped in during the copy is at worst removed as an entry; what it points to is not
+    touched.
+  - A skill is copied into a new directory inside `skills/`, checked, then renamed into place: all or nothing.
+  - Limit: a directory the box renames while the launcher is inside it still receives the file. That stays
+    in the config dir (a rename cannot leave the mount).
+  - A sub-directory of a skill is created from inside its checked parent, so a directory swapped for a link
+    between two levels cannot place it elsewhere.
+  - The team directory may sit inside a project the box can write. Each team file is read from the team
+    directory without following a link below it (and never by opening a FIFO), so an item swapped for a
+    link after the check is refused, not read. The team directory's own path is trusted.
+  - Your own sources (`~/.config/nyiakeeper/agents`, `skills`) are host files the box cannot reach; a linked
+    skill or agent there is followed, as before.
+
+- **Daily backup of the assistant's config dir** (Plan 411). The first launch of a day copies the config
+  dir's top-level files (`.credentials.json` included) into `~/.config/nyiakeeper/<assistant>/.backups/<date>/`
+  and keeps the newest 7. The box can write `.backups`. The backup cannot write, read or delete anywhere else:
+
+  | Planted by the box | Result |
+  |--------------------|--------|
+  | `.backups` = a link or a file | no backup; warning `Config backup skipped: <path> is a link or not a real directory`; fix `rm -- <path>` |
+  | `.backups/<date>` = a link or a file | no backup today; same warning; the link is not followed |
+  | a dated link or file inside `.backups` | never pruned, never followed |
+  | a top-level link, FIFO or dir | not part of the backup |
+  | a top-level file swapped for a link or FIFO during the copy | the backup of that day is dropped (retried next launch) |
+
+  - The copy is built in a stage dir inside `.backups`, checked, then renamed to `<date>`: all or nothing.
+  - Backups are `0700` dirs and `0600` files.
+  - One backup at a time per config dir: a kernel lock in Nyia's host run dir (outside the box). It has no
+    timeout break; a crashed launch releases it.
+  - Limit: an empty `<date>` dir that appears just before the rename is replaced by the backup (inside the
+    config dir). The backups stay readable by the box, like `.credentials.json` itself.
+  - Limit: backups protect against corruption, not against a box. A box can still suppress or delete
+    backups inside the auth dir: an empty `<date>` dir present before the launch counts as done, and it
+    can delete `.backups` itself. Do not count on them as a restore point after a hostile session.
+    Dirs dated after today are ignored by the prune (never counted, never deleted).
+  - The lock is refused when it is a link or not a regular file (warning, no backup), and it is placed
+    outside the mounted project (a project at `$HOME` included).
 
 - **Consolidated workspace members ([Workspace](WORKSPACE.md)).** Their Nyia files and AI files are hidden from the session, and a planted symlink at one of those paths refuses the launch.
   - The session can delete an rw member's `.nyiakeeper-workspace-member`. A direct launch then works and creates `.nyiakeeper/` in the member. Example: `ls -a` in the member shows it.

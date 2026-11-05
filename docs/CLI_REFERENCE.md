@@ -68,6 +68,19 @@ Every plural command/flag also accepts a singular form, and the common flags hav
 `-l` alone is reserved as the list-prefix; parsing is literal token-matching (no `getopts` bundling), so
 `-li` is a single token, never `-l -i`.
 
+### The rule: `nyia <noun> <verb>` or `nyia-<assistant> --flag`
+
+Where a new command goes (Plan 407):
+
+1. It acts on the project or the host, the same whatever assistant runs → `nyia <noun> <verb>`
+   (`nyia workspace edit`, `nyia exclusions list`, `nyia profile create`).
+2. It depends on the assistant, its image or its auth → `nyia-<assistant> --flag` (`--login`, `--flavor`).
+3. It changes one launch → `nyia-<assistant> --flag`, even if the setting lives in the project
+   (`--hide`, `--command-mode`, `--profile`).
+4. A second form exists only as an alias that calls the same function. Help, docs and completions show
+   the canonical form only. Moving a command during the beta: the old form is removed at once and
+   fails with an error that names the new form (no deprecation period until 1.0).
+
 ## Flag Categories
 
 ### Branch Management
@@ -128,6 +141,10 @@ Choose which Docker image to run.
 | `--list-flavors` | List all available flavors |
 
 **Precedence**: `--image` > `--flavor` > default
+
+`--image` never changes the plan sentinel that `--reviewer` starts: it is pulled as
+`ghcr.io/kaizendofr/nyiakeeper-sentinel:v<your version>` (~2.3 GB, once, amd64 with AVX2), or set
+`NYIA_SENTINEL_IMAGE=<image>` to use another local image (never pulled). See [MESH.md](MESH.md).
 
 **Available flavors**:
 - `python` - pytest, black, mypy, ruff, isort, ipython
@@ -458,6 +475,45 @@ Multiple accounts per assistant, and optional per-profile content. See
 | `nyia profile create <name> --persona [--from tech\|non-tech\|empty]` | Create an isolated persona with its own content, seeded once |
 | `nyia config global auth_profile=<name>` | Make a profile the default for every command (global scope only) |
 
+### Workspaces (`nyia workspace`)
+
+Multi-repository mode for this project, the same for every assistant. A launch detects the workspace on
+its own. See [Workspace Mode](WORKSPACE.md) for the conf format and the approval rules.
+
+| Command | Description |
+|---------|-------------|
+| `nyia workspace init [--path <dir>]` | Write the `workspace.conf` template (refuses a conf with settings) |
+| `nyia workspace edit [--path <dir>]` | Edit in your editor, validate, record your approval (needs a terminal) |
+| `nyia workspace status [--path <dir>]` | Show mode, repositories (`ro`/`rw`), `consolidated` and approval. Read-only |
+| `nyia workspace help` | Show the help |
+
+`nyia --path <dir> workspace <command>` works too; two different `--path` values are refused.
+
+### Containers (`nyia ps` / `nyia restart`)
+
+Nyia's running containers, on the host. Not a Docker CLI: for logs, use `docker logs <ID>`.
+
+| Command | Description |
+|---------|-------------|
+| `nyia ps` | List Nyia's running containers: ID, name, role, assistant, Docker state, health, uptime, image, project |
+| `nyia restart <name\|ID>` | Restart a plan sentinel (role `sentinel-watch`). Every other role is refused |
+
+- **Which containers.** Those labelled `org.nyia.owner=nyia-keeper`, plus those whose name starts with
+  `nyiakeeper-`. A name match without the labels shows the role `unlabelled` (an older Nyia, or not Nyia).
+- **Role.** `session`, `shell`, `login`, `reviewer`, `sentinel-watch`, `sentinel-gate`, `helper`, `unlabelled`,
+  or `?` for an unknown label value.
+- **Health.** Reviewer: `up`, `gone` (the worker exited), `unknown` (no fresh status, or it cannot be read
+  safely), `ambiguous` (several peers of one project and reviewer). Sentinel: the Docker state, for example
+  `docker:running`; it does not tell whether the model is alive. Other roles: `-`.
+- **Uptime.** Time since the container's latest start.
+- **Restart.** Only the plan sentinel survives a restart. A session or shell would lose its terminal, a
+  reviewer its signing key ("restart the session to get the reviewer back"), the plan gate its pipes.
+  The target must carry `org.nyia.owner=nyia-keeper` and `org.nyia.role=sentinel-watch` and run the sentinel
+  image this host launches, and be running (an exited sentinel is left from an ended session); it is
+  restarted by its full ID. Exit 1: nothing restarted. Exit 2: the
+  `docker restart` itself failed and the outcome is unknown (check with `nyia ps`).
+- Values from Docker (names, labels, images) are printed escaped.
+
 ### Plan tracking (`nyia plans` / `nyia todo`) {#plan-tracking}
 
 Nyia keeps execution plans and a generated todo inventory under `.nyiakeeper/plans/`; the built-in
@@ -618,8 +674,14 @@ nyia-claude --rag --rag-verbose
 
 ```bash
 # Work on project in different directory
-nyia-claude --path /path/to/other/project
+nyia-claude --path ~/code/my-project
+nyia --path ~/code/my-project exclusions status
+nyia workspace status --path ~/code/my-project
 ```
+
+`--path` takes any host directory: absolute or relative, a symlink, a name with `..`. Nyia uses its
+real (canonical) path. It refuses a value that starts with `-`, holds a control character, or is not an
+existing directory you can read. Your home directory and the Nyia home stay refused as projects.
 
 ---
 

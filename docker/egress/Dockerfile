@@ -45,8 +45,9 @@ RUN chmod 755 /usr/local/bin/egress-firewall-init.sh
 # string, which is spoofable — before granting NET_ADMIN. org.nyia.egress marks a genuine
 # hardened variant; the firewall-version lets the launch refuse a variant whose firewall
 # predates a security fix. Bump egress-firewall-version whenever the firewall logic changes.
+# 2 (Plan 388): the allowlist comes from the host (NYIA_EGRESS_ALLOWLIST), never from project files.
 LABEL org.nyia.egress="1"
-LABEL org.nyia.egress-firewall-version="1"
+LABEL org.nyia.egress-firewall-version="2"
 
 # Must start as root so the init can apply nft; it drops privileges before the session.
 USER root

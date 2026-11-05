@@ -46,6 +46,17 @@ readonly NYIA_EGRESS_MAX_LINE_LEN=200
 # Strict validation. Returns 0 if the entry is safe to compile, non-zero otherwise
 # (with a reason on stderr). Rejects: non tcp/udp; default routes; CIDR in host;
 # port 0/ranges/non-numeric/out-of-range.
+# egress_target_home <uid> [passwd file] — the HOME for the session after the init drops root. The image
+# runs as root (to apply nft), so HOME=/root would survive setpriv and the session dies at its first
+# mkdir under $HOME. The uid's absolute passwd home; /home/node (the image user) otherwise, and never
+# root's home.
+egress_target_home() {
+    local uid="$1" pw="${2:-/etc/passwd}" home=""
+    [[ "$uid" =~ ^[1-9][0-9]{0,9}$ ]] && home=$(awk -F: -v u="$uid" '$3 == u { print $6; exit }' "$pw" 2>/dev/null)
+    [[ "$home" == /* && "$home" != /root && "$home" != *$'\n'* ]] || home=/home/node
+    printf '%s\n' "$home"
+}
+
 _egress_validate_entry() {
     local proto="$1" host="$2" port="$3"
 
@@ -107,10 +118,69 @@ _nyia_egress_read_project_list() {
     [[ ! -L "$2" && -f "$2" ]] && cat -- "$2"
 }
 
+# _egress_show <text> — project text for a message: escaped on the host (Plan 410 nyia_show_config_text);
+# the egress image has no such lib, and its stderr is the container's own.
+_egress_show() {
+    if declare -f nyia_show_config_text >/dev/null 2>&1; then nyia_show_config_text "$1"; else printf '%s' "$1"; fi
+}
+
+# _egress_parse_list <text> <label> — validate one allowlist text and print the accepted "proto host port"
+# lines. Comments (#) and blanks are ignored. Non-zero (fail-closed) on any malformed/oversized input.
+_egress_parse_list() {
+    local text="$1" f count=0 line proto host port extra
+    f="$(_egress_show "$2")"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        # Strip comments and surrounding whitespace.
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+
+        if (( ${#line} > NYIA_EGRESS_MAX_LINE_LEN )); then
+            echo "egress: allowlist line too long in $f" >&2; return 1
+        fi
+        # Plan 388 review SF3: `read`, not `set -- $line` (no glob expansion of project text on the host).
+        proto="" host="" port="" extra=""
+        read -r proto host port extra <<< "$line"
+        if [[ -z "$port" || -n "$extra" ]]; then
+            echo "egress: malformed allowlist entry in $f: '$(_egress_show "$line")' (expected: proto host port)" >&2
+            return 1
+        fi
+        if ! _egress_validate_entry "$proto" "$host" "$port" 2>/dev/null; then
+            echo "egress: rejected entry in $f: '$(_egress_show "$line")'" >&2; return 1
+        fi
+        count=$((count + 1))
+        if (( count > NYIA_EGRESS_MAX_ENTRIES )); then
+            echo "egress: too many allowlist entries (max $NYIA_EGRESS_MAX_ENTRIES)" >&2; return 1
+        fi
+        printf '%s %s %s\n' "$proto" "$host" "$port"
+    done <<<"$text"
+    return 0
+}
+
+# load_egress_allowlist_host <list> — Plan 388: the ONLY allowlist the firewall init reads. The host
+# built it (global entries + the project entries approved on that host, lib/project-trust.sh) and passes
+# it as NYIA_EGRESS_ALLOWLIST: "proto:host:port" entries separated by commas. Validated again here.
+# The project files are never read in the container: a session could have written them.
+load_egress_allowlist_host() {
+    local text="" e rest
+    local -a entries=()
+    IFS=',' read -ra entries <<< "${1:-}"
+    for e in ${entries[@]+"${entries[@]}"}; do
+        [[ -n "$e" ]] || continue
+        [[ "$e" == *:*:* && "$e" != *:*:*:* ]] || { echo "egress: malformed host allowlist entry '$e'" >&2; return 1; }
+        rest="${e#*:}"
+        text+="${e%%:*} ${rest%%:*} ${rest#*:}"$'\n'
+    done
+    _egress_parse_list "$text" "the host allowlist"
+}
+
 # load_egress_allowlist <project_path>
 # Merge layered allowlists (global -> project -> project-private), validate each
 # entry, and print the accepted "proto host port" lines. Comments (#) and blanks are
 # ignored. Returns non-zero (fail-closed) on any malformed/oversized input.
+# Plan 388: no longer used by the firewall init (it reads load_egress_allowlist_host); kept for
+# `nyia` diagnostics of the raw files.
 load_egress_allowlist() {
     local project_path="${1:-}"
     local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
@@ -121,42 +191,17 @@ load_egress_allowlist() {
         "$project_path/.nyiakeeper/private/network-allow.conf"
     )
 
-    local count=0
-    local f line proto host port text
+    local f text all=""
     for f in "${files[@]}"; do
         [[ -n "$f" && -f "$f" ]] || continue
         # Plan 376 R2: a project-side list is container-writable, so it is read no-follow.
         if [[ "$f" == "$config_home/network-allow.conf" ]]; then text="$(cat -- "$f")"
         else text="$(_nyia_egress_read_project_list "$project_path" "$f")" || continue
         fi
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            # Strip comments and surrounding whitespace.
-            line="${line%%#*}"
-            line="${line#"${line%%[![:space:]]*}"}"
-            line="${line%"${line##*[![:space:]]}"}"
-            [[ -z "$line" ]] && continue
-
-            if (( ${#line} > NYIA_EGRESS_MAX_LINE_LEN )); then
-                echo "egress: allowlist line too long in $f" >&2; return 1
-            fi
-            # shellcheck disable=SC2086
-            set -- $line
-            if [[ $# -ne 3 ]]; then
-                echo "egress: malformed allowlist entry in $f: '$line' (expected: proto host port)" >&2
-                return 1
-            fi
-            proto="$1"; host="$2"; port="$3"
-            if ! _egress_validate_entry "$proto" "$host" "$port"; then
-                echo "egress: rejected entry in $f: '$line'" >&2; return 1
-            fi
-            count=$((count + 1))
-            if (( count > NYIA_EGRESS_MAX_ENTRIES )); then
-                echo "egress: too many allowlist entries (max $NYIA_EGRESS_MAX_ENTRIES)" >&2; return 1
-            fi
-            printf '%s %s %s\n' "$proto" "$host" "$port"
-        done <<<"$text"
+        _egress_parse_list "$text" "$f" >/dev/null || return 1
+        all+="$text"$'\n'
     done
-    return 0
+    _egress_parse_list "$all" "the allowlists"
 }
 
 # render_nft_ruleset <resolver_ips_csv> <host_gateway_or_empty> <rag_enabled:true|false>

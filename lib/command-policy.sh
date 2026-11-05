@@ -14,6 +14,30 @@ _NYIA_COMMAND_POLICY_LOADED=1
 # Plan 376: project-side confs are read through the P1 wrapper.
 declare -f nyia_safe_read_project_conf >/dev/null 2>&1 \
     || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
+# Plan 410: config keys/values reach the host terminal only through nyia_show_config_text. Lib missing ->
+# fail closed to the fixed marker (never the raw text).
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
+# Plan 388: a widening value from a project file needs the host's approval (lib/project-trust.sh). The
+# arrays are declared here too: parse_config_file indexes _NYIA_PT_TEXT by a path, which an undeclared
+# (indexed) array would evaluate as arithmetic.
+declare -gA _NYIA_PT_TEXT _NYIA_PT_STATE _NYIA_PT_AW _NYIA_PT_TAGSHA _NYIA_PT_NOTICED 2>/dev/null || true
+declare -f _project_value_allowed >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/project-trust.sh" 2>/dev/null || true
+# No trust library = no widening value from a project file is honoured (fail closed).
+declare -f _project_value_allowed >/dev/null 2>&1 || _project_value_allowed() {
+    case "$1" in
+        NYIA_COMMAND_MODE) [[ "$2" != full ]] ;;
+        NYIA_NETWORK_EGRESS_POLICY) [[ "$2" == restrict-local ]] ;;
+        NYIA_GIT_HISTORY_CUTOFF) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# _nyia_config_view_line <value> <source> — one `nyia config view` value, both parts escaped (Plan 410).
+_nyia_config_view_line() {
+    echo "$(nyia_show_config_text "$1") (source: $(nyia_show_config_text "$2"))"
+}
 
 # === USER-MANAGEABLE KEY ALLOWLIST ===
 # Only these keys are exposed via `nyia config` and accepted by the safe parser.
@@ -31,6 +55,8 @@ readonly NYIA_USER_CONFIG_KEYS=(
     "NYIA_AUTH_PROFILE"
     "NYIA_HIDE_FOOTPRINT"
     "NYIA_OUTPUT_EMOJI"
+    "NYIA_LANGUAGE"
+    "NYIA_DOCS_LANGUAGE"
 )
 
 # === VALID VALUES ===
@@ -55,6 +81,55 @@ readonly NYIA_DEFAULT_AUTH_PROFILE="default"
 # Plan 394: Unicode emojis in chat replies. ASCII emoticons are always allowed.
 readonly NYIA_VALID_OUTPUT_EMOJIS=("off" "on")
 readonly NYIA_DEFAULT_OUTPUT_EMOJI="off"
+# Plan 406: reply language and the language of Nyia's own project files. docs_language has no default:
+# unset, it follows the effective language. The value only SELECTS a row of this closed table; the prompt
+# gets the row's fixed English name, never the value (project config is untrusted, Plan 394 R6).
+readonly NYIA_DEFAULT_LANGUAGE="en"
+readonly NYIA_LANGUAGE_TABLE=(
+    "en|English" "fr|French" "de|German" "es|Spanish" "it|Italian" "pt|Portuguese"
+    "pt-BR|Brazilian Portuguese" "nl|Dutch" "pl|Polish" "sv|Swedish" "da|Danish" "nb|Norwegian"
+    "fi|Finnish" "cs|Czech" "sk|Slovak" "ro|Romanian" "hu|Hungarian" "el|Greek" "tr|Turkish"
+    "ru|Russian" "uk|Ukrainian" "ar|Arabic" "he|Hebrew" "hi|Hindi" "ja|Japanese" "ko|Korean"
+    "zh-Hans|Simplified Chinese" "zh-Hant|Traditional Chinese" "vi|Vietnamese" "id|Indonesian"
+    "th|Thai" "ca|Catalan"
+)
+
+# nyia_language_canonical <value> — print the table's canonical code for VALUE, or fail (rc 1, no output).
+# ASCII only, whatever the caller's locale: the character lists are spelled out (no ranges, which collate
+# under UTF-8 locales) and LC_ALL=C is forced for the regex and the fold. Order (R4): shape check on the
+# raw value, ASCII lower-casing, exact match against the lower-cased table codes, canonical spelling.
+nyia_language_canonical() {
+    local -x LC_ALL=C
+    local raw="${1-}" low code row
+    local letters='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' digits='0123456789'
+    local shape="^[${letters}]{2,3}(-[${letters}${digits}]{2,8})?\$"
+    (( ${#raw} <= 12 )) || return 1
+    [[ "$raw" =~ $shape ]] || return 1
+    low="$(printf '%s' "$raw" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')"
+    local -a codes=() lows=()
+    for row in "${NYIA_LANGUAGE_TABLE[@]}"; do codes+=("${row%%|*}"); done
+    mapfile -t lows < <(printf '%s\n' "${codes[@]}" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+    local i
+    for i in "${!codes[@]}"; do
+        if [[ "${lows[$i]}" == "$low" ]]; then
+            printf '%s\n' "${codes[$i]}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# nyia_language_name <canonical code> — print the table's English name for an EXACT canonical code.
+nyia_language_name() {
+    local code="${1-}" row
+    for row in "${NYIA_LANGUAGE_TABLE[@]}"; do
+        if [[ "${row%%|*}" == "$code" ]]; then
+            printf '%s\n' "${row#*|}"
+            return 0
+        fi
+    done
+    return 1
+}
 
 # === KEY NAME MAPPING ===
 # Maps user-friendly short names to internal variable names
@@ -74,6 +149,8 @@ _map_config_key_name() {
         auth_profile) echo "NYIA_AUTH_PROFILE" ;;
         hide_footprint) echo "NYIA_HIDE_FOOTPRINT" ;;
         output_emoji) echo "NYIA_OUTPUT_EMOJI" ;;
+        language) echo "NYIA_LANGUAGE" ;;
+        docs_language) echo "NYIA_DOCS_LANGUAGE" ;;
         NYIA_COMMAND_MODE)  echo "NYIA_COMMAND_MODE" ;;
         NYIA_RAG_MODEL)     echo "NYIA_RAG_MODEL" ;;
         NYIA_TEAM_DIR)      echo "NYIA_TEAM_DIR" ;;
@@ -86,6 +163,8 @@ _map_config_key_name() {
         NYIA_AUTH_PROFILE) echo "NYIA_AUTH_PROFILE" ;;
         NYIA_HIDE_FOOTPRINT) echo "NYIA_HIDE_FOOTPRINT" ;;
         NYIA_OUTPUT_EMOJI) echo "NYIA_OUTPUT_EMOJI" ;;
+        NYIA_LANGUAGE) echo "NYIA_LANGUAGE" ;;
+        NYIA_DOCS_LANGUAGE) echo "NYIA_DOCS_LANGUAGE" ;;
         *)             echo "" ;;
     esac
 }
@@ -124,19 +203,19 @@ validate_config_value() {
     # round-tripping. No registered key needs these characters.
     case "$value" in
         *'"'*|*'`'*|*'$'*|*'\'*)
-            echo "Error: value for '$key' contains unsupported characters (one of: \" \` \$ \\)." >&2
+            echo "Error: value for '$(nyia_show_config_text "$key")' contains unsupported characters (one of: \" \` \$ \\)." >&2
             return 1
             ;;
     esac
     if [[ "$value" == *$'\n'* ]]; then
-        echo "Error: value for '$key' must not contain newlines." >&2
+        echo "Error: value for '$(nyia_show_config_text "$key")' must not contain newlines." >&2
         return 1
     fi
 
     case "$mapped" in
         NYIA_COMMAND_MODE)
             if ! validate_command_mode "$value"; then
-                echo "Error: Invalid command mode '$value'. Valid values: safe, full" >&2
+                echo "Error: Invalid command mode '$(nyia_show_config_text "$value")'. Valid values: safe, full" >&2
                 return 1
             fi
             ;;
@@ -158,7 +237,7 @@ validate_config_value() {
             case "$value" in
                 true|false) ;;
                 *)
-                    echo "Error: Invalid workspace_sync value '$value'. Valid values: true, false" >&2
+                    echo "Error: Invalid workspace_sync value '$(nyia_show_config_text "$value")'. Valid values: true, false" >&2
                     return 1
                     ;;
             esac
@@ -167,7 +246,7 @@ validate_config_value() {
             case "$value" in
                 true|false) ;;
                 *)
-                    echo "Error: Invalid whatsup_enabled value '$value'. Valid values: true, false" >&2
+                    echo "Error: Invalid whatsup_enabled value '$(nyia_show_config_text "$value")'. Valid values: true, false" >&2
                     return 1
                     ;;
             esac
@@ -176,7 +255,7 @@ validate_config_value() {
             case "$value" in
                 kickoff|never) ;;
                 *)
-                    echo "Error: Invalid whatsup_auto_read value '$value'. Valid values: kickoff, never" >&2
+                    echo "Error: Invalid whatsup_auto_read value '$(nyia_show_config_text "$value")'. Valid values: kickoff, never" >&2
                     return 1
                     ;;
             esac
@@ -185,7 +264,7 @@ validate_config_value() {
             case "$value" in
                 true|false) ;;
                 *)
-                    echo "Error: Invalid auto_branch value '$value'. Valid values: true, false" >&2
+                    echo "Error: Invalid auto_branch value '$(nyia_show_config_text "$value")'. Valid values: true, false" >&2
                     return 1
                     ;;
             esac
@@ -202,7 +281,7 @@ validate_config_value() {
             case "$value" in
                 off|local|global) ;;
                 *)
-                    echo "Error: Invalid hide_footprint value '$value'. Valid values: off, local, global" >&2
+                    echo "Error: Invalid hide_footprint value '$(nyia_show_config_text "$value")'. Valid values: off, local, global" >&2
                     return 1
                     ;;
             esac
@@ -211,16 +290,24 @@ validate_config_value() {
             case "$value" in
                 off|on) ;;
                 *)
-                    echo "Error: Invalid output_emoji value '$value'. Valid values: off, on" >&2
+                    echo "Error: Invalid output_emoji value '$(nyia_show_config_text "$value")'. Valid values: off, on" >&2
                     return 1
                     ;;
             esac
+            ;;
+        NYIA_LANGUAGE|NYIA_DOCS_LANGUAGE)
+            # The write path stores the canonical spelling (nyia_language_canonical), not the input.
+            if ! nyia_language_canonical "$value" >/dev/null; then
+                echo "Error: Invalid $(nyia_show_config_text "$key") value. Use a language code such as en, fr, de, es, it, pt, pt-BR, nl, ja, zh-Hans." >&2
+                echo "Run 'nyia config --help' for the list." >&2
+                return 1
+            fi
             ;;
         NYIA_NETWORK_EGRESS_POLICY)
             case "$value" in
                 off|restrict-local) ;;
                 *)
-                    echo "Error: Invalid network_egress_policy value '$value'. Valid values: off, restrict-local" >&2
+                    echo "Error: Invalid network_egress_policy value '$(nyia_show_config_text "$value")'. Valid values: off, restrict-local" >&2
                     return 1
                     ;;
             esac
@@ -230,12 +317,12 @@ validate_config_value() {
             # no traversal. (Plan 286) 'default' = the legacy/global creds.
             if [[ "$value" == "default" ]]; then :
             elif [[ "$value" == *".."* ]] || [[ ! "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$ ]]; then
-                echo "Error: Invalid auth_profile '$value'. Use letters, digits, . _ - (no '..', '/', ':' or spaces)." >&2
+                echo "Error: Invalid auth_profile '$(nyia_show_config_text "$value")'. Use letters, digits, . _ - (no '..', '/', ':' or spaces)." >&2
                 return 1
             fi
             ;;
         *)
-            echo "Error: Unknown config key '$key'" >&2
+            echo "Error: Unknown config key '$(nyia_show_config_text "$key")'" >&2
             return 1
             ;;
     esac
@@ -256,18 +343,24 @@ parse_config_file() {
     local file_path="$1"
     local key_filter="${2:-}"
 
-    if [[ ! -f "$file_path" ]]; then
-        return 1
-    fi
-
-    if [[ ! -r "$file_path" ]]; then
-        echo "Warning: Cannot read config file: $file_path" >&2
-        return 1
-    fi
-
-    # Plan 376 R2: every caller of this parser reads a project-side file; never through a planted link.
+    # Plan 388 R5b: when the launch gate read this file, parse THOSE bytes (the ones it verified), never a
+    # second read that a container could have changed in between.
     local _pcf_text
-    _pcf_text="$(nyia_safe_read_project_conf "$file_path")" || return 1
+    if [[ -n "${_NYIA_PT_TEXT[$file_path]+x}" ]]; then
+        _pcf_text="${_NYIA_PT_TEXT[$file_path]}"
+    else
+        if [[ ! -f "$file_path" ]]; then
+            return 1
+        fi
+
+        if [[ ! -r "$file_path" ]]; then
+            echo "Warning: Cannot read config file: $(nyia_show_config_text "$file_path")" >&2
+            return 1
+        fi
+
+        # Plan 376 R2: every caller of this parser reads a project-side file; never through a planted link.
+        _pcf_text="$(nyia_safe_read_project_conf "$file_path")" || return 1
+    fi
 
     local line_num=0
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -284,7 +377,7 @@ parse_config_file() {
 
         # Must match KEY=VALUE or KEY="VALUE" pattern
         if [[ ! "$line" =~ ^[A-Z_][A-Z0-9_]*= ]]; then
-            echo "Warning: Skipping malformed line $line_num in $file_path" >&2
+            echo "Warning: Skipping malformed line $line_num in $(nyia_show_config_text "$file_path")" >&2
             continue
         fi
 
@@ -293,13 +386,13 @@ parse_config_file() {
 
         # Reject if key contains invalid characters
         if [[ ! "$key" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
-            echo "Warning: Invalid key name '$key' at line $line_num in $file_path" >&2
+            echo "Warning: Invalid key name '$(nyia_show_config_text "$key")' at line $line_num in $(nyia_show_config_text "$file_path")" >&2
             continue
         fi
 
         # SECURITY: Reject command substitution and backticks in values
         if [[ "$value" =~ \$\( || "$value" =~ \` || "$value" =~ \$\{ ]]; then
-            echo "Warning: Rejected unsafe value for '$key' at line $line_num in $file_path (command substitution not allowed)" >&2
+            echo "Warning: Rejected unsafe value for '$(nyia_show_config_text "$key")' at line $line_num in $(nyia_show_config_text "$file_path") (command substitution not allowed)" >&2
             continue
         fi
 
@@ -380,54 +473,29 @@ resolve_command_mode() {
         source_label="cli-override"
     fi
 
-    # Level 2: Project + assistant
-    if [[ -z "$mode" && -n "$assistant_name" && -n "$project_path" ]]; then
-        local project_assistant_conf="$project_path/.nyiakeeper/${assistant_name}.conf"
-        if [[ -f "$project_assistant_conf" ]]; then
-            local val
-            val=$(parse_config_file "$project_assistant_conf" "NYIA_COMMAND_MODE") && {
-                if [[ -n "$val" ]]; then
-                    mode="$val"
-                    source_label="project+${assistant_name}"
-                fi
-            }
-        fi
-    fi
-
-    # Level 3: Project private config
+    # Levels 2-5: the project tiers, highest first. Plan 388 (R2a): only the tier the resolver CONSUMES is
+    # compared with the baseline; a widening value without the host's approval is refused and the BASELINE
+    # applies (levels 6-9), never a lower project tier, which could itself be planted.
+    local _cm_refused=false
     if [[ -z "$mode" && -n "$project_path" ]]; then
-        local f="$project_path/.nyiakeeper/private/config/nyia.conf"
-        if [[ -f "$f" ]]; then
-            local val
-            val=$(parse_config_file "$f" "NYIA_COMMAND_MODE") && {
-                [[ -n "$val" ]] && mode="$val" && source_label="project-private"
-            }
-        fi
-    fi
-
-    # Level 4: Project global (existing write target for `nyia config project`)
-    if [[ -z "$mode" && -n "$project_path" ]]; then
-        local project_global_conf="$project_path/.nyiakeeper/nyia.conf"
-        if [[ -f "$project_global_conf" ]]; then
-            local val
-            val=$(parse_config_file "$project_global_conf" "NYIA_COMMAND_MODE") && {
-                if [[ -n "$val" ]]; then
-                    mode="$val"
-                    source_label="project-global"
-                fi
-            }
-        fi
-    fi
-
-    # Level 5: Project shared config
-    if [[ -z "$mode" && -n "$project_path" ]]; then
-        local f="$project_path/.nyiakeeper/shared/config/nyia.conf"
-        if [[ -f "$f" ]]; then
-            local val
-            val=$(parse_config_file "$f" "NYIA_COMMAND_MODE") && {
-                [[ -n "$val" ]] && mode="$val" && source_label="project-shared"
-            }
-        fi
+        local _cm_f _cm_label _cm_val
+        for _cm_label in "project+${assistant_name}" project-private project-global project-shared; do
+            case "$_cm_label" in
+                project+*)       [[ -n "$assistant_name" ]] || continue
+                                 _cm_f="$project_path/.nyiakeeper/${assistant_name}.conf" ;;
+                project-private) _cm_f="$project_path/.nyiakeeper/private/config/nyia.conf" ;;
+                project-global)  _cm_f="$project_path/.nyiakeeper/nyia.conf" ;;
+                project-shared)  _cm_f="$project_path/.nyiakeeper/shared/config/nyia.conf" ;;
+            esac
+            [[ -n "${_NYIA_PT_TEXT[$_cm_f]+x}" || -f "$_cm_f" ]] || continue
+            _cm_val=$(parse_config_file "$_cm_f" "NYIA_COMMAND_MODE") && [[ -n "$_cm_val" ]] || continue
+            if _project_value_allowed NYIA_COMMAND_MODE "$_cm_val" "$_cm_f" "$project_path" "$assistant_name"; then
+                mode="$_cm_val"; source_label="$_cm_label"
+            else
+                _cm_refused=true
+            fi
+            break
+        done
     fi
 
     # Level 6: Global + assistant (existing per-assistant .conf files — source OK)
@@ -467,10 +535,11 @@ resolve_command_mode() {
         mode="$NYIA_DEFAULT_COMMAND_MODE"
         source_label="default"
     fi
+    [[ "$_cm_refused" == true ]] && source_label="$source_label (project value not approved)"
 
     # Validate the resolved mode
     if ! validate_command_mode "$mode"; then
-        echo "Warning: Invalid command mode '$mode' from $source_label, falling back to safe" >&2
+        echo "Warning: Invalid command mode '$(nyia_show_config_text "$mode")' from $(nyia_show_config_text "$source_label"), falling back to safe" >&2
         mode="safe"
         source_label="default(fallback)"
     fi
@@ -591,7 +660,7 @@ build_assistant_mode_args() {
             echo "Info: full mode requested but Vibe auto-approve profile not available; using assistant defaults" >&2
             ;;
         *)
-            echo "Warning: Unknown assistant '$assistant' for mode mapping" >&2
+            echo "Warning: Unknown assistant '$(nyia_show_config_text "$assistant")' for mode mapping" >&2
             ;;
     esac
 }
@@ -648,7 +717,7 @@ get_config_target_file() {
             fi
             ;;
         *)
-            echo "Error: Invalid scope '$scope'. Use 'project' or 'global'" >&2
+            echo "Error: Invalid scope '$(nyia_show_config_text "$scope")'. Use 'project' or 'global'" >&2
             return 1
             ;;
     esac
@@ -719,14 +788,14 @@ read_effective_config_value() {
             result=$(resolve_command_mode "$assistant_name" "$project_path")
             local mode="${result%%	*}"
             local src="${result#*	}"
-            echo "$mode (source: $src)"
+            _nyia_config_view_line "$mode" "$src"
             ;;
         NYIA_RAG_MODEL)
             local result
             result=$(_resolve_rag_model "$assistant_name" "$project_path")
             local model="${result%%	*}"
             local src="${result#*	}"
-            echo "$model (source: $src)"
+            _nyia_config_view_line "$model" "$src"
             ;;
         NYIA_TEAM_DIR)
             local result
@@ -734,7 +803,7 @@ read_effective_config_value() {
             local dir="${result%%	*}"
             local src="${result#*	}"
             if [[ -n "$dir" ]]; then
-                echo "$dir (source: $src)"
+                _nyia_config_view_line "$dir" "$src"
             else
                 echo "(not configured)"
             fi
@@ -744,21 +813,21 @@ read_effective_config_value() {
             result=$(_resolve_workspace_sync_config "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
             ;;
         NYIA_WHATSUP_ENABLED)
             local result
             result=$(_resolve_whatsup_config "NYIA_WHATSUP_ENABLED" "$NYIA_DEFAULT_WHATSUP_ENABLED" "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
             ;;
         NYIA_WHATSUP_AUTO_READ)
             local result
             result=$(_resolve_whatsup_config "NYIA_WHATSUP_AUTO_READ" "$NYIA_DEFAULT_WHATSUP_AUTO_READ" "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
             ;;
         NYIA_AUTO_BRANCH)
             # Reuses the generic project-global -> global -> default scoped resolver.
@@ -766,7 +835,7 @@ read_effective_config_value() {
             result=$(_resolve_whatsup_config "NYIA_AUTO_BRANCH" "$NYIA_DEFAULT_AUTO_BRANCH" "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
             ;;
         NYIA_GIT_HISTORY_CUTOFF)
             local result
@@ -774,7 +843,7 @@ read_effective_config_value() {
             local val="${result%%	*}"
             local src="${result#*	}"
             if [[ -n "$val" ]]; then
-                echo "$val (source: $src)"
+                _nyia_config_view_line "$val" "$src"
             else
                 echo "(not configured)"
             fi
@@ -784,21 +853,34 @@ read_effective_config_value() {
             result=$(_resolve_whatsup_config "NYIA_HIDE_FOOTPRINT" "$NYIA_DEFAULT_HIDE_FOOTPRINT" "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
             ;;
         NYIA_OUTPUT_EMOJI)
             local result
             result=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
+            ;;
+        NYIA_LANGUAGE|NYIA_DOCS_LANGUAGE)
+            local result
+            result=$(_resolve_language_config "$key" "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            if nyia_language_canonical "$val" >/dev/null; then
+                _nyia_config_view_line "$val" "$src"
+            else
+                # Never echo an invalid value: it can come from a planted project file and carry
+                # terminal escape sequences. A fixed marker only (Plan 406 review).
+                echo "(invalid value) (source: $(nyia_show_config_text "$src"); not a known code, English is used)"
+            fi
             ;;
         NYIA_NETWORK_EGRESS_POLICY)
             local result
             result=$(_resolve_whatsup_config "NYIA_NETWORK_EGRESS_POLICY" "$NYIA_DEFAULT_NETWORK_EGRESS_POLICY" "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
             ;;
         NYIA_AUTH_PROFILE)
             # GLOBAL-only (no project_path) — a committed project conf must not redirect creds.
@@ -806,10 +888,10 @@ read_effective_config_value() {
             result=$(_resolve_whatsup_config "NYIA_AUTH_PROFILE" "$NYIA_DEFAULT_AUTH_PROFILE" "")
             local val="${result%%	*}"
             local src="${result#*	}"
-            echo "$val (source: $src)"
+            _nyia_config_view_line "$val" "$src"
             ;;
         *)
-            echo "Error: Unknown key '$key'" >&2
+            echo "Error: Unknown key '$(nyia_show_config_text "$key")'" >&2
             return 1
             ;;
     esac
@@ -842,6 +924,11 @@ resolve_config_value_raw() {
             r=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
             echo "${r%%	*}"
             ;;
+        NYIA_LANGUAGE|NYIA_DOCS_LANGUAGE)
+            local r
+            r=$(_resolve_language_config "$mapped" "$project_path")
+            echo "${r%%	*}"
+            ;;
         NYIA_NETWORK_EGRESS_POLICY)
             local r
             r=$(_resolve_whatsup_config "NYIA_NETWORK_EGRESS_POLICY" "$NYIA_DEFAULT_NETWORK_EGRESS_POLICY" "$project_path")
@@ -854,7 +941,7 @@ resolve_config_value_raw() {
             echo "${r%%	*}"
             ;;
         *)
-            echo "Error: resolve_config_value_raw: unsupported key '$key'" >&2
+            echo "Error: resolve_config_value_raw: unsupported key '$(nyia_show_config_text "$key")'" >&2
             return 1
             ;;
     esac
@@ -926,7 +1013,7 @@ _resolve_workspace_sync_config() {
     case "$sync" in
         true|false) ;;
         *)
-            echo "Warning: Invalid workspace_sync '$sync' from $source_label, falling back to false" >&2
+            echo "Warning: Invalid workspace_sync '$(nyia_show_config_text "$sync")' from $(nyia_show_config_text "$source_label"), falling back to false" >&2
             sync="false"
             source_label="default(fallback)"
             ;;
@@ -950,13 +1037,19 @@ _resolve_whatsup_config() {
     local source_label=""
     local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
 
-    # Level 1: Project global config (untrusted — safe parsed)
+    # Level 1: Project global config (untrusted — safe parsed). Plan 388: a widening value (egress off, an
+    # older cutoff) needs the host's approval, else the baseline (levels 2-3) applies.
+    local _wc_refused=false
     if [[ -z "$value" && -n "$project_path" ]]; then
         local f="$project_path/.nyiakeeper/nyia.conf"
-        if [[ -f "$f" ]]; then
+        if [[ -n "${_NYIA_PT_TEXT[$f]+x}" || -f "$f" ]]; then
             local val
-            val=$(parse_config_file "$f" "$key") && {
-                [[ -n "$val" ]] && value="$val" && source_label="project-global"
+            val=$(parse_config_file "$f" "$key") && [[ -n "$val" ]] && {
+                if _project_value_allowed "$key" "$val" "$f" "$project_path"; then
+                    value="$val"; source_label="project-global"
+                else
+                    _wc_refused=true
+                fi
             }
         fi
     fi
@@ -977,7 +1070,51 @@ _resolve_whatsup_config() {
         value="$default_value"
         source_label="default"
     fi
+    [[ "$_wc_refused" == true ]] && source_label="$source_label (project value not approved)"
 
+    printf '%s\t%s\n' "$value" "$source_label"
+}
+
+# _resolve_language_config <NYIA_LANGUAGE|NYIA_DOCS_LANGUAGE> [project_path] — Plan 406 R7.
+# Prints "value<TAB>source". Precedence: project-private > project (.nyiakeeper/nyia.conf) > project-shared
+# (the committed team file) > global > default. No team-source tier (Plan 328a). The three project files
+# are untrusted: safe parser, no-follow read (Plan 376). An empty value is unset. The value is RAW: callers
+# validate it with nyia_language_canonical (an invalid winning tier is not skipped to a lower tier).
+# NYIA_DOCS_LANGUAGE unset everywhere follows the effective NYIA_LANGUAGE, with source "language".
+# Kept apart from _resolve_whatsup_config: adding the shared tier there would change 6 other keys.
+_resolve_language_config() {
+    local key="$1" project_path="${2:-}" value="" source_label="" val f label
+    local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
+    case "$key" in NYIA_LANGUAGE|NYIA_DOCS_LANGUAGE) ;; *) return 1 ;; esac
+
+    if [[ -n "$project_path" ]]; then
+        for label in project-private project-global project-shared; do
+            case "$label" in
+                project-private) f="$project_path/.nyiakeeper/private/config/nyia.conf" ;;
+                project-global)  f="$project_path/.nyiakeeper/nyia.conf" ;;
+                project-shared)  f="$project_path/.nyiakeeper/shared/config/nyia.conf" ;;
+            esac
+            [[ -f "$f" ]] || continue
+            val=$(parse_config_file "$f" "$key") && [[ -n "$val" ]] && {
+                value="$val"; source_label="$label"; break
+            }
+        done
+    fi
+
+    if [[ -z "$value" && -f "$config_home/nyia.conf" ]]; then
+        val=$(_source_config_key "$config_home/nyia.conf" "$key") && [[ -n "$val" ]] && {
+            value="$val"; source_label="global"
+        }
+    fi
+
+    if [[ -z "$value" ]]; then
+        if [[ "$key" == "NYIA_DOCS_LANGUAGE" ]]; then
+            local r; r=$(_resolve_language_config NYIA_LANGUAGE "$project_path")
+            value="${r%%	*}"; source_label="language"
+        else
+            value="$NYIA_DEFAULT_LANGUAGE"; source_label="default"
+        fi
+    fi
     printf '%s\t%s\n' "$value" "$source_label"
 }
 

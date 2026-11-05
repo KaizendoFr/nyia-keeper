@@ -51,6 +51,15 @@ _config_show_help() {
     echo "  auth_profile     Active auth profile (global scope only)"
     echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)"
     echo "  output_emoji     Unicode emojis in chat replies (off or on)"
+    echo "  language         Chat reply language (a code below; default en)"
+    echo "  docs_language    Language of Nyia plans, decisions.md, context.md (default: follows language)"
+    echo "                   Code, comments, commit messages and field names always stay English."
+    echo ""
+    echo "Language codes (language, docs_language):"
+    local _row
+    for _row in "${NYIA_LANGUAGE_TABLE[@]}"; do
+        printf '  %-8s %s\n' "${_row%%|*}" "${_row#*|}"
+    done
     echo ""
     echo "Examples:"
     echo "  nyia config view                          # All effective values"
@@ -59,6 +68,7 @@ _config_show_help() {
     echo "  nyia config global command_mode=safe"
     echo "  nyia config project rag_model=mxbai-embed-large"
     echo "  nyia config project hide_footprint=local  # Ignore rules in .git/info/exclude, not .gitignore"
+    echo "  nyia config global language=fr            # Replies in French; Nyia files follow"
     echo ""
     echo "Flags:"
     echo "  --yes    Skip confirmation for dangerous changes (non-interactive)"
@@ -71,7 +81,7 @@ _config_handle_write() {
 
     if [[ $# -eq 0 ]]; then
         echo "Error: Missing key=value argument" >&2
-        echo "Usage: nyia config $scope [assistant] key=value" >&2
+        echo "Usage: nyia config $scope [assistant] key=value" >&2  # 410-safe: scope is project|global (dispatch)
         exit 1
     fi
 
@@ -91,8 +101,8 @@ _config_handle_write() {
             if [[ -z "$assistant" ]]; then
                 assistant="$arg"
             else
-                echo "Error: Unexpected argument: $arg" >&2
-                echo "Usage: nyia config $scope [assistant] key=value [--yes]" >&2
+                echo "Error: Unexpected argument: $(nyia_show_config_text "$arg")" >&2
+                echo "Usage: nyia config $scope [assistant] key=value [--yes]" >&2  # 410-safe: scope is project|global
                 exit 1
             fi
         fi
@@ -100,7 +110,7 @@ _config_handle_write() {
 
     if [[ -z "$key_value" ]]; then
         echo "Error: Missing key=value argument" >&2
-        echo "Usage: nyia config $scope [assistant] key=value [--yes]" >&2
+        echo "Usage: nyia config $scope [assistant] key=value [--yes]" >&2  # 410-safe: scope is project|global
         exit 1
     fi
 
@@ -111,13 +121,15 @@ _config_handle_write() {
     local internal_key
     internal_key=$(_map_config_key_name "$short_key")
     if [[ -z "$internal_key" ]]; then
-        echo "Error: Unknown config key: $short_key" >&2
+        echo "Error: Unknown config key: $(nyia_show_config_text "$short_key")" >&2
         echo "" >&2
         echo "User-manageable keys:" >&2
         echo "  command_mode     Command approval mode (safe or full)" >&2
         echo "  rag_model        Embedding model for RAG search" >&2
         echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)" >&2
         echo "  output_emoji     Unicode emojis in chat replies (off or on)" >&2
+        echo "  language         Chat reply language (a code such as en, fr, de)" >&2
+        echo "  docs_language    Language of Nyia plans and notes (default: follows language)" >&2
         echo "Run 'nyia config --help' for the full list." >&2
         exit 1
     fi
@@ -125,6 +137,11 @@ _config_handle_write() {
     # Validate value
     if ! validate_config_value "$short_key" "$value"; then
         exit 1
+    fi
+
+    # Plan 406: store the table's canonical spelling (FR -> fr, pt-br -> pt-BR), not the input.
+    if [[ "$internal_key" == "NYIA_LANGUAGE" || "$internal_key" == "NYIA_DOCS_LANGUAGE" ]]; then
+        value="$(nyia_language_canonical "$value")" || exit 1
     fi
 
     # Dangerous value confirmation gate
@@ -163,15 +180,21 @@ _config_handle_write() {
     # Get target file and write
     local target_file
     target_file=$(get_config_target_file "$scope" "$assistant" "$project_path") || exit 1
-    write_config_value "$target_file" "$internal_key" "$value"
+    if [[ "$scope" == "project" ]]; then
+        # Plan 388 R5: a project file is container-writable: one no-follow read, temp + rename, and the
+        # host's own change recorded as approved (only when the file was trusted before the write).
+        nyia_pt_write_project_conf "$project_path" "${target_file#"$project_path"/}" "$internal_key" "$value" || exit 1
+    else
+        write_config_value "$target_file" "$internal_key" "$value"
+    fi
 
     # Confirmation output
     local scope_label="$scope"
     if [[ -n "$assistant" ]]; then
         scope_label="${scope}+${assistant}"
     fi
-    echo "Set $short_key=$value (scope: $scope_label)"
-    echo "  File: $target_file"
+    echo "Set $(nyia_show_config_text "$short_key")=$(nyia_show_config_text "$value") (scope: $(nyia_show_config_text "$scope_label"))"
+    echo "  File: $(nyia_show_config_text "$target_file")"
     [[ "$internal_key" == "NYIA_HIDE_FOOTPRINT" ]] && _config_preview_footprint
     return 0
 }
@@ -202,7 +225,7 @@ _config_handle_view() {
     echo ""
 
     if [[ -n "$assistant" ]]; then
-        echo "Assistant: $assistant"
+        echo "Assistant: $(nyia_show_config_text "$assistant")"
     else
         echo "Scope: cross-assistant"
     fi
@@ -224,16 +247,20 @@ _config_handle_view() {
             NYIA_AUTH_PROFILE) short_name="auth_profile" ;;
             NYIA_HIDE_FOOTPRINT) short_name="hide_footprint" ;;
             NYIA_OUTPUT_EMOJI) short_name="output_emoji" ;;
+            NYIA_LANGUAGE) short_name="language" ;;
+            NYIA_DOCS_LANGUAGE) short_name="docs_language" ;;
             *) short_name="$key" ;;
         esac
 
         local effective
         effective=$(read_effective_config_value "$key" "$assistant" "$project_path")
-        echo "  $short_name = $effective"
+        echo "  $short_name = $effective"  # 410-safe: fixed name; effective is read_effective_config_value output (escaped)
     done
 
     echo ""
-    echo "Precedence: CLI > project+assistant > project-private > project > project-shared > global+assistant > global > team > default"
+    echo "Precedence: CLI > project+assistant > project-private > project > project-shared > global+assistant > global > default"
+    echo "  (each key reads only the tiers it supports; language: project-private > project > project-shared > global > en;"
+    echo "   docs_language unset follows language)"
 }
 
 # Handle get: nyia config get <key> — infrastructure paths only (home/config/data).
@@ -248,7 +275,7 @@ _config_handle_get() {
         CONFIG_DIR|config) echo "${CONFIG_DIR:-}" ;;
         DATA_DIR|data) echo "${NYIAKEEPER_HOME:-}/data" ;;
         *)
-            echo "Unknown config key: $key" >&2
+            echo "Unknown config key: $(nyia_show_config_text "$key")" >&2
             echo "(config get returns infrastructure paths only: home, config, data;" >&2
             echo " use 'nyia config view' for registered config keys)" >&2
             return 1
@@ -278,7 +305,7 @@ nyia_config_command() {
             _config_show_help
             ;;
         *)
-            echo "Error: Unknown config command: $subcommand" >&2
+            echo "Error: Unknown config command: $(nyia_show_config_text "$subcommand")" >&2
             echo "" >&2
             _config_show_help >&2
             exit 1

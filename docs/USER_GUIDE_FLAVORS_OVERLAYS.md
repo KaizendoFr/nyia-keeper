@@ -105,6 +105,15 @@ nyia-claude --build-custom-image --no-cache
 This creates a project-scoped image named `nyiakeeper/claude-custom-{project}` (e.g., `nyiakeeper/claude-custom-my-app`).
 If only a user overlay exists (no project overlay), the global name `nyiakeeper/claude-custom` is used instead.
 
+**No build context (Plan 388).** Every overlay build gets its Dockerfile on stdin, with no files. So
+`COPY` or `ADD` of a local file fails; Nyia then prints one hint line. Download what you need in a `RUN`
+step instead. `COPY --from=<image>` and `ADD` of a URL still work.
+
+**The project overlay needs your approval (Plan 388).** A session can write
+`.nyiakeeper/<assistant>/overlay/Dockerfile`. So the build shows it (the whole file the first time, then
+the changes since your last approval) and asks `[y/N]`. "y" records the approval on this host; an
+unchanged file then builds with no question. "n", or no terminal: nothing is built.
+
 ### Step 3: Use Your Custom Image
 
 ```bash

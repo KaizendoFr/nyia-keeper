@@ -254,6 +254,35 @@ clean_old_images() {
     fi
 }
 
+# >>> global --path (Plan 407) -- the markers let a test remove this block (negative control)
+# Global --path <dir> before the command (Plan 407 R10), like the dev bin/nyia: validated with
+# validate_host_dir_arg (Plan 412: a host directory), whose canonical path is exported as PROJECT_PATH.
+# Reset first so a PROJECT_PATH from the caller's environment never selects the project.
+PROJECT_PATH=""
+while [[ "${1:-}" == "--path" ]]; do
+    if ! declare -f validate_host_dir_arg >/dev/null 2>&1; then
+        # Installed layout keeps libs under ../lib/nyiakeeper/ (Plan 235 candidate-probe).
+        _iv_lib="$script_dir/../lib/input-validation.sh"
+        [[ -f "$_iv_lib" ]] || _iv_lib="$script_dir/../lib/nyiakeeper/input-validation.sh"
+        [[ -f "$_iv_lib" ]] && source "$_iv_lib"
+    fi
+    if ! declare -f validate_host_dir_arg >/dev/null 2>&1; then
+        echo "Error: input validation library not found; --path refused" >&2
+        exit 1
+    fi
+    PROJECT_PATH="$(validate_host_dir_arg "${2-}")" || exit 1
+    export PROJECT_PATH
+    shift 2
+done
+if [[ -n "$PROJECT_PATH" ]]; then
+    # These commands honor --path (each resolves ${PROJECT_PATH:-$(pwd)}); same list as bin/nyia.
+    case "${1:-help}" in
+        exclusions|exclusion|plans|plan|todo|git-history|git-shallow|mesh|workspace) ;;
+        *) print_warning "--path option ignored for '${1:-help}' command (used by: exclusions, plans, todo, git-history, mesh, workspace)" ;;
+    esac
+fi
+# <<< global --path (Plan 407)
+
 # Startup update check (skip for utility commands)
 case "${1:-}" in
     update|rollback|help|--help|-h|--version|config|"") ;;
@@ -363,7 +392,11 @@ case "${1:-help}" in
             exit 1
         fi
         
-        handle_exclusions_command "$@"
+        if [[ -n "$PROJECT_PATH" ]]; then
+            handle_exclusions_command "${1:-}" "$PROJECT_PATH" "${@:2}"
+        else
+            handle_exclusions_command "$@"
+        fi
         ;;
     profile)
         # Authentication profiles (Plan 286) — read-only enumeration.
@@ -396,7 +429,7 @@ case "${1:-help}" in
                 exit 1
             fi
         done
-        gh_project="$(pwd)"
+        gh_project="${PROJECT_PATH:-$(pwd)}"
         if [[ ! -d "$gh_project/.git" ]] && ! nyia_workspace_trusted "$gh_project"; then
             echo "Error: not a git repository or workspace root: $gh_project" >&2
             exit 1
@@ -423,6 +456,38 @@ case "${1:-help}" in
         handle_todo_command "$@"
         exit $?
         ;;
+    ps|restart)
+        # Nyia's containers (Plan 421): list them; restart only the plan sentinel. Handler lives in
+        # the shipped lib, shared with bin/nyia.
+        _psc_cmd="$1"; shift
+        script_dir_real="$(dirname "$(realpath "$0")")"
+        _psc_lib="$script_dir_real/../lib/ps-commands.sh"
+        [[ -f "$_psc_lib" ]] || _psc_lib="$script_dir_real/../lib/nyiakeeper/ps-commands.sh"
+        if [[ -f "$_psc_lib" ]]; then source "$_psc_lib"; else echo "Error: ps-commands library not found" >&2; exit 1; fi
+        "handle_${_psc_cmd}_command" "$@"
+        exit $?
+        ;;
+    workspace)
+        # This project's multi-repository workspace (Plan 407): init, edit, status. Handler lives in
+        # the shipped lib, shared with bin/nyia.
+        shift
+        script_dir_real="$(dirname "$(realpath "$0")")"
+        _wsc_lib="$script_dir_real/../lib/workspace-commands.sh"
+        [[ -f "$_wsc_lib" ]] || _wsc_lib="$script_dir_real/../lib/nyiakeeper/workspace-commands.sh"
+        if [[ -f "$_wsc_lib" ]]; then source "$_wsc_lib"; else echo "Error: workspace-commands library not found" >&2; exit 1; fi
+        handle_workspace_command "$@"
+        exit $?
+        ;;
+    protected-config)
+        # Plan 389: which config paths of an assistant are read-only in sessions, and their host copy.
+        shift
+        script_dir_real="$(dirname "$(realpath "$0")")"
+        _pc_lib="$script_dir_real/../lib/protected-config.sh"
+        [[ -f "$_pc_lib" ]] || _pc_lib="$script_dir_real/../lib/nyiakeeper/protected-config.sh"
+        if [[ -f "$_pc_lib" ]]; then source "$_pc_lib"; else echo "Error: protected-config library not found" >&2; exit 1; fi
+        handle_protected_config_command "$@"
+        exit $?
+        ;;
     mesh)
         # Cross-assistant review mesh conveniences (Plan 313a). Handler logic lives in the shipped lib.
         # Host-side only: these create envelopes, list tasks and tail the audit log -- they NEVER
@@ -432,16 +497,17 @@ case "${1:-help}" in
         _mesh_lib="$script_dir_real/../lib/mesh.sh"
         [[ -f "$_mesh_lib" ]] || _mesh_lib="$script_dir_real/../lib/nyiakeeper/mesh.sh"
         if [[ -f "$_mesh_lib" ]]; then source "$_mesh_lib"; else echo "Error: mesh library not found" >&2; exit 1; fi
-        _mesh_base="$(pwd)/.nyiakeeper"
+        _mesh_project="${PROJECT_PATH:-$(pwd)}"
+        _mesh_base="$_mesh_project/.nyiakeeper"
         _mesh_sub="${1:-status}"
         shift || true
         case "$_mesh_sub" in
             post)   mesh_cmd_post_retired ;;
-            status) mesh_cmd_spool_status "$(pwd)" ;;
-            log)    mesh_cmd_spool_log "$(pwd)" "${1:-}" ;;
+            status) mesh_cmd_spool_status "$_mesh_project" ;;
+            log)    mesh_cmd_spool_log "$_mesh_project" "${1:-}" ;;
             verify) mesh_cmd_verify "$_mesh_base" "${1:-}" ;;
-            gate)        mesh_cmd_gate "$_mesh_base" "$(pwd)" "${1:-}" ;;
-            gate-verify) mesh_cmd_gate_verify "$_mesh_base" "$(pwd)" "${1:-}" ;;
+            gate)        mesh_cmd_gate "$_mesh_base" "$_mesh_project" "${1:-}" ;;
+            gate-verify) mesh_cmd_gate_verify "$_mesh_base" "$_mesh_project" "${1:-}" ;;
             help|--help|-h) mesh_help ;;
             *) echo "Error: unknown mesh command: $_mesh_sub" >&2; mesh_help; exit 1 ;;
         esac
@@ -508,13 +574,20 @@ case "${1:-help}" in
         echo "COMMANDS:"
         echo "  nyia list                   # List available assistants"
         echo "  nyia status                 # Show system status and information"
+        echo "  nyia ps                     # List Nyia's running containers"
+        echo "  nyia restart <name|ID>      # Restart a plan sentinel (other roles are refused)"
         echo "  nyia config <command>       # Configure system settings"
         echo "  nyia clean                  # Clean old Docker images"
         echo "  nyia exclusions [command]   # Manage file exclusions"
+        echo "  nyia workspace <command>    # This project's workspace: init, edit, status"
         echo "  nyia update <subcommand>    # Update management"
         echo "  nyia rollback               # Rollback to previous version"
         echo "  nyia completions <shell>    # Generate shell auto-completion (bash, zsh)"
         echo "  nyia help                   # Show this help"
+        echo ""
+        echo "GLOBAL OPTIONS:"
+        echo "  nyia --path <dir> <command> # Run on another project (exclusions, plans, todo,"
+        echo "                              #   git-history, mesh, workspace)"
         echo ""
         echo "UPDATE MANAGEMENT:"
         echo "  nyia update status          # Show version, channel, last check"
@@ -541,6 +614,11 @@ case "${1:-help}" in
         echo "  nyia exclusions list        # Show excluded files/patterns"
         echo "  nyia exclusions list --deep # Also search dependency dirs (node_modules ...), once"
         echo "  nyia exclusions status      # Check exclusion system status"
+        echo ""
+        echo "WORKSPACE (multi-repository, this project, every assistant):"
+        echo "  nyia workspace init         # Write the workspace.conf template"
+        echo "  nyia workspace edit         # Edit, validate and approve workspace.conf (terminal)"
+        echo "  nyia workspace status       # Show mode, repositories and approval (read-only)"
         echo ""
         echo "EXAMPLES:"
         echo "  nyia list                             # See what's available"

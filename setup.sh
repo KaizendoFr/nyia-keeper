@@ -80,12 +80,24 @@ fi
 
 # Copy and initialize configuration files
 if [[ -d config ]]; then
+    # Plan 419 (VM case H): a hand-made legacy openai-codex.conf becomes codex.conf BEFORE the defaults
+    # are generated — the launch-time migration (same function: no-follow, under its lock, silent).
+    # While the old file still exists (a migration failed, or the lib is missing), codex.conf is NOT
+    # generated: the next launch would keep those defaults and delete the hand-made file.
+    _legacy_codex="$CONFIG_DIR/openai-codex.conf"
+    if [[ -e "$_legacy_codex" || -L "$_legacy_codex" ]] && [[ -f lib/migration-compat.sh ]]; then
+        # shellcheck source=/dev/null
+        source lib/migration-compat.sh \
+            && migrate_legacy_codex_conf "$CONFIG_DIR" "${XDG_CONFIG_HOME:-$HOME/.config}/nyiakeeper" default || :
+    fi
     for conf_example in config/*.conf.example; do
         if [[ -f "$conf_example" ]]; then
             basename_conf=$(basename "$conf_example" .example)
             target_conf="$CONFIG_DIR/$basename_conf"
-            
-            if [[ ! -f "$target_conf" ]]; then
+
+            if [[ "$basename_conf" == codex.conf ]] && [[ -e "$_legacy_codex" || -L "$_legacy_codex" ]]; then
+                echo "ℹ️  Config kept: openai-codex.conf (codex.conf not created; it is read as before)"
+            elif [[ ! -f "$target_conf" ]]; then
                 cp "$conf_example" "$target_conf"
                 echo "✅ Created config: $basename_conf"
             else

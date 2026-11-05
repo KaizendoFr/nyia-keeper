@@ -201,6 +201,21 @@ A launch is **refused** (with a message that says what to fix) when, on the host
 - a file name contains a newline, another control character, `,` or `:` directly at the project root. The same name deeper in the tree is hidden by replacing its parent directory. Rename or delete it.
 - the scan could not read part of the tree and found no unreadable directory that explains it (for example, a directory changed during the scan). Run the launch again.
 
+### Changes to `exclusions.conf` need your approval (Plan 388)
+
+A `git checkout` of a session's commit, or a session of an outer project, can change a conf. So Nyia
+keeps the last approved content on the host (outside the project) and compares at each launch:
+
+- Only new plain patterns (more hidden files): used, and recorded as approved. No question.
+- A new `!` line, a removed, changed or moved line: asked once, in a terminal. "y" uses the file and
+  records it. "n", or no terminal: the approved lines plus the new plain patterns apply (the `!` lines
+  and removals are ignored), with one notice line. With no approved copy yet, every `!` line is ignored.
+- `nyia exclusions list` shows what a launch would hide. It asks nothing and records nothing.
+
+A directory inside the project that has its own `.nyiakeeper/` (a nested project you also open on its
+own) gets the same control-file protections in the session. Its conf is checked the same way, for its
+own launches.
+
 ## Workspace Mode
 
 In [workspace mode](WORKSPACE.md), each repository can have its own `exclusions.conf`:

@@ -23,6 +23,12 @@ if [[ -n "${_NYIA_GIT_HISTORY_RECONCILE_LOADED:-}" ]]; then
     return 0 2>/dev/null || true
 fi
 _NYIA_GIT_HISTORY_RECONCILE_LOADED=1
+# Plan 415: the shallow's branch name is box-written; it reaches the terminal only through
+# nyia_show_config_text. Lib missing -> the fixed marker, never the raw name.
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
 
 # On-disk location of the protected shallow: the host-private run dir (Plan 373 R3-MF1; it
 # was .nyiakeeper/git-shallow, which a running session could rename and replace with a link
@@ -169,7 +175,7 @@ _git_history_review() {
         echo "No pending commits — the protected session matches the real repo."
         return 0
     fi
-    echo "Pending commits in the protected session (branch: $branch):"
+    echo "Pending commits in the protected session (branch: $(nyia_show_config_text "$branch")):"
     # --no-walk: list ONLY the pending SHAs, not their ancestors (which include the
     # real tip). $pending stays unquoted so each SHA is a separate rev.
     nyia_host_git "$shallow" log --oneline --no-decorate --no-walk $pending 2>/dev/null | sed 's/^/  /'
@@ -177,7 +183,7 @@ _git_history_review() {
     local real_tip
     real_tip=$(nyia_host_git "$project" rev-parse "$branch" 2>/dev/null)
     if [[ -n "$real_tip" ]]; then
-        echo "Diff vs real $branch ($real_tip):"
+        echo "Diff vs real $(nyia_show_config_text "$branch") ($real_tip):"
         nyia_host_git "$shallow" diff "${real_tip}..${branch}" 2>/dev/null \
             || echo "  (real tip not in shallow — history diverged on the host)"
     fi
@@ -203,16 +209,16 @@ _git_history_apply() {
     if nyia_host_git "$project" fetch --no-tags "$shallow/.git" \
             "refs/heads/$branch:$target" 2>/dev/null; then
         _git_history_unlock "$lock"
-        echo "Imported the protected session into $target (real branches untouched)."
+        echo "Imported the protected session into $(nyia_show_config_text "$target") (real branches untouched)."
         echo ""
         echo "Integrate it however you prefer, e.g.:"
-        echo "  git merge $target"
-        echo "  git rebase $target"
+        echo "  git merge $(nyia_show_config_text "$target")"
+        echo "  git rebase $(nyia_show_config_text "$target")"
         echo "  git cherry-pick <sha>   # individual commits"
         return 0
     fi
     _git_history_unlock "$lock"
-    echo "git-history: import failed (fetch from shallow into $target)" >&2
+    echo "git-history: import failed (fetch from shallow into $(nyia_show_config_text "$target"))" >&2
     return 1
 }
 

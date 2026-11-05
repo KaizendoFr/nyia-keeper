@@ -12,6 +12,14 @@
 
 NYIA_PLANS_DIR="${NYIA_PLANS_DIR:-.nyiakeeper/plans}"
 
+# Plan 415: plan dir/file names and Status: text are box-written (the plans dir is in the project); they
+# reach the terminal only through nyia_show_config_text, for every plan-*.sh (all load this file first).
+# Lib missing -> the fixed marker, never the raw text.
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
+
 # resolve_plan_file <N> — print the plan BODY path and return 0; return non-zero (no output) if absent.
 # Prefers the new dir shape over a legacy flat file; never returns a review satellite.
 resolve_plan_file() {
@@ -121,7 +129,7 @@ _map_legacy_status() {
 read_plan_status() {
     local f="$1" val="" first mapped in_fence=0 line
     if [[ ! -f "$f" ]]; then
-        printf 'Draft\n'; printf 'warning: plan file not found: %s\n' "$f" >&2; return 2
+        printf 'Draft\n'; printf 'warning: plan file not found: %s\n' "$(nyia_show_config_text "$f")" >&2; return 2
     fi
     # Line-by-line (no pipe → set -e safe), skipping code-fenced lines so a fenced "Status:" can't win.
     # Match canonical `Status:` OR a legacy heading `## Status:` / bold `**Status**:` — first non-fenced wins.
@@ -133,18 +141,18 @@ read_plan_status() {
         fi
     done < "$f"
     if [[ -z "$val" ]]; then
-        printf 'Draft\n'; printf 'warning: no Status: field in %s — defaulting to Draft\n' "$f" >&2; return 0
+        printf 'Draft\n'; printf 'warning: no Status: field in %s — defaulting to Draft\n' "$(nyia_show_config_text "$f")" >&2; return 0
     fi
     first="${val%%[[:space:]]*}"                 # canonical value is a single enum word
     if validate_plan_status "$first"; then printf '%s\n' "$first"; return 0; fi
     mapped="$(_map_legacy_status "$val")"        # TEMPORARY: legacy/free-text → enum
     if [[ -n "$mapped" ]]; then
         printf '%s\n' "$mapped"
-        printf 'note: mapped legacy Status "%s" -> %s in %s (run `nyia plans status-backfill`)\n' "$val" "$mapped" "$f" >&2
+        printf 'note: mapped legacy Status "%s" -> %s in %s (run `nyia plans status-backfill`)\n' "$(nyia_show_config_text "$val")" "$mapped" "$(nyia_show_config_text "$f")" >&2
         return 0
     fi
     printf 'Draft\n'   # 336: the field-only fallback; the warning + rc 1 still flag the file for repair
-    printf 'warning: invalid Status "%s" in %s\n' "$first" "$f" >&2; return 1
+    printf 'warning: invalid Status "%s" in %s\n' "$(nyia_show_config_text "$first")" "$(nyia_show_config_text "$f")" >&2; return 1
 }
 
 # read_plan_roadmap <plan_file> — print the plan's OPTIONAL free-text `Roadmap:` label (e.g. poc / mvp /

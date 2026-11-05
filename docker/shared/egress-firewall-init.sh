@@ -14,6 +14,7 @@
 #   NYIA_EGRESS_POLICY=restrict-local
 #   NYIA_TARGET_UID / NYIA_TARGET_GID   (the unprivileged user to drop to)
 #   NYIA_EGRESS_RAG=true                (optional; adds the ollama exception)
+#   NYIA_EGRESS_ALLOWLIST=proto:host:port,...  (the host-built allowlist, Plan 388; may be empty)
 set -euo pipefail
 
 EGRESS_LIB="${NYIA_EGRESS_LIB:-/usr/local/share/nyia/lib/egress-firewall.sh}"
@@ -61,7 +62,11 @@ resolve_host_to_ipv4() {  # <host> -> one IPv4 per line
 }
 
 ALLOW_RESOLVED=""
-if ! ALLOW_RAW="$(load_egress_allowlist "${NYIA_PROJECT_PATH:-}")"; then
+# Plan 388: the host built the allowlist (global entries + the project entries approved on that host) and
+# passes it in NYIA_EGRESS_ALLOWLIST. The project files are never read here: a session could have written
+# them. No variable = a launcher older than this image: refuse rather than guess.
+[[ -n "${NYIA_EGRESS_ALLOWLIST+x}" ]] || _fatal "NYIA_EGRESS_ALLOWLIST not set (update nyia: this image needs the host-built allowlist)"
+if ! ALLOW_RAW="$(load_egress_allowlist_host "$NYIA_EGRESS_ALLOWLIST")"; then
     _fatal "allowlist failed validation (see errors above)"
 fi
 while IFS=' ' read -r proto host port; do
@@ -89,6 +94,8 @@ echo "$RULESET" | nft -f - || _fatal "nft failed to apply the egress ruleset"
 # (and the whole session) has no NET_ADMIN and cannot edit nft. We also clear the
 # inheritable + ambient cap sets and set no-new-privs so the drop is robust even if a
 # future image adds file capabilities to a binary on the exec path.
+# The session's HOME: the image runs as root, and setpriv keeps the environment (VM 2026-11-03 D1).
+export HOME="$(egress_target_home "$NYIA_TARGET_UID")"
 exec setpriv \
     --reuid "$NYIA_TARGET_UID" --regid "$NYIA_TARGET_GID" --clear-groups \
     --bounding-set=-net_admin --inh-caps=-all --ambient-caps=-all --no-new-privs \

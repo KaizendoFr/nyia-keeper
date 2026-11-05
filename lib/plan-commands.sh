@@ -192,7 +192,7 @@ handle_plans_command() {
             # Plan 337: name the directories the migrator/inventory ignore (nested trees, empty numbered dirs, links)
             if [[ "$(type -t list_non_plan_dirs)" == function ]]; then
                 local _nd _ndc=0
-                while IFS= read -r _nd; do [[ -n "$_nd" ]] || continue; [[ $_ndc -eq 0 ]] && printf '  untouched (not a plan directory):\n'; printf '    - %s/\n' "$_nd"; _ndc=$(( _ndc + 1 )); done < <(list_non_plan_dirs "$plans_dir")
+                while IFS= read -r _nd; do [[ -n "$_nd" ]] || continue; [[ $_ndc -eq 0 ]] && printf '  untouched (not a plan directory):\n'; printf '    - %s/\n' "$(nyia_show_config_text "$_nd")"; _ndc=$(( _ndc + 1 )); done < <(list_non_plan_dirs "$plans_dir")
             fi
             # Detector (331b fold): on an already-migrated store, flag plans missing an explicit Status field
             # so the user knows to run status-backfill (migrating projects get it auto during `migrate`).

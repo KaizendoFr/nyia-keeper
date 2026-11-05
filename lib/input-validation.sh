@@ -35,38 +35,75 @@ validate_branch_name() {
     fi
 }
 
-# Validate file paths (prevent directory traversal)
-validate_file_path() {
-    local path="$1"
-    
-    # Empty path
-    if [[ -z "$path" ]]; then
-        print_error "File path cannot be empty"
+# _iv_escape <text> — REPLY = <text> safe for a terminal. A thin wrapper (Plan 415 R6): nyia_escape_text
+# (exclusions-cache-utils.sh, same dir in both layouts) when it can be loaded, else the fixed marker of
+# nyia_show_config_text. No private byte loop: one escaper, one set of rules.
+_iv_escape() {
+    if ! declare -f nyia_escape_text >/dev/null 2>&1; then
+        local _iv_f="$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh"
+        [[ -f "$_iv_f" ]] && source "$_iv_f" >/dev/null 2>&1
+    fi
+    if declare -f nyia_escape_text >/dev/null 2>&1 && nyia_escape_text "$1" && [[ -n "$REPLY" || -z "$1" ]]; then
+        return 0
+    fi
+    REPLY='(unprintable value)'
+}
+
+# _iv_has_ctrl <text> — 0 when <text> holds a byte < 0x20 or 0x7f. LC_ALL=C: a byte range, never a
+# collation range (a UTF-8 locale would match letters too, or miss bytes).
+_iv_has_ctrl() {
+    local -x LC_ALL=C
+    [[ "$1" == *[$'\001'-$'\037'$'\177']* ]]
+}
+
+# validate_host_dir_arg <value> — the --path value of nyia, nyia-<assistant>, the runtime nyia and
+# `nyia workspace` (Plan 412). The value is a HOST directory: absolute or relative, `..` allowed (the
+# canonical form removes it). Refused, one message each on stderr (value escaped): empty, starting with
+# `-` (an option taken for a path), a control byte, missing, not a directory, not readable+searchable,
+# not canonicalisable, or a canonical form holding a control byte (a clean link to a dirty name).
+# Success: stdout = the canonical path, nothing else (no newline); callers use it, never the raw value.
+# The home / Nyia-home refusal is NOT here: it stays at launch and in workspace, on this canonical path.
+validate_host_dir_arg() {
+    local raw="${1-}" canon REPLY
+    if [[ -z "$raw" ]]; then
+        print_error "Invalid or unsafe path: --path needs a directory"
         return 1
     fi
-    
-    # Block directory traversal attempts
-    if [[ "$path" == *".."* ]]; then
-        print_error "Path contains '..': '$path'"
-        print_info "Directory traversal attempts are blocked for security"
+    _iv_escape "$raw"
+    if [[ "$raw" == -* ]]; then
+        print_error "Invalid or unsafe path '$REPLY': looks like an option, not a directory (use ./$REPLY)"
         return 1
     fi
-    
-    # Block absolute paths outside workspace (unless it's a known safe location)
-    if [[ "$path" == /* ]]; then
-        case "$path" in
-            /workspace*|/tmp/*|/home/node/*)
-                return 0  # Allow these paths
-                ;;
-            *)
-                print_error "Absolute path outside allowed directories: '$path'"
-                print_info "Allowed absolute paths: /workspace /tmp /home/node"
-                return 1
-                ;;
-        esac
+    if _iv_has_ctrl "$raw"; then
+        print_error "Invalid or unsafe path '$REPLY': contains a control character"
+        return 1
     fi
-    
-    return 0
+    if [[ ! -e "$raw" ]]; then
+        print_error "Invalid or unsafe path '$REPLY': does not exist"
+        return 1
+    fi
+    if [[ ! -d "$raw" ]]; then
+        print_error "Invalid or unsafe path '$REPLY': not a directory"
+        return 1
+    fi
+    if [[ ! -r "$raw" || ! -x "$raw" ]]; then
+        print_error "Invalid or unsafe path '$REPLY': not readable and searchable by you"
+        return 1
+    fi
+    # The sentinel keeps a trailing newline of the name (a bare $(...) would drop it) and realpath's
+    # failure status (`&&`).
+    canon="$(realpath -- "$raw" 2>/dev/null && printf x)" || canon=""
+    canon="${canon%x}"; canon="${canon%$'\n'}"
+    if [[ "$canon" != /* ]]; then
+        print_error "Invalid or unsafe path '$REPLY': cannot resolve its canonical path"
+        return 1
+    fi
+    if _iv_has_ctrl "$canon"; then
+        _iv_escape "$canon"
+        print_error "Invalid or unsafe path: resolves to a name with a control character: '$REPLY'"
+        return 1
+    fi
+    printf '%s' "$canon"
 }
 
 # Validate Docker image names (prevent registry attacks)
@@ -166,7 +203,7 @@ is_allowed_creds_var() {
 
 # Export functions so they can be used after sourcing
 export -f validate_branch_name
-export -f validate_file_path
+export -f validate_host_dir_arg _iv_escape _iv_has_ctrl
 export -f validate_image_name
 export -f validate_agent_name
 export -f sanitize_branch_name

@@ -92,7 +92,7 @@ plan_number_of() {
 # Collision handling (two bodies for one NNN, etc.) is the migrator's fail-closed job, not this classifier's.
 classify_legacy_file() {
     local b="$1" num
-    local LC_ALL=C   # ASCII classes only: under a UTF-8 collating locale [a-z] over-matches (café) — force C
+    local -x LC_ALL=C   # ASCII classes only: under a UTF-8 collating locale [a-z] over-matches (café) — force C
     case "$b" in
         plan-review-*|code-review-*|pair-review-*)
             # The number may be followed by a slug (plan-42-x.md) OR go straight to .md (plan-287.md) —
@@ -128,7 +128,7 @@ classify_legacy_file() {
 #   duplicate number's reviews already follow. `10` can never see `100` (exact keys, anchored regex).
 _fallback_body_for() {
     local num="$1" base k
-    local LC_ALL=C
+    local -x LC_ALL=C
     if [[ "$num" =~ ^([0-9]+)[a-z]$ ]]; then
         base="${BASH_REMATCH[1]}"
         [[ "${body_count[$base]:-0}" -ge 1 ]] && { printf '%s\n' "$base"; return 0; }
@@ -264,12 +264,12 @@ _do_move() {
         [[ -n "$_c" && "$_c" != "." ]] || continue
         _walk="$_walk/$_c"
         if [[ -L "$_walk" ]]; then
-            printf 'skip: %s is a symlink — %s stays flat\n' "${_walk#"$dir"/}" "$src" >&2
+            printf 'skip: %s is a symlink — %s stays flat\n' "$(nyia_show_config_text "${_walk#"$dir"/}")" "$(nyia_show_config_text "$src")" >&2   # 410-safe: every name is inside nyia_show_config_text (nested substitution)
             return 2
         fi
     done
     if ! _pm_mkdir "$dir/$(dirname "$dest")" 2>/dev/null; then   # SF-4: occupied slug path → skip+warn
-        printf 'skip: cannot create %s (path occupied?) — %s stays flat\n' "$(dirname "$dest")" "$src" >&2
+        printf 'skip: cannot create %s (path occupied?) — %s stays flat\n' "$(nyia_show_config_text "$(dirname "$dest")")" "$(nyia_show_config_text "$src")" >&2   # 410-safe: every name is inside nyia_show_config_text (nested substitution)
         return 2
     fi
     srchash="$(sha256sum "$dir/$src")"; srchash="${srchash%% *}"   # SF-5: no pipeline (pipefail-safe)
@@ -277,14 +277,14 @@ _do_move() {
     # already lives there: just drop the flat duplicate. Different bytes → NEVER overwrite; stays flat, named.
     if [[ -e "$dir/$dest" || -L "$dir/$dest" ]]; then
         if [[ -L "$dir/$dest" || ! -f "$dir/$dest" ]]; then
-            printf 'skip: %s exists and is not a regular file — %s stays flat\n' "$dest" "$src" >&2; return 2
+            printf 'skip: %s exists and is not a regular file — %s stays flat\n' "$(nyia_show_config_text "$dest")" "$(nyia_show_config_text "$src")" >&2; return 2
         fi
         dsthash="$(sha256sum "$dir/$dest")"; dsthash="${dsthash%% *}"
         if [[ "$srchash" == "$dsthash" ]]; then
             [[ -n "${NYIA_MIGRATION_TRACE:-}" ]] && { printf '%s\n' "$src" >> "$NYIA_MIGRATION_TRACE" || true; }
             rm -f "$dir/$src"; return 0
         fi
-        printf 'skip: %s already exists with different content — %s stays flat (compare and merge by hand)\n' "$dest" "$src" >&2
+        printf 'skip: %s already exists with different content — %s stays flat (compare and merge by hand)\n' "$(nyia_show_config_text "$dest")" "$(nyia_show_config_text "$src")" >&2
         return 2
     fi
     # Plan 373 MF2: no-follow read of the source and no-follow write of the dest (a `cp -p` followed a
@@ -292,7 +292,7 @@ _do_move() {
     nyia_copy_control_file "$dir/$src" "$dir/$dest" || return 1
     touch -h -r "$dir/$src" "$dir/$dest" 2>/dev/null || true
     dsthash="$(sha256sum "$dir/$dest")"; dsthash="${dsthash%% *}"
-    [[ "$srchash" == "$dsthash" ]] || { printf 'verify failed: %s\n' "$src" >&2; return 1; }
+    [[ "$srchash" == "$dsthash" ]] || { printf 'verify failed: %s\n' "$(nyia_show_config_text "$src")" >&2; return 1; }
     # Observability only (SF-G2G3-2): a trace-write failure must never errexit _do_move between verify and rm.
     [[ -n "${NYIA_MIGRATION_TRACE:-}" ]] && { printf '%s\n' "$src" >> "$NYIA_MIGRATION_TRACE" || true; }
     rm -f "$dir/$src"
@@ -313,7 +313,7 @@ backfill_migrated_statuses() {
         [[ -f "$p" && ! -L "$p" ]] || continue
         res="$(backfill_plan_status "$p" 1 2>/dev/null)" || continue
         case "$res" in
-            wrote*|fixed*) IFS=$'\t' read -r _ st rel <<<"$res"; printf '  %s → %s\n' "${p#"$dir"/}" "$st" ;;   # fixed = 336 in-place repair
+            wrote*|fixed*) IFS=$'\t' read -r _ st rel <<<"$res"; printf '  %s → %s\n' "$(nyia_show_config_text "${p#"$dir"/}")" "$st" ;;   # fixed = 336 in-place repair  # 410-safe: name escaped (nested substitution)
         esac
     done
     return 0
@@ -565,17 +565,17 @@ execute_migration() {
             if [[ ${#routed_report[@]} -gt 0 ]]; then
                 printf '## Routed by fallback (no body for the exact number)\n'
                 printf 'Move a file if the guess is wrong; nothing was lost (the source is in the backup).\n\n'
-                for r in "${routed_report[@]}"; do printf -- '- %s\n' "$r"; done; printf '\n'
+                for r in "${routed_report[@]}"; do printf -- '- %s\n' "$r"; done; printf '\n'   # 410-safe: written to migration-notes.md, not the terminal
             fi
             if [[ ${#orphan_report[@]} -gt 0 ]]; then
                 printf '## Left flat — orphan reviews (no plan body, now or ever)\n'
                 printf 'They do not block anything. Delete them, or create the plan they refer to and re-run `nyia plans migrate`.\n\n'
-                for r in "${orphan_report[@]}"; do printf -- '- %s\n' "$r"; done
+                for r in "${orphan_report[@]}"; do printf -- '- %s\n' "$r"; done   # 410-safe: written to migration-notes.md, not the terminal
             fi
         } 2>/dev/null | _pm_write "$notesf" || true
         {
-            [[ ${#routed_report[@]} -gt 0 ]] && { printf 'Routed %s review(s) by fallback (no exact plan body):\n' "${#routed_report[@]}"; for r in "${routed_report[@]}"; do printf '  - %s\n' "$r"; done; }
-            [[ ${#orphan_report[@]} -gt 0 ]] && { printf 'Left flat, %s orphan review(s) (no plan body — not blocking):\n' "${#orphan_report[@]}"; for r in "${orphan_report[@]}"; do printf '  - %s\n' "$r"; done; }
+            [[ ${#routed_report[@]} -gt 0 ]] && { printf 'Routed %s review(s) by fallback (no exact plan body):\n' "${#routed_report[@]}"; for r in "${routed_report[@]}"; do printf '  - %s\n' "$(nyia_show_config_text "$r")"; done; }
+            [[ ${#orphan_report[@]} -gt 0 ]] && { printf 'Left flat, %s orphan review(s) (no plan body — not blocking):\n' "${#orphan_report[@]}"; for r in "${orphan_report[@]}"; do printf '  - %s\n' "$(nyia_show_config_text "$r")"; done; }
             printf 'See %s\n' "$notesf"
         } >&2
     elif _is_generated_file "$dir/migration-notes.md"; then
@@ -585,7 +585,7 @@ execute_migration() {
     # in migration-notes.md (that file drives the "routed by fallback" launch line and the clean-run cleanup).
     if [[ ${#skipdir_report[@]} -gt 0 ]]; then
         { printf 'Left untouched, %s non-plan director%s (not NNN-slug/plan.md — migrate by hand or keep as archive):\n' "${#skipdir_report[@]}" "$([[ ${#skipdir_report[@]} -eq 1 ]] && printf y || printf ies)"
-          for r in "${skipdir_report[@]}"; do printf '  - %s/\n' "$r"; done; } >&2
+          for r in "${skipdir_report[@]}"; do printf '  - %s/\n' "$(nyia_show_config_text "$r")"; done; } >&2
     fi
     if [[ "$remnant" -eq 0 ]]; then
         printf 'layout-v2\n' | _pm_write "$dir/.layout-v2" || return 1

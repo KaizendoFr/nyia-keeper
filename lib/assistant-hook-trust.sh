@@ -112,12 +112,18 @@ _nyia_aht_sources() {
 
 # _nyia_aht_snapshot <assistant> <scope> <root> — sets NYIA_AHT_SNAPSHOT: every file with hooks, its
 # name then its settings. Empty = no hooks.
+# Plan 389: a protected global file is read from its host-owned copy (what the session sees), under
+# the same name, so an approval given before the protection still matches.
 _nyia_aht_snapshot() {
-    local rel kind found
+    local rel kind found src
     NYIA_AHT_SNAPSHOT=""
     while read -r rel kind; do
         [[ -n "$rel" ]] || continue
-        found="$(_nyia_aht_extract "$3" "$rel" "$kind")"
+        src="$3"
+        if [[ "$2" == global ]] && declare -f nyia_pc_source_root >/dev/null 2>&1; then
+            src="$(nyia_pc_source_root "$1" "$3" "$rel")" || src="$3"
+        fi
+        found="$(_nyia_aht_extract "$src" "$rel" "$kind")"
         [[ -n "$found" ]] && NYIA_AHT_SNAPSHOT+="$3/$rel:"$'\n'"$found"$'\n'
     done < <(_nyia_aht_sources "$1" "$2")
     return 0

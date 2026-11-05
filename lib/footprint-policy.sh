@@ -50,8 +50,8 @@ _fp_hide_denies() {
 
 # _fp_is_md_name <name> / _fp_has_cntrl <s> — byte-wise (LC_ALL=C) checks: under a UTF-8 collating
 # locale [A-Za-z] also matches accented letters. "local" keeps LC_ALL from leaking to the caller.
-_fp_is_md_name() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_-]+\.md$ ]]; }
-_fp_has_cntrl()  { local LC_ALL=C; [[ "$1" =~ [[:cntrl:]] ]]; }
+_fp_is_md_name() { local -x LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_-]+\.md$ ]]; }
+_fp_has_cntrl()  { local -x LC_ALL=C; [[ "$1" =~ [[:cntrl:]] ]]; }
 
 # nyia_hide_mode <project> [quiet] — off | local. --hide (NYIA_HIDE_FOOTPRINT_CLI) wins over config.
 nyia_hide_mode() {
@@ -150,7 +150,9 @@ _fp_exclude_target() {
     while [[ "$d" != "$top" && ! -e "$d/.git" && ! -L "$d/.git" ]]; do d="${d%/*}"; done
     [[ "$d" == "$top" ]] || return 1
     [[ -d "$top/.git" && ! -L "$top/.git" ]] || return 1
-    [[ ! -e "$top/.git/commondir" && ! -L "$top/.git/commondir" ]] || return 1
+    # Plan 425: the launch leaves the placeholder in every repo it binds; anything else redirects.
+    [[ ! -e "$top/.git/commondir" && ! -L "$top/.git/commondir" ]] \
+        || _nyia_hg_is_placeholder "$(_nyia_hg_read_value "$top/.git" commondir 2>/dev/null)" || return 1
     common="$(nyia_host_git "$proj" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
     [[ "$(nyia_physical_path "$common")" == "$top/.git" ]] || return 1
     # --git-path canonicalizes THROUGH a planted .git/info link; --git-common-dir does not.

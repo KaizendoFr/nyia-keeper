@@ -15,6 +15,12 @@ fi
 if ! declare -f nyia_safe_write_under >/dev/null 2>&1; then
     source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
 fi
+# Plan 388: the exclusions.conf gate and the nested-project discovery (lib/project-trust.sh).
+declare -f nyia_pt_gate_exclusions >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/project-trust.sh" 2>/dev/null || true
+# Plan 410: fail closed when the escaper lib could not be loaded (never print the raw text).
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
 
 # Inline fallback if portable_sha256sum not yet defined (defensive for isolated sourcing)
 if ! declare -f portable_sha256sum >/dev/null 2>&1; then
@@ -63,7 +69,9 @@ EXCL_CACHE_VERSION="7"   # 6: Plan 373 matcher (`!` overrides live; upgrade noti
 # The scan mode (std|deep) is part of the key: a cache from the other mode is rescanned.
 compute_cache_key() {
     local project_path="${1:-$(pwd)}"
-    local conf_file="$project_path/.nyiakeeper/exclusions.conf" mode
+    local conf_file mode
+    # Plan 388: the content the scan uses (the gate's snapshot, when set), not the in-project file.
+    _exclusion_conf_file "$project_path"; conf_file="$REPLY"
     exclusion_scan_mode; mode="$REPLY"
     if [[ -f "$conf_file" ]]; then
         echo "${EXCL_CACHE_VERSION}:$mode:$(cksum "$conf_file" 2>/dev/null | cut -d' ' -f1-2)"
@@ -89,7 +97,8 @@ exclusion_deep_scan_conf() {
 # exclusion_deep_scan_setting — REPLY = the raw value of the last setting line ("" when
 # absent). A literal parse: the file is never sourced (a value is text, never run).
 exclusion_deep_scan_setting() {
-    local line conf LC_ALL=C
+    local -x LC_ALL=C
+    local line conf
     REPLY=""
     conf="$(exclusion_deep_scan_conf)"
     [[ -f "$conf" && -r "$conf" ]] || return 0
@@ -132,8 +141,7 @@ exclusion_deep_scan_notice() {
     case "$REPLY" in
         true) echo "Nyia Keeper: deep exclusion scan on ($EXCL_DEEP_SCAN_KEY in $(exclusion_deep_scan_conf)): dependency dirs (node_modules ...) are searched too; a fresh scan of a large one takes 1-2 s more" >&2 ;;
         false|"") ;;
-        *) nyia_display_safe "$REPLY"
-           echo "Nyia Keeper: Warning: $EXCL_DEEP_SCAN_KEY='$REPLY' in $(exclusion_deep_scan_conf) is not true or false; the deep scan stays off" >&2 ;;
+        *) echo "Nyia Keeper: Warning: $EXCL_DEEP_SCAN_KEY='$(nyia_show_config_text "$REPLY")' in $(nyia_show_config_text "$(exclusion_deep_scan_conf)") is not true or false; the deep scan stays off" >&2 ;;
     esac
 }
 
@@ -397,7 +405,8 @@ exclusion_conf_check_limits() {
 # _exclusion_conf_patterns_within_limits <conf> — the per-pattern length (in BYTES:
 # LC_ALL=C) and the pattern count, comments and blank lines not counted.
 _exclusion_conf_patterns_within_limits() {
-    local line count=0 max_len="${EXCLUSION_PATTERN_MAX_BYTES:-4096}" LC_ALL=C
+    local -x LC_ALL=C
+    local line count=0 max_len="${EXCLUSION_PATTERN_MAX_BYTES:-4096}"
     local max_n="${EXCLUSION_CONF_MAX_PATTERNS:-1000}"
     while IFS= read -r line || [[ -n "$line" ]]; do
         _exclusion_trim "$line"
@@ -528,22 +537,165 @@ get_builtin_exclusion_file_paths() {
     echo ".nyiakeeper/creds/env"
 }
 
+# ---- Plan 409 (R4, R4b): a planted entry at a stubbed creds/env path ---------------------------
+# A box can plant a link (or a dir / FIFO / socket) at .nyiakeeper/private/creds/env or
+# .nyiakeeper/creds/env. Following it (`[[ -e ]]`) made Docker bind the stub over a container path
+# that is a symlink: runc "file exists" on EVERY later launch. Owner decision Q-409-1 (b): such an
+# entry is RENAMED ASIDE on the host (the entry itself, never its target; one rename(2) in a pinned
+# dir; nothing is ever deleted), one warning, and the launch continues. A linked or non-directory
+# PARENT is never renamed nor written through: refused only when env resolves through it.
+
+# nyia_creds_env_moved_name — REPLY = env.nyia-moved-<UTC>-<16 hex from /dev/urandom>. The 64-bit
+# random part is the destination guarantee: rename(2) replaces an existing destination, and no other
+# process knows the name before it exists (a pre-check catches an accidental clash).
+nyia_creds_env_moved_name() {
+    local ts hex
+    ts=$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null) || return 1
+    hex=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null) || return 1
+    hex="${hex//[!0-9a-f]/}"
+    [[ ${#hex} -eq 16 && "$ts" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
+    REPLY="env.nyia-moved-$ts-$hex"
+}
+
+# _nyia_entry_kind <path> — REPLY = absent | regular | link | directory | special file.
+# lstat-style tests only: never follows the entry, never opens it (a FIFO would block).
+_nyia_entry_kind() {
+    if [[ -L "$1" ]]; then REPLY="link"
+    elif [[ ! -e "$1" ]]; then REPLY="absent"
+    elif [[ -f "$1" ]]; then REPLY="regular"
+    elif [[ -d "$1" ]]; then REPLY="directory"
+    else REPLY="special file"; fi
+}
+
+_nyia_stub_shown() {   # <path> — REPLY = the path fit for the terminal (escaped)
+    if declare -F nyia_escape_text >/dev/null 2>&1 && nyia_escape_text "$1"; then return 0; fi
+    printf -v REPLY '%q' "$1"
+}
+
+# _nyia_stub_first_bad_parent <base> <rel_dir> — walk from <base>: 0 every component is a real dir;
+# 1 the FIRST link / non-directory component is in REPLY (_NYIA_BAD_KIND = link|file); 2 a component
+# is absent (nothing below it to hide).
+_nyia_stub_first_bad_parent() {
+    local cur="$1" rest="$2" comp
+    while [[ -n "$rest" ]]; do
+        comp="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        cur="$cur/$comp"
+        if [[ -L "$cur" ]]; then REPLY="$cur"; _NYIA_BAD_KIND=link; return 1
+        elif [[ ! -e "$cur" ]]; then return 2
+        elif [[ ! -d "$cur" ]]; then REPLY="$cur"; _NYIA_BAD_KIND=file; return 1; fi
+    done
+    return 0
+}
+
+# _nyia_stub_move_aside <base> <rel_dir> — rename <base>/<rel_dir>/env aside, in a subshell pinned
+# to that checked directory, on bare names. Prints the kind and the new name (2 lines) on success.
+# Exit: 0 moved | 1 rename failed | 2 a REGULAR file was moved (source swap) | 3 pinned cd refused |
+# 4 the new name exists | 5 env is now a regular file (not moved) | 6 env is now absent | 7 no name.
+_nyia_stub_move_aside() {
+    local dir="$1/$2" canon name
+    # The expected physical dir is built from the ROOT's physical path plus the checked relative
+    # components (as nyia_safe_write_under does): resolving "$dir" itself would follow a parent that
+    # a running box swapped for a link after the walk, and the check would then prove nothing.
+    canon=$(nyia_physical_path "$1") || return 3
+    canon="$canon/$2"
+    nyia_creds_env_moved_name || return 7
+    name="$REPLY"
+    (
+        nyia_pinned_cd "$dir" "$canon" || exit 3
+        _nyia_entry_kind ./env
+        case "$REPLY" in regular) exit 5 ;; absent) exit 6 ;; esac
+        printf '%s\n%s\n' "$REPLY" "$name"
+        [[ ! -e "./$name" && ! -L "./$name" ]] || exit 4
+        nyia_rename_nofollow ./env "./$name" || exit 1
+        # rename(2) moves whatever is at env at that instant: classify what was moved, no follow.
+        _nyia_entry_kind "./$name"
+        [[ "$REPLY" == regular ]] && exit 2
+        exit 0
+    )
+}
+
+# Move notices are also kept in _NYIA_STUB_NOTICES (a string: survives a re-source of this lib), so a
+# caller that ran the scan with stderr silenced (the first-run exclusions_init in the launcher) can
+# print them once afterwards with nyia_stub_flush_notices.
+_nyia_stub_notice() {
+    echo "$1" >&2
+    _NYIA_STUB_NOTICES="${_NYIA_STUB_NOTICES:-}$1"$'\n'
+}
+nyia_stub_flush_notices() {
+    [[ -n "${_NYIA_STUB_NOTICES:-}" ]] && printf '%s' "$_NYIA_STUB_NOTICES" >&2
+    _NYIA_STUB_NOTICES=""
+    return 0
+}
+
+# _nyia_builtin_stub_decide <base> <rel> — 0 with _NYIA_STUB_DO=1 (stub it) or 0 (nothing to stub);
+# 1 = refuse (one message on stderr; fail closed: no bind is handed to Docker over a link).
+_nyia_builtin_stub_decide() {
+    local base="$1" rel="$2" dir="${2%/*}" path="$1/$2" shown bad out rc kind name
+    _NYIA_STUB_DO=0
+    _nyia_stub_shown "$path"; shown="$REPLY"
+    _nyia_stub_first_bad_parent "$base" "$dir"; rc=$?
+    if (( rc == 2 )); then return 0; fi
+    if (( rc == 1 )); then
+        bad="$REPLY"
+        # R4b: never renamed, never written through. Refused only in today's runc-failing case.
+        [[ -e "$path" || -L "$path" ]] || return 0
+        _nyia_stub_shown "$bad"
+        if [[ "$_NYIA_BAD_KIND" == link ]]; then
+            echo "Nyia Keeper: refusing to continue: $REPLY is a link, so $shown cannot be hidden from the assistant; remove that link on the host (the link itself, not its target)" >&2
+        else
+            echo "Nyia Keeper: refusing to continue: $REPLY is not a directory, so $shown cannot be hidden from the assistant; move it out of the way on the host" >&2
+        fi
+        return 1
+    fi
+    _nyia_entry_kind "$path"
+    case "$REPLY" in
+        absent) return 0 ;;
+        regular) _NYIA_STUB_DO=1; return 0 ;;
+    esac
+    rc=0; out=$(_nyia_stub_move_aside "$base" "$dir") || rc=$?
+    kind="${out%%$'\n'*}"; name="${out#*$'\n'}"; [[ "$out" == *$'\n'* ]] || name=""
+    case "$rc" in
+        0) _nyia_stub_notice "Nyia Keeper: moved aside a planted $kind at $shown -> $name (not a credentials file)" ;;
+        5) _NYIA_STUB_DO=1; return 0 ;;
+        6) return 0 ;;
+        2)
+            _nyia_stub_shown "$base/$dir/$name"
+            echo "Nyia Keeper: refusing to continue: a regular file replaced the planted entry at $shown while it was being moved; it is kept intact as $REPLY: check it, then rename it back to $shown" >&2
+            return 1 ;;
+        4) echo "Nyia Keeper: cannot move aside the planted entry at $shown: the new name $name already exists; refusing to continue" >&2; return 1 ;;
+        3) echo "Nyia Keeper: cannot move aside the planted entry at $shown: its directory moved or is a link; refusing to continue" >&2; return 1 ;;
+        *) echo "Nyia Keeper: cannot move aside the planted entry at $shown (rename failed); refusing to continue" >&2; return 1 ;;
+    esac
+    # After the move, env itself once more with the normal rule (no second move, no loop).
+    _nyia_entry_kind "$path"
+    case "$REPLY" in
+        absent) return 0 ;;
+        regular) _NYIA_STUB_DO=1; return 0 ;;
+    esac
+    echo "Nyia Keeper: refusing to continue: a new $REPLY appeared at $shown after the planted entry was moved aside ($name); remove it on the host" >&2
+    return 1
+}
+
 # Apply the built-in (non-overridable) file-path exclusions to VOLUME_ARGS.
 # Runs on EVERY launch — deliberately INDEPENDENT of the exclusions cache and of
 # exclusions.conf `!` overrides — so the raw creds/env file is ALWAYS stubbed, even
 # on a cache hit or when a user tries to re-include it. Idempotent: dedups against
 # VOLUME_ARGS so a duplicate `-v` (which docker rejects) is never emitted.
+# Plan 409: a planted link / non-regular entry is moved aside first (see above); returns 1 when the
+# launch must be refused (every caller propagates it).
 # $1 = filesystem base path, $2 = container path for that base.
 apply_builtin_file_exclusions() {
     local base_path="$1"
     local container_path="$2"
     local placeholder="$NYIA_STUB_FILE"
-    local rel spec a found
+    local rel spec a found refused=0
     while IFS= read -r rel; do
         [[ -z "$rel" ]] && continue
-        # Only stub if the real file exists (nothing to hide otherwise; mounting a
-        # placeholder over a container path replaces what the container sees there).
-        [[ -e "$base_path/$rel" ]] || continue
+        # Only stub a real regular file (nothing to hide otherwise; mounting a placeholder over a
+        # container path replaces what the container sees there). Never follows the leaf (Plan 409).
+        _nyia_builtin_stub_decide "$base_path" "$rel" || { refused=1; continue; }
+        [[ "$_NYIA_STUB_DO" == 1 ]] || continue
         spec="$placeholder:$container_path/$rel:ro"
         found=0
         for a in "${VOLUME_ARGS[@]}"; do
@@ -553,6 +705,7 @@ apply_builtin_file_exclusions() {
         VOLUME_ARGS+=("-v" "$spec")
         print_verbose "Excluding file (built-in security): $rel"
     done < <(get_builtin_exclusion_file_paths)
+    return "$refused"
 }
 
 # Get user-defined directory exclusion patterns that need `find -path` on `-type d`
@@ -1090,7 +1243,8 @@ _NYIA_BIDI_SEQS=($'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad'
 # holding a control byte (ESC, CR, LF, TAB, DEL...) or a bidi control is shown as a
 # shell-quoted $'...' string (every such byte visible as an escape); other text as is.
 nyia_display_safe() {
-    local LC_ALL=C seq
+    local -x LC_ALL=C
+    local seq
     REPLY="$1"
     if [[ ! "$1" =~ [[:cntrl:]] ]]; then
         for seq in "${_NYIA_BIDI_SEQS[@]}"; do [[ "$1" == *"$seq"* ]] && break; seq=""; done
@@ -1131,7 +1285,7 @@ nyia_ensure_control_files() {
         _exclusions_conf_template | _create_absent_control_file "$base" exclusions.conf || return 1
     fi
     # Plan 376 R0a: the read-only bind needs a source, or Docker would leave a root-owned one. An
-    # existing file is never rewritten. The comment-only template means normal mode (R0b).
+    # existing file is never rewritten. The template has no repository line: normal mode (R0b, R1).
     if [[ ! -e "$base/.nyiakeeper/workspace.conf" ]]; then
         nyia_workspace_conf_template | _create_absent_control_file "$base" workspace.conf || return 1
     fi
@@ -1609,12 +1763,19 @@ exclusion_preview_scan() {
     EXCLUSION_SCAN_REFUSED=false
     nyia_control_path_guard "$1" || return 1
     _stub_setup_or_fail "$1" || return 1
+    # Plan 388: what a launch would use (approved conf or fallback), checked without a write or a question.
+    local _NYIA_EXCL_CONF_BASE="${_NYIA_EXCL_CONF_BASE:-}" _NYIA_EXCL_CONF_FILE="${_NYIA_EXCL_CONF_FILE:-}" _pv_tmp=""
+    if [[ "$_NYIA_EXCL_CONF_BASE" != "$1" ]] && declare -f nyia_pt_gate_exclusions >/dev/null 2>&1; then
+        nyia_pt_gate_exclusions "$1" check || return 1
+        _NYIA_EXCL_CONF_BASE="$1"; _NYIA_EXCL_CONF_FILE="$REPLY"; _pv_tmp="$REPLY"
+    fi
     scan_exclusions "$1" "$2"
+    [[ -z "$_pv_tmp" ]] || rm -f -- "$_pv_tmp"
     if [[ "$EXCLUSION_SCAN_REFUSED" == "true" ]]; then
         VOLUME_ARGS=()
         return 1
     fi
-    apply_builtin_file_exclusions "$1" "$2"
+    apply_builtin_file_exclusions "$1" "$2" || { VOLUME_ARGS=(); return 1; }
 }
 
 # _cached_lists_exist <base> <files_csv> <dirs_csv> — 0 when every cached path still
@@ -1664,6 +1825,18 @@ create_volume_args() {
 
     _root_mount_preflight "$project_path" || return 1
     VOLUME_ARGS=("-v" "$project_path:$container_path:rw")
+    # Plan 388 R5b: the scan, the cache key and the cache all read the content the gate verified (a
+    # host-private snapshot): the approved conf, or the most hiding fallback. Local: dynamic scope covers
+    # every reader below; a caller's own pair for this base (a workspace member's snapshot) is kept.
+    local _NYIA_EXCL_CONF_BASE="${_NYIA_EXCL_CONF_BASE:-}" _NYIA_EXCL_CONF_FILE="${_NYIA_EXCL_CONF_FILE:-}" _cva_snap=""
+    if [[ "$ENABLE_MOUNT_EXCLUSIONS" == "true" && "$_NYIA_EXCL_CONF_BASE" != "$project_path" ]]; then
+        if ! declare -f nyia_pt_gate_exclusions >/dev/null 2>&1 || ! nyia_pt_gate_exclusions "$project_path" launch; then
+            VOLUME_ARGS=()
+            echo "Nyia Keeper: refusing to launch: the exclusions of $project_path could not be checked" >&2
+            return 1
+        fi
+        _NYIA_EXCL_CONF_BASE="$project_path"; _NYIA_EXCL_CONF_FILE="$REPLY"; _cva_snap="$REPLY"
+    fi
 
     if [[ "$ENABLE_MOUNT_EXCLUSIONS" == "true" ]]; then
         [[ -n "${EXCLUSION_SCAN_MODE:-}" ]] || exclusion_deep_scan_notice   # once per launch
@@ -1678,9 +1851,58 @@ create_volume_args() {
 
     # SECURITY (Plan 314): built-in creds/env stub — applied on every path (cache hit,
     # fresh scan, exclusions disabled), independent of the cache and of any `!` override.
-    apply_builtin_file_exclusions "$project_path" "$container_path"
+    apply_builtin_file_exclusions "$project_path" "$container_path" || { VOLUME_ARGS=(); return 1; }
+    # Plan 388 OWNER-3: an undeclared nested project gets the root's control-file protections too.
+    nyia_protect_undeclared_nested "$project_path" "$container_path" || return 1
     # Plan 373 R4: last, exclusions on or off, so it replaces any mount at its destinations.
-    apply_control_file_protections "$project_path" "$container_path" root
+    apply_control_file_protections "$project_path" "$container_path" root || return 1
+    # The per-launch snapshot (Plan 388) is not mounted: drop it (a refused launch leaves it; swept later).
+    [[ -z "$_cva_snap" ]] || rm -f -- "$_cva_snap"
+    return 0
+}
+
+# nyia_protect_undeclared_nested <base> <container_path> — Plan 388 OWNER-3 (verifier f3): a dir below
+# <base> holding its own .nyiakeeper/ is a project of its own, launched later on its own; through the
+# outer mount its exclusions.conf was a plain writable file (`!.env` planted from the outer session
+# un-hid .env at its next launch). Each such dir gets the control-file mounts at its path (as a nested
+# workspace repo does, Plan 373), and its conf is checked against its own trust record (recorded when
+# it only narrows; a widening change is asked about, or refused at its own launch). A dir already hidden
+# by the scan is skipped. 1 (VOLUME_ARGS empty) = refuse the launch.
+nyia_protect_undeclared_nested() {
+    local base="$1" cpath="$2" rel p alias
+    declare -f nyia_pt_nested_nyia_dirs >/dev/null 2>&1 || return 0
+    while IFS= read -r -d '' rel <&3; do   # fd 3: the gate may ask on stdin
+        [[ -n "$rel" ]] || continue
+        if ! _exclusion_name_is_safe "$rel"; then
+            _nyia_dest_hidden "$cpath/$rel" && continue
+            VOLUME_ARGS=()
+            nyia_display_safe "$rel"
+            echo "Nyia Keeper: refusing to launch: the nested project $REPLY has a control character, ',' or ':' in its path; rename it on the host" >&2
+            return 1
+        fi
+        p="$base/$rel"; alias="$cpath/$rel"
+        _nyia_dest_hidden "$alias" && continue
+        nyia_control_path_guard "$p" || { VOLUME_ARGS=(); return 1; }
+        _ensure_control_files_or_fail "$p" false || return 1
+        if ! nyia_pt_gate_exclusions "$p" record; then VOLUME_ARGS=(); return 1; fi
+        apply_control_file_protections "$p" "$alias" repo rw
+        print_verbose "Protected the control files of the nested project $rel"
+    done 3< <(nyia_pt_nested_nyia_dirs "$base")
+    return 0
+}
+
+# _nyia_dest_hidden <container_path> — 0 when a dir placeholder or a tmpfs is mounted at it or at one of
+# its parents (same rule as workspace.sh _volume_dest_hidden, which this lib must not depend on).
+_nyia_dest_hidden() {
+    local i spec dst
+    for (( i = 0; i < ${#VOLUME_ARGS[@]}; i++ )); do
+        spec="${VOLUME_ARGS[i+1]:-}"
+        [[ "${VOLUME_ARGS[i]}" == "-v" && "$spec" == "$NYIA_STUB_DIR:"* ]] \
+            || [[ "${VOLUME_ARGS[i]}" == "--mount" && "$spec" == type=tmpfs,* ]] || continue
+        _volume_arg_destination "${VOLUME_ARGS[i]}" "$spec"; dst="$REPLY"
+        [[ "$1" == "$dst" || "$1" == "$dst/"* ]] && return 0
+    done
+    return 1
 }
 
 # _root_mount_preflight <project> — reset the scan globals, run the control-path guard
@@ -1818,9 +2040,11 @@ append_repo_volume_args() {
         return 0
     fi
     _repo_exclusion_mounts "$repo_path" "$container_subpath" || return 1
+    # Plan 418 R2d: the member's old vibe session logs are hidden from the workspace box.
+    _nyia_member_hide_vibe_logs "$repo_path" "$container_subpath" "$mount_mode" || { VOLUME_ARGS=(); return 1; }
 
     # SECURITY (Plan 314): creds/env stub — a hard floor, exclusions on or off.
-    apply_builtin_file_exclusions "$repo_path" "$container_subpath"
+    apply_builtin_file_exclusions "$repo_path" "$container_subpath" || { VOLUME_ARGS=(); return 1; }
     # Plan 373 step 10 (R4): last, exclusions on or off, like the root.
     _repo_gets_control_files "$mount_mode" || return 0
     apply_control_file_protections "$repo_path" "$container_subpath" repo
@@ -1917,7 +2141,8 @@ NYIA_MEMBER_MARKER=".nyiakeeper-workspace-member"
 # nyia_member_id <real_path> — REPLY = the sanitised basename; 1 when that is not a valid id (empty, or
 # over 40 characters). WHY refuse and not cut: a shortened id would point at another member's state.
 nyia_member_id() {
-    local LC_ALL=C name="${1##*/}"
+    local -x LC_ALL=C
+    local name="${1##*/}"
     name="${name,,}"
     name="${name//[^a-z0-9-]/-}"
     while [[ "$name" == *--* ]]; do name="${name//--/-}"; done
@@ -1929,7 +2154,7 @@ nyia_member_id() {
 # nyia_member_nyia_dir <root> <id> — P5: prints <root>/.nyiakeeper/projects/<id>, created no-follow. The
 # root is container-writable, so a link anywhere on the way refuses.
 nyia_member_nyia_dir() {
-    local LC_ALL=C
+    local -x LC_ALL=C
     [[ "$2" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || return 1
     nyia_safe_mkdir_under "$1" ".nyiakeeper/projects/$2" || return 1
     printf '%s/.nyiakeeper/projects/%s\n' "$1" "$2"
@@ -2005,6 +2230,57 @@ _nyia_member_hide() {
     done < <(nyia_member_override_paths)
 }
 
+# _nyia_member_hide_vibe_logs <repo> <cpath> [ro|rw] — Plan 418 R2d, for a member that is not consolidated (a
+# consolidated one has its whole .nyiakeeper and .vibe hidden already): its OLD vibe session logs, never
+# migrated (owner decision D-20261103-owner-418-5), get the read-only placeholder in the workspace box.
+# <repo>/.nyiakeeper/vibe/logs is created first (no-follow) when <repo>/.nyiakeeper is a real dir, so a dir
+# an old box creates there after the workspace started is hidden too. Not in an ro member: nothing is ever
+# written into an ro repo (docs/WORKSPACE.md); there an existing dir is masked, a later one is a residual; .vibe/logs only when it exists (no
+# supported Nyia creates it). A link or another type on the way refuses the launch (Docker resolves a
+# bind destination). 1 = refuse.
+_nyia_member_hide_vibe_logs() {
+    local p pre comp rest kind REPLY
+    if [[ "${3:-rw}" != ro ]] && _nyia_member_path_kind "$1/.nyiakeeper" && [[ "$REPLY" == dir ]]; then
+        if ! nyia_safe_mkdir_under "$1" .nyiakeeper/vibe/logs >/dev/null 2>&1; then
+            echo "Nyia Keeper: refusing to launch: cannot create $1/.nyiakeeper/vibe/logs (a symlink or a file on the way? remove it on the host)" >&2
+            return 1
+        fi
+    fi
+    for p in .nyiakeeper/vibe/logs .vibe/logs; do
+        pre="$1"; rest="$p"; kind=absent
+        while [[ -n "$rest" ]]; do
+            comp="${rest%%/*}"; [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+            pre="$pre/$comp"
+            _nyia_member_path_kind "$pre" || { echo "Nyia Keeper: refusing to launch: $pre is a symlink or not a file or directory (remove it on the host)" >&2; return 1; }
+            kind="$REPLY"
+            [[ "$kind" == dir ]] && continue
+            [[ "$kind" == absent ]] && break
+            [[ -z "$rest" ]] || { kind=absent; break; }   # a file above the logs dir: nothing there to hide
+            echo "Nyia Keeper: refusing to launch: $pre is not a directory (remove it on the host)" >&2
+            return 1
+        done
+        [[ "$kind" == dir ]] || continue
+        # Already hidden: the member's own exclusions put the placeholder over this dir or a parent. A
+        # mount inside that read-only placeholder would need a mountpoint Docker cannot create.
+        _nyia_stub_covers "$2/$p" && continue
+        _volume_args_drop_destination "$2/$p"
+        _volume_args_drop_under "$2/$p"
+        VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$2/$p:ro")
+    done
+    return 0
+}
+
+# _nyia_stub_covers <dest> — 0 when VOLUME_ARGS binds the dir placeholder at <dest> or at a parent of it.
+_nyia_stub_covers() {
+    local i d
+    for (( i = 0; i + 1 < ${#VOLUME_ARGS[@]}; i++ )); do
+        [[ "${VOLUME_ARGS[i]}" == -v && "${VOLUME_ARGS[i+1]}" == "$NYIA_STUB_DIR:"*":ro" ]] || continue
+        d="${VOLUME_ARGS[i+1]#"$NYIA_STUB_DIR:"}"; d="${d%:ro}"
+        [[ "$1" == "$d" || "$1" == "$d/"* ]] && return 0
+    done
+    return 1
+}
+
 # _nyia_member_mounts <repo> <cpath> — what follows the base mount of a consolidated member: exclusions
 # from the root's copy, the creds floor, the hiding, and the stub over the root's copy. Reads the root
 # and its container path from build_workspace_volume_args (dynamic scope).
@@ -2022,7 +2298,7 @@ _nyia_member_mounts() {
     fi
     rm -f -- "$conf"
     (( rc == 0 )) || return 1
-    apply_builtin_file_exclusions "$1" "$2"
+    apply_builtin_file_exclusions "$1" "$2" || return 1
     _nyia_member_hide "$1" "$2" || return 1
     VOLUME_ARGS+=("-v" "$NYIA_CONTROL_STUB_FILE:$_NYIA_WS_ROOT_CP/.nyiakeeper/projects/$id/exclusions.conf:ro")
 }
@@ -2040,7 +2316,23 @@ _repo_exclusion_mounts() {
         print_verbose "Mount exclusions disabled, skipping repo exclusion scanning"
         return 0
     fi
+    # Plan 388 SF1: a member's own exclusions.conf is container-writable like the root's (an rw member
+    # through its mount, any member through a session in it), so it goes through the same gate: the scan
+    # reads the host-private snapshot of what was verified (the approved conf, or the most hiding
+    # fallback), and the record is the member's own (its P2 state dir). Local: the root's pair stays; a
+    # caller's pair for this base is kept (a consolidated member: the host snapshot of projects/<id>/).
+    local _NYIA_EXCL_CONF_BASE="${_NYIA_EXCL_CONF_BASE:-}" _NYIA_EXCL_CONF_FILE="${_NYIA_EXCL_CONF_FILE:-}" snap=""
+    if [[ "$_NYIA_EXCL_CONF_BASE" != "$1" ]]; then
+        if ! declare -f nyia_pt_gate_exclusions >/dev/null 2>&1 || ! nyia_pt_gate_exclusions "$1" launch; then
+            VOLUME_ARGS=()
+            nyia_display_safe "$1"
+            echo "Nyia Keeper: refusing to launch: the exclusions of $REPLY could not be checked" >&2
+            return 1
+        fi
+        _NYIA_EXCL_CONF_BASE="$1"; _NYIA_EXCL_CONF_FILE="$REPLY"; snap="$REPLY"
+    fi
     scan_exclusions "$1" "$2"
+    [[ -z "$snap" ]] || rm -f -- "$snap"   # not mounted: the scan was its only reader
     # Plan 373 name guard: an unsafe matched name at the repo root refuses the launch.
     if [[ "$EXCLUSION_SCAN_REFUSED" == "true" ]]; then
         VOLUME_ARGS=()

@@ -4,9 +4,9 @@ Workspace mode allows a single Nyia Keeper session to work across multiple relat
 
 ## Quick Start
 
-1. Add your repositories with `--workspace-edit`:
+1. Add your repositories with `nyia workspace edit` (from the project directory, or with `--path <dir>`):
 ```bash
-nyia-claude --workspace-edit
+nyia workspace edit
 ```
 ```
 # Paths to additional repositories: <path> <ro|rw>
@@ -40,19 +40,27 @@ The launch prints the real paths, modes and other changed lines, then asks `y/N`
 
 | Situation                               | Result |
 |-----------------------------------------|--------|
-| Saved with `--workspace-edit`           | no prompt |
+| Saved with `nyia workspace edit`        | no prompt |
 | Hand edit, or a conf from a clone       | asks once |
 | A listed symlink now points elsewhere   | asks once |
 | Project folder moved                    | asks once |
-| No terminal (CI, scripts)               | launch refused; run `--workspace-edit` once in a terminal |
+| No terminal (CI, scripts)               | launch refused; run `nyia workspace edit` once in a terminal |
 | Conf or repo path changes during launch | launch refused; run again |
 
 `nyia exclusions` and `nyia git-history` never prompt: an unapproved conf means a plain project, with a notice.
 
-| Command            | Effect |
-|--------------------|--------|
-| `--workspace-edit` | Opens a private copy in `$VISUAL`, `$EDITOR` or `vi`, validates, writes in place, records approval. Needs a terminal. |
-| `--workspace-init` | Writes the template. Accepts a comment-only file; refuses repository lines or directives. |
+A workspace belongs to the project, not to an assistant: the conf and its approval are the same for
+every `nyia-<assistant>`. So the commands live in `nyia`. Each takes `--path <dir>` (default: the current
+directory); `nyia --path <dir> workspace <command>` works too.
+
+| Command                 | Effect |
+|-------------------------|--------|
+| `nyia workspace edit`   | Opens a private copy in `$VISUAL`, `$EDITOR` or `vi`, validates, writes in place, records approval. Needs a terminal. |
+| `nyia workspace init`   | Writes the template, which sets `consolidated=true` and `sync_branches=false`. Accepts a comment-only file or a template Nyia wrote; refuses any other repository line or directive. |
+| `nyia workspace status` | Read-only. Prints the mode (`none`, `template`, `workspace`), each repository with `ro`/`rw`, `consolidated`, and the approval (`approved`, `changed since approval`, `never approved`, `could not tell`). Never writes and never asks. Exit 1 only when the conf cannot be read or parsed. |
+
+All three refuse the home directory (or a directory containing the Nyia home) and a consolidated
+member, before anything is read or written.
 
 ## Configuration File Format
 
@@ -86,7 +94,7 @@ Directives use `key=value` format and control workspace behavior:
 | Directive | Values | Default | Effect |
 |-----------|--------|---------|--------|
 | `sync_branches` | `true` / `false` | `false` | Auto-sync RW repo branches to work branch |
-| `consolidated` | `true` / `false` | `false` | The root holds the members' Nyia state ([Consolidated Mode](#consolidated-mode)). Another value refuses the launch |
+| `consolidated` | `true` / `false` | `false` (the template writes `true`) | The root holds the members' Nyia state ([Consolidated Mode](#consolidated-mode)). Another value refuses the launch |
 
 Directives can appear anywhere in the file (before, after, or between repo entries).
 
@@ -181,6 +189,13 @@ workspace/.nyiakeeper/exclusions.conf  # Applied to main workspace
 ```
 
 Built-in security exclusions (`.env`, `.key`, `.pem`, etc.) are applied to all mounts (both RO and RW). Edit each `exclusions.conf` on the host: inside the container it is a placeholder. Each launch creates `<repo>/.nyiakeeper/exclusions.conf` (commented header) in every RW repository that has none, so a session cannot plant one for the next launch; list a repository that is not for assistant work as RO, and nothing is written into it (unless it lies inside an RW mount, such as the workspace root: there it is writable for the assistant, so it gets the conf too). A created `.nyiakeeper/` is also added to the repository's `.git/info/exclude`. An RW repository whose directory you cannot write refuses the launch: make it writable, or list it as RO. Check the result with `nyia exclusions list`. For full details, see [MOUNT_EXCLUSIONS.md](MOUNT_EXCLUSIONS.md).
+
+### History
+
+A workspace has its own history. It does not see the history of its member projects. Open a project alone
+to see its history. The workspace's history is keyed by the workspace root (Plan 418). A member's old vibe
+session logs (`.nyiakeeper/vibe/logs`, `.vibe/logs`) are hidden from the workspace box; you can delete
+them by hand.
 
 ## RO vs RW Behavior Summary
 

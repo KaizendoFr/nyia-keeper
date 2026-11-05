@@ -34,7 +34,12 @@ if [[ ! -f "$ASSISTANT_CONFIG" ]]; then
     nyia_home=$(get_nyiakeeper_home 2>/dev/null)
     default_config="$nyia_home/config/${assistant_name}.conf"
     
-    if [[ -f "$default_config" ]]; then
+    # Plan 419: codex.conf is not generated while a legacy openai-codex.conf could not be migrated;
+    # read the legacy file as before (the launch prints the one "could not migrate" warning).
+    legacy_codex_config="$(dirname "$ASSISTANT_CONFIG")/openai-codex.conf"
+    if [[ "$assistant_name" == codex && -f "$legacy_codex_config" ]]; then
+        ASSISTANT_CONFIG="$legacy_codex_config"
+    elif [[ -f "$default_config" ]]; then
         print_info "Configuration not found at: $ASSISTANT_CONFIG"
         print_info "Using default configuration: $default_config"
         ASSISTANT_CONFIG="$default_config"
@@ -191,7 +196,7 @@ main() {
     fi
 
     # Plan 369a R9: never as a project the home directory, or a directory containing the Nyia home.
-    # Placed before the first step that writes into the project (workspace init, auto-init).
+    # Placed before the first step that writes into the project (auto-init).
     refuse_project_containing_nyia_home "$PROJECT_PATH" "project" || exit 1
 
     # Plan 391 R6: a consolidated member is not a project. Before anything can write into it.
@@ -199,23 +204,7 @@ main() {
         nyia_member_refuse_direct "$PROJECT_PATH" || exit 1
     fi
 
-    # Handle workspace init and edit (host-side, then exit) - Plans 199, 376
-    if [[ "$WORKSPACE_INIT" == "true" || "$WORKSPACE_EDIT" == "true" ]]; then
-        if ! declare -f nyia_workspace_init >/dev/null 2>&1; then
-            print_error "The workspace library is not loaded (lib/workspace.sh)"
-            exit 1
-        fi
-    fi
-    if [[ "$WORKSPACE_INIT" == "true" ]]; then
-        nyia_workspace_init "$PROJECT_PATH" || exit 1
-        print_success "Created workspace configuration at: $PROJECT_PATH/.nyiakeeper/workspace.conf"
-        print_info "Add your repositories with --workspace-edit, then run the assistant normally"
-        exit 0
-    fi
-    if [[ "$WORKSPACE_EDIT" == "true" ]]; then
-        nyia_workspace_edit "$PROJECT_PATH" || exit 1
-        exit 0
-    fi
+    # Workspace init and edit moved to `nyia workspace` (Plan 407); the parser refuses the old flags.
 
     # === END INFO-ONLY EXITS ===
 
@@ -288,6 +277,8 @@ main() {
                 export VERBOSE="false"
                 exclusions_init "$PROJECT_PATH" >/dev/null 2>&1
                 export VERBOSE="$old_verbose"
+                # Plan 409: the silenced scan may have moved a planted creds/env entry aside; say so once.
+                declare -F nyia_stub_flush_notices >/dev/null 2>&1 && nyia_stub_flush_notices
 
                 if [[ "$VERBOSE" == "true" ]]; then
                     print_info "Auto-initialized exclusions system: .nyiakeeper/exclusions.conf"
@@ -342,6 +333,8 @@ main() {
     fi
 
     # Handle API key setup mode
+    # NB: this runs (and exits) BEFORE read_project_creds_env below, so the helper's nyia_cred_value
+    # sees the host shell only, never creds/env (same as before Plan 342).
     if [[ "$SET_API_KEY" == "true" ]]; then
         set_api_key_helper "$config_assistant_name" "$ASSISTANT_CLI"
         exit $?
@@ -373,11 +366,10 @@ main() {
     # literally and export only credential-allowlisted names (is_allowed_creds_var). No eval, no
     # value expansion, so `$(cmd)` / backticks / `;cmd` in the file never run.
     # Plan 342: read no-follow by the one shared reader (a planted link is refused and treated as absent).
+    # The values stay in the launcher-private NYIA_CREDS map, NOT exported: check_credentials reads
+    # them through nyia_cred_value, and the env-file reads the file itself, so no host process the
+    # launcher starts (git, docker, hooks) inherits a project-chosen secret.
     read_project_creds_env "$PROJECT_PATH"
-    local _cred_i
-    for _cred_i in "${!NYIA_CREDS_NAMES[@]}"; do
-        export "${NYIA_CREDS_NAMES[_cred_i]}=${NYIA_CREDS_VALUES[_cred_i]}"      # literal assignment — value is never executed
-    done
     
     # Source provider-specific hooks if they exist and call setup hook
     # (Must happen before login and credential checks)
@@ -441,7 +433,7 @@ show_assistant_status() {
     echo "Nyia Keeper ${config_assistant_name} Status:"
     echo "  Project: $(basename "$PROJECT_PATH")"
     echo "  Path: $PROJECT_PATH"
-    echo "  Branch: $(get_current_branch)"
+    echo "  Branch: $(nyia_show_config_text "$(get_current_branch)")"
     
     if [[ "$DEV_MODE" == "true" ]]; then
         echo "  Mode: Development"

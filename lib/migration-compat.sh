@@ -239,3 +239,94 @@ export -f _migrate_file_contents _remove_marker_if_exists \
     _legacy_project_dirs_are_safe _legacy_need_safe_writer _legacy_project_rename \
     _legacy_project_merge _legacy_rewrite_contents _legacy_rewrite_one \
     migrate_macos_library_path
+
+# === Plan 419: openai-codex.conf -> codex.conf, once, silently ===
+# _nyia_mig_flock <fd> <seconds> — an exclusive flock(2) on <fd>: flock(1), else perl on the same fd
+# (the method of _nyia_pc_flock, without its note: this migration never prints). rc 1 = not taken.
+_nyia_mig_flock() {
+    if type -P flock >/dev/null 2>&1; then
+        flock -w "$2" "$1" 2>/dev/null
+        return
+    fi
+    type -P perl >/dev/null 2>&1 || return 1
+    perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or exit 1;
+        for (0 .. $ARGV[1] * 10) { exit 0 if flock($f, LOCK_EX | LOCK_NB); select(undef, undef, undef, 0.1) } exit 1' "$1" "$2" 2>/dev/null
+}
+
+# _nyia_mig_regular_single <file> — a regular file, not a link, one hard link (find -links is POSIX).
+_nyia_mig_regular_single() {
+    [[ ! -L "$1" && -f "$1" ]] || return 1
+    [[ -z "$(find "$1" -prune -links +1 -print 2>/dev/null)" ]] && [[ -n "$(find "$1" -prune -links 1 -print 2>/dev/null)" ]]
+}
+
+# migrate_legacy_codex_conf <config_dir> <home> <profile> — Plan 419. A hand-made legacy
+# <config_dir>/openai-codex.conf is backed up to <home>/migration-backup/<UTC>/<profile>/ (0700 dirs,
+# 0600 copy, checked with cmp), then: codex.conf absent -> ONE rename(2) to codex.conf (same inode,
+# mode kept); both present -> codex.conf kept, ONE unlink of the old file. Serialized by a flock on
+# <home>/.migration.lock (5 s). No-follow, fail closed: any link, non-regular file, second hard link
+# or failed step -> rc 1 with both files exactly as they were (a backup written so far may stay).
+# rc 0 = migrated or nothing to do. It NEVER prints: the launch call site owns the one warning.
+# Threat model (R0): these paths are host-only (no box mounts them); a same-uid writer outside Nyia
+# is out of scope (it could write codex.conf directly).
+migrate_legacy_codex_conf() {
+    local cdir="${1:-}" home="${2:-}" profile="${3:-default}"
+    [[ -e "$cdir/openai-codex.conf" || -L "$cdir/openai-codex.conf" ]] || return 0
+    (
+        LC_ALL=C
+        umask 077
+        old="$cdir/openai-codex.conf" new="$cdir/codex.conf" lock="$home/.migration.lock"
+        [[ -n "$home" && "$profile" =~ ^[A-Za-z0-9._-]+$ && "$profile" != . && "$profile" != .. ]] || exit 1
+        [[ ! -L "$home" && -d "$home" ]] || exit 1
+        [[ ! -L "$lock" ]] && { [[ ! -e "$lock" ]] || [[ -f "$lock" ]]; } || exit 1
+        { exec 9<>"$lock"; } 2>/dev/null || exit 1
+        _nyia_mig_flock 9 5 || exit 1
+        # Under the lock: another launch may have migrated meanwhile.
+        [[ -e "$old" || -L "$old" ]] || exit 0
+        [[ ! -L "$cdir" && -d "$cdir" ]] || exit 1
+        _nyia_mig_regular_single "$old" || exit 1
+        both=""
+        if [[ -e "$new" || -L "$new" ]]; then
+            _nyia_mig_regular_single "$new" || exit 1
+            both=1
+        fi
+        # Backup first.
+        bk="$home/migration-backup"
+        if [[ -e "$bk" || -L "$bk" ]]; then
+            [[ ! -L "$bk" && -d "$bk" && -O "$bk" ]] || exit 1
+            chmod 700 "$bk" || exit 1
+        else
+            mkdir -m 700 "$bk" || exit 1
+        fi
+        ts="$(date -u +%Y%m%dT%H%M%SZ)" || exit 1
+        [[ "$ts" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || exit 1
+        dir=""
+        for s in "" -2 -3 -4 -5 -6 -7 -8 -9; do
+            [[ -L "$bk/$ts$s" ]] && exit 1             # a link is a failure, never the next suffix
+            [[ -e "$bk/$ts$s" ]] && continue
+            mkdir -m 700 "$bk/$ts$s" || exit 1
+            dir="$bk/$ts$s"
+            break
+        done
+        [[ -n "$dir" && ! -L "$dir" && -d "$dir" && -O "$dir" ]] || exit 1
+        # From here a failure removes this attempt's <UTC> dir (made above, under the lock): a lasting
+        # failure must not leave one more copy of a file that may hold an API key at every call.
+        _fail() { rm -rf -- "$dir"; exit 1; }
+        mkdir -m 700 "$dir/$profile" || _fail
+        [[ ! -L "$dir/$profile" && -d "$dir/$profile" ]] || _fail
+        copy="$dir/$profile/openai-codex.conf"
+        cp -- "$old" "$copy" || _fail
+        chmod 600 "$copy" || _fail
+        cmp -s -- "$old" "$copy" || _fail
+        # Then the ONE step that changes <config_dir>.
+        if [[ -n "$both" ]]; then
+            rm -f -- "$old" || _fail
+            [[ ! -e "$old" && ! -L "$old" ]] || _fail
+        elif declare -f nyia_rename_nofollow >/dev/null 2>&1; then
+            nyia_rename_nofollow "$old" "$new" || _fail
+        else
+            mv -T -- "$old" "$new" 2>/dev/null \
+                || perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' -- "$old" "$new" 2>/dev/null || _fail
+        fi
+        exit 0
+    ) >/dev/null 2>&1
+}

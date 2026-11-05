@@ -125,6 +125,12 @@ tcp sidecar 2222      # allow SSH to the test sidecar
 # a LAN database is NOT listed -> it stays blocked
 ```
 
+Plan 388: a session can write the two project lists. So each project entry that the global list does
+not have is used only when you approved that file on this host (asked once, in a terminal, at launch).
+Not approved, or no terminal: the entry is left out, with one notice line. The host builds the final
+list and passes it to the firewall (`NYIA_EGRESS_ALLOWLIST`); the egress image no longer reads the
+project files. Rebuild the egress variant: a launch refuses one older than firewall version 2.
+
 See `config/network-allow.conf.example`. Validation is strict (fail-closed): only
 `tcp`/`udp`, a single port `1..65535`, a hostname or IPv4 literal — no CIDRs, no
 `0.0.0.0`, no ranges, capped entry count. Names are resolved to IPs when the firewall

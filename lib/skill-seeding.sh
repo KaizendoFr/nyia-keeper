@@ -26,7 +26,9 @@ _seed_same_tree() {
 _seed_prune_propagated() {
     local home="$1" name="$2" old="$3" team="${4:-}" a d cand
     for a in $NYIA_SEED_ASSISTANTS; do
-        for d in "$home/$a/skills" "$home"/profiles/*/"$a"/skills; do
+        # Plan 389: and the protected copy, which is what sessions see once skills/ is protected.
+        for d in "$home/$a/skills" "$home"/profiles/*/"$a"/skills "$home/protected/$a/skills" \
+                 "$home"/protected/profiles/*/"$a"/skills; do
             cand="$d/$name"
             [[ -d "$cand" && ! -L "$cand" && ! -L "$d" ]] || continue
             if [[ -f "$cand/.nyia-builtin" ]]; then
@@ -87,6 +89,18 @@ NYIA_SKILL_RENAMES="pair-review:nyia-plan-review do-a-plan:nyia-make-a-plan kick
 #   symlinks, the team dir and the project's shared skills are never touched (team_dir accepted for call-site
 #   symmetry, never scanned). dry=1 prints "would remove" and changes nothing; quiet=1 (the launch path) is accepted
 #   for symmetry — removals are always printed, there is nothing else to report. Always returns 0.
+# _ss_delete_pinned <cli skills dir> <name> — Plan 405: an assistant's skills dir is writable from the box, so
+# a check-then-`rm -rf <path>` can be redirected by a dir swapped for a link in between. Delete from inside the
+# dir instead, after checking that its physical path is the one under the (box-proof) auth dir, with a physical
+# walk (find -P: never descends a link). rc 1 = refused, nothing deleted.
+_ss_delete_pinned() {
+    local d="$1" n="$2" canon
+    canon="$(cd -P -- "${d%/skills}" 2>/dev/null && env pwd -P)" || return 1
+    ( cd -P -- "$d" 2>/dev/null && [[ "$(env pwd -P)" == "$canon/skills" ]] || exit 1
+      [[ -d "./$n" && ! -L "./$n" ]] || exit 1
+      find -P "./$n" -depth -delete 2>/dev/null )
+}
+
 remove_stale_shipped_skills() {
     local home="$1" team="${2:-}" dry="${3:-0}" quiet="${4:-0}" pair old new a d cand removed=0 verb="removed"
     [[ -n "$home" && -d "$home" ]] || return 0                       # never rm -rf with an empty/absent home
@@ -101,10 +115,12 @@ remove_stale_shipped_skills() {
             printf '   %s old shipped skill: %s (now %s)\n' "$verb" "$cand" "$new"; removed=$((removed + 1))
         fi
         for a in $NYIA_SEED_ASSISTANTS; do
-            for d in "$home/$a/skills" "$home"/profiles/*/"$a"/skills; do
+            # Plan 389: and the protected copy, which is what sessions see when skills/ is protected.
+            for d in "$home/$a/skills" "$home"/profiles/*/"$a"/skills "$home/protected/$a/skills" \
+                     "$home"/protected/profiles/*/"$a"/skills; do
                 cand="$d/$old"
                 [[ -d "$cand" && ! -L "$cand" && ! -L "$d" ]] || continue
-                [[ "$dry" == "1" ]] || rm -rf "$cand"
+                [[ "$dry" == "1" ]] || _ss_delete_pinned "$d" "$old" || continue
                 printf '   %s old shipped copy: %s (now %s)\n' "$verb" "$cand" "$new"; removed=$((removed + 1))
             done
         done

@@ -183,7 +183,8 @@ reviewer_image_identity_check() {
     command -v docker >/dev/null 2>&1 || { _rv_err "build identity: docker not found"; return 1; }
     expected=$(_rv_host_identity_lines) || return 1
     while read -r want name; do paths+=("$REVIEWER_IDENTITY_IMAGE_DIR/$name"); done <<< "$expected"
-    answer=$(docker run --rm --network none --entrypoint sha256sum "$image" "${paths[@]}" 2>/dev/null) || true
+    NYIA_LABEL_ARGS=(); declare -F nyia_container_label_args >/dev/null 2>&1 && nyia_container_label_args helper   # Plan 421
+    answer=$(docker run --rm --network none ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} --entrypoint sha256sum "$image" "${paths[@]}" 2>/dev/null) || true
     while read -r want name; do
         got=$(awk -v path="$REVIEWER_IDENTITY_IMAGE_DIR/$name" '$2 == path || $2 == "*" path { print $1; exit }' <<< "$answer")
         [[ "$got" == "$want" ]] || stale+=("$name")
@@ -231,6 +232,8 @@ reviewer_launch_peers() {
     root=$(reviewer_spool_provision "$project" "${reviewers[@]}") || return 1
     export NYIA_MESH_SPOOL_ROOT="$root"
     rm -f "$root/session.ended"      # a previous session's end must not make this one look stopped
+    # The request records persist across sessions: the teardown summary lists only the newer ones.
+    _rv_write_spool_marker "$root" session.started
     mesh_dir="$root/log/session"
     _RV_RUNDIR=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/nyia-mesh-run.XXXXXX") \
         || { _rv_err "reviewer launcher: cannot create the run dir"; return 1; }
@@ -256,7 +259,10 @@ reviewer_launch_peers() {
         #   2. --reviewer-flavor for this reviewer  -> the peer's own --flavor, verbatim
         #   3. the principal's --image, with the reviewer substituted (dev checkout convenience)
         #   4. nothing: the peer resolves its own default exactly as a hand-launched worker would
+        # Plan 418 R6: the peer works on the principal's resolved project, not on its inherited cwd (a
+        # --path from another cwd gave it another project: other mounts, another project folder).
         local args=(--mesh-worker) flv="" how=""
+        [[ -n "$project" && -d "$project" ]] && args+=(--path "$project")
         img=$(_rv_lookup "$rv" "${REVIEWER_IMAGE_OVERRIDES:-}")
         flv=$(_rv_lookup "$rv" "${REVIEWER_FLAVOR_OVERRIDES:-}")
         if [[ -n "$img" ]]; then
@@ -323,38 +329,47 @@ _rv_on_signal() {   # <SIGNAME>
 # $1 = project path.
 # Before anything is launched: is the plan sentinel available on this machine? One clear message if not.
 reviewer_sentinel_preflight() {
-    local image
     # Load the mesh library HERE: this runs before reviewer_launch_peers, which used to be the first
     # thing that loaded it. Without this line every --reviewer launch stopped with "library not
     # installed" on a real host — and passed in tests that had already loaded the library themselves.
     _rv_load_mesh_lib || return 1
-    declare -f mesh_plan_gate_image >/dev/null 2>&1 \
+    declare -f mesh_plan_gate_ensure_image >/dev/null 2>&1 \
         || { _rv_err "--reviewer: the plan gate library is not installed (the plan sentinel is part of autoreview)"; return 1; }
     command -v docker >/dev/null 2>&1 || { _rv_err "--reviewer: docker not found"; return 1; }
-    image=$(mesh_plan_gate_image) || return 1
-    docker image inspect "$image" >/dev/null 2>&1 && return 0
-    _rv_err "--reviewer: the plan sentinel image '$image' is not built on this machine."
-    _rv_err "  Autoreview always runs with the plan sentinel. To get it (once, 5-10 minutes):"
-    _rv_err "      $(mesh_plan_gate_build_hint "$image")"
+    # Plan 372: resolve ONCE (and pull, on an install). MPG_IMAGE_ID is what the sentinel launch runs
+    # later, so a retag of the name in between changes nothing (MF-2). Called directly: its globals
+    # and its cause must survive.
+    mesh_plan_gate_ensure_image && return 0
+    # The cause was printed by the gate library (MPG_CAUSE); say what it means for this launch.
+    _rv_err "--reviewer: the plan sentinel is not available, and autoreview always runs with it - nothing was launched."
     return "$REVIEWER_RC_STRICT_ABORT"
 }
 
 reviewer_launch_sentinel() {   # <project> <principal CLI> <reviewers that came up...>
-    local project="$1" from="$2" root="${NYIA_MESH_SPOOL_ROOT:-}" image stem since t=0 out
+    local project="$1" from="$2" root="${NYIA_MESH_SPOOL_ROOT:-}" stem since t=0 out
     shift 2
     local -a argv
     [[ -n "$root" && -d "$root" ]] || { _rv_err "plan sentinel: no spool (the reviewers were not provisioned)"; return 1; }
-    declare -f mesh_plan_gate_image >/dev/null 2>&1 || { _rv_err "plan sentinel: the plan gate library is not installed"; return 1; }
-    image=$(mesh_plan_gate_image) || return 1
+    declare -f mesh_plan_gate_ensure_image >/dev/null 2>&1 || { _rv_err "plan sentinel: the plan gate library is not installed"; return 1; }
+    # The image the PREFLIGHT checked, by ID (Plan 372 MF-2): never resolved again here.
+    [[ "${MPG_IMAGE_ID:-}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+        || { _rv_err "plan sentinel: no checked image (the preflight did not run or failed)"; return "$REVIEWER_RC_STRICT_ABORT"; }
     _RV_SENT_PROJECT="$project"
     stem=$(basename "$project" | tr -c 'a-zA-Z0-9._\n-' '-' | tr '[:upper:]' '[:lower:]'); stem="${stem:0:40}"
     _RV_SENT_NAME="nyiakeeper-sentinel-${stem}-$$-${RANDOM}"
-    mapfile -t argv < <(reviewer_spool_sentinel_argv "$_RV_SENT_NAME" "$image" "$root" "$from" \
+    mapfile -t argv < <(reviewer_spool_sentinel_argv "$_RV_SENT_NAME" "$MPG_IMAGE_ID" "$root" "$from" \
                             "$(date -u +%Y%m%dt%H%M%S)-$$-$RANDOM" "$@") \
         && (( ${#argv[@]} > 0 )) || { _rv_err "plan sentinel: could not build its launch"; return 1; }
+    # Plan 421: the labels nyia ps / nyia restart select by, just before `<image> watch`.
+    local _n=${#argv[@]}
+    if (( _n >= 3 )) && [[ "${argv[0]}" == run && "${argv[_n-1]}" == watch ]] && declare -F nyia_container_label_args >/dev/null 2>&1; then
+        nyia_container_label_args sentinel-watch "" "$project"
+        argv=("${argv[@]:0:_n-2}" ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} "${argv[@]:_n-2}")
+    fi
     rm -f "$root/verdicts/sentinel.heartbeat"            # a previous session's must not count as ready
+    rm -f "$root/verdicts/sentinel.health"               # Plan 420: nor its model restarts
     since=$(date +%s)
-    _rv_say "Launching the plan sentinel (container $_RV_SENT_NAME, no network, spool requests read-only) — loading the model..."
+    _rv_say "Launching the plan sentinel (container $_RV_SENT_NAME, image ${MPG_IMAGE_REF:-$MPG_IMAGE_ID}, no network, spool requests read-only) — loading the model..."
     out=$(docker "${argv[@]}" 2>&1) || { _rv_err "plan sentinel: docker run failed: ${out:0:200}"; _RV_SENT_NAME=""; return "$REVIEWER_RC_STRICT_ABORT"; }
     # A DEADLINE in seconds (the poll interval is fractional; counting polls cut the budget by 5x).
     local deadline=$(( since + ${REVIEWER_SENTINEL_READY_SECONDS:-$(( MPG_READY_SECONDS + 15 ))} ))
@@ -369,6 +384,10 @@ reviewer_launch_sentinel() {   # <project> <principal CLI> <reviewers that came 
         return 0
     fi
     _rv_err "the plan sentinel did not come up$( (( t == -1 )) && echo ' (its container exited)')"
+    if (( t == -1 )); then
+        local why; why=$(mesh_plan_gate_exit_cause "$(docker inspect -f '{{.State.ExitCode}}' "$_RV_SENT_NAME" 2>/dev/null)")
+        [[ -n "$why" ]] && _rv_err "  $why"
+    fi
     docker logs --tail 4 "$_RV_SENT_NAME" 2>&1 | sed 's/^/    /' >&2 || true
     _rv_err "reviewer launcher: the plan sentinel is part of autoreview and is not available — aborting the launch (strict)"
     reviewer_teardown
@@ -408,12 +427,13 @@ _rv_wait_ready() {
 # The peers cannot record their own end (teardown stops them first), so the host does, in the spool
 # root, which no container mounts: `nyia mesh status` then says "stopped" instead of an old "up".
 # tmp + rename: whatever is at the final path is replaced, never written through.
-_rv_mark_session_ended() {   # <spool root or "">
-    local root="$1" tmp
+_rv_write_spool_marker() {   # <spool root or ""> <marker name>
+    local root="$1" name="$2" tmp
     [[ -n "$root" && -d "$root" && ! -L "$root" ]] || return 0
-    tmp=$(mktemp "$root/.session-ended.XXXXXX" 2>/dev/null) || return 0
-    { printf 'ts=%s\n' "$(date +%s)" > "$tmp" && mv -f -T "$tmp" "$root/session.ended"; } 2>/dev/null || rm -f "$tmp"
+    tmp=$(mktemp "$root/.$name.XXXXXX" 2>/dev/null) || return 0
+    { printf 'ts=%s\n' "$(date +%s)" > "$tmp" && mv -f -T "$tmp" "$root/$name"; } 2>/dev/null || rm -f "$tmp"
 }
+_rv_mark_session_ended() { _rv_write_spool_marker "$1" session.ended; }
 
 reviewer_teardown() {
     [[ -z "$_RV_TORN" ]] || return 0
@@ -427,6 +447,8 @@ reviewer_teardown() {
         _rv_say "Plan sentinel torn down"
         # What the sentinel decided, from the records only it can write (Plan 369b).
         [[ -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] && { reviewer_spool_summary "$NYIA_MESH_SPOOL_ROOT" >&2 || true; }
+        # Plan 420: its model died during the session (the TUI owns the terminal until now).
+        [[ -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] && { reviewer_spool_sentinel_notice "$NYIA_MESH_SPOOL_ROOT" "${SPOOL_SENTINEL_MEMORY:-}" >&2 || true; }
         _RV_SENT_PROJECT=""
         _RV_SENT_NAME=""; _RV_SENT_PID=""
     fi

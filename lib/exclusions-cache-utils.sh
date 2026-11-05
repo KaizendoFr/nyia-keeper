@@ -70,7 +70,7 @@ nyia_safe_write_file() {
     [[ -n "$target" ]] || { echo "nyia_safe_write_file: missing target" >&2; return 2; }
     # The shell check gives a clear message; the open below is what closes the race.
     if [[ -L "$target" ]] || { [[ -e "$target" ]] && [[ ! -f "$target" ]]; }; then
-        echo "Nyia Keeper: refusing to write $label: it is a symlink or not a regular file" >&2
+        echo "Nyia Keeper: refusing to write $(nyia_show_config_text "$label"): it is a symlink or not a regular file" >&2
         return 1
     fi
     _nyia_nofollow_write "$target" "$label"
@@ -109,8 +109,8 @@ _nyia_rel_path_is_clean() {
 
 # _nyia_check_root_and_rel <root> <rel> — usage checks shared by the *_under helpers.
 _nyia_check_root_and_rel() {
-    [[ -n "${1:-}" && -d "$1" ]] || { echo "Nyia Keeper: refusing to write under '${1:-}': not a directory" >&2; return 1; }
-    _nyia_rel_path_is_clean "${2:-}" || { echo "Nyia Keeper: refusing unsafe path '${2:-}' under $1" >&2; return 2; }
+    [[ -n "${1:-}" && -d "$1" ]] || { echo "Nyia Keeper: refusing to write under '$(nyia_show_config_text "${1:-}")': not a directory" >&2; return 1; }
+    _nyia_rel_path_is_clean "${2:-}" || { echo "Nyia Keeper: refusing unsafe path '$(nyia_show_config_text "${2:-}")' under $(nyia_show_config_text "$1")" >&2; return 2; }
 }
 
 # _nyia_walk_dirs <root> <rel_dir> <create:0|1> — visit each component of <rel_dir>
@@ -125,7 +125,7 @@ _nyia_walk_dirs() {
         if [[ "$create" == 1 ]]; then
             nyia_safe_mkdir_control_dir "$cur" || return 1
         elif [[ -L "$cur" || ! -d "$cur" ]]; then
-            echo "Nyia Keeper: refusing to use $cur: it is a symlink, missing, or not a directory" >&2
+            echo "Nyia Keeper: refusing to use $(nyia_show_config_text "$cur"): it is a symlink, missing, or not a directory" >&2
             return 1
         fi
     done
@@ -142,7 +142,7 @@ _nyia_walk_dirs() {
 _nyia_write_in_pinned_dir() {
     (
         nyia_pinned_cd "$1" "$2" || {
-            echo "Nyia Keeper: refusing to write $4: a parent directory moved or is a link" >&2; exit 1; }
+            echo "Nyia Keeper: refusing to write $(nyia_show_config_text "$4"): a parent directory moved or is a link" >&2; exit 1; }
         nyia_safe_write_file "./$3" "$4"
     )
 }
@@ -233,11 +233,11 @@ nyia_safe_mkdir_control_dir() {
     fi
     # Nothing there after mkdir: the parent refused it (QA SF-3: it is not a link).
     if [[ ! -L "$dir" && ! -e "$dir" ]]; then
-        echo "Nyia Keeper: cannot create $dir (its parent is not writable)" >&2
+        echo "Nyia Keeper: cannot create $(nyia_show_config_text "$dir") (its parent is not writable)" >&2
         return 1
     fi
     if [[ -L "$dir" || ! -d "$dir" ]]; then
-        echo "Nyia Keeper: refusing to use $dir: it is a symlink or not a directory" >&2
+        echo "Nyia Keeper: refusing to use $(nyia_show_config_text "$dir"): it is a symlink or not a directory" >&2
         return 1
     fi
 }
@@ -252,14 +252,14 @@ nyia_safe_mkdir_control_dir() {
 nyia_copy_control_file() {
     local src="$1" dst="$2" tmp rc=0
     if [[ -L "$src" || ! -f "$src" ]]; then
-        echo "Nyia Keeper: refusing to copy $src: it is a symlink or not a regular file" >&2
+        echo "Nyia Keeper: refusing to copy $(nyia_show_config_text "$src"): it is a symlink or not a regular file" >&2
         return 1
     fi
     tmp="$(mktemp)" || return 1
     if nyia_safe_read_file "$src" > "$tmp"; then
         nyia_safe_write_control_path "$dst" < "$tmp" || rc=$?
     else
-        echo "Nyia Keeper: refusing to copy $src: it could not be read safely" >&2
+        echo "Nyia Keeper: refusing to copy $(nyia_show_config_text "$src"): it could not be read safely" >&2
         rc=1
     fi
     rm -f -- "$tmp"
@@ -341,7 +341,7 @@ _nyia_copy_one_file() {
     if nyia_safe_read_under "$1" "$2" > "$tmp"; then
         ( umask "$mask"; nyia_safe_write_under "$3" "$4" < "$tmp" ) || rc=1
     else
-        echo "Nyia Keeper: refusing to copy $1/$2: it could not be read safely" >&2
+        echo "Nyia Keeper: refusing to copy $(nyia_show_config_text "$1/$2"): it could not be read safely" >&2
         rc=1
     fi
     rm -f -- "$tmp"
@@ -362,7 +362,7 @@ nyia_copy_tree_under() {
         if [[ -d "$sr/$srel/$rel" && ! -L "$sr/$srel/$rel" ]]; then
             nyia_safe_mkdir_under "$dr" "$drel/$rel" || return 1
         elif [[ "$noclobber" == 1 ]] && [[ -e "$dr/$drel/$rel" || -L "$dr/$drel/$rel" ]]; then
-            echo "Nyia Keeper: kept the existing $dr/$drel/$rel" >&2
+            echo "Nyia Keeper: kept the existing $(nyia_show_config_text "$dr/$drel/$rel")" >&2
         else
             _nyia_copy_one_file "$sr" "$srel/$rel" "$dr" "$drel/$rel" || return 1
         fi
@@ -440,31 +440,37 @@ nyia_host_run_dir() {
 # char (newline, CR, ...), ',' or ':' is unsafe (N10: a newline injected a cache line).
 # LC_ALL=C: character classes must not depend on the user's locale.
 _exclusion_name_is_safe() {
-    local LC_ALL=C
+    local -x LC_ALL=C
     [[ ! "$1" =~ [[:cntrl:],:] ]]
 }
 
 # === ESCAPING UNTRUSTED TEXT (Plan 376 R4e, R4c) ===
 
 # _nyia_utf8_keep_len <text> <index> — sets _NYIA_UTF8_LEN to the byte length of the valid, printable
-# UTF-8 sequence at <index>, or 0. Run under LC_ALL=C (byte offsets). Refused although valid: C1 controls
-# (8-bit CSI on some terminals), bidi and line-separator controls, which reorder or fake what is shown.
+# UTF-8 sequence at <index>, or 0. Run under LC_ALL=C (byte offsets). Well-formed per RFC 3629 table 3-7
+# (Plan 415 R5): the second byte after E0 is A0-BF, after ED 80-9F, after F0 90-BF, after F4 80-8F, so
+# overlong forms (e0 82 9b = an overlong C1 CSI), surrogates and code points over U+10FFFF are refused.
+# Refused although valid: C1 controls (8-bit CSI on some terminals), bidi and line-separator controls
+# (U+061C included), which reorder or fake what is shown.
 _nyia_utf8_keep_len() {
-    local s="$1" i="$2" lead k x hex="" LC_ALL=C
+    local -x LC_ALL=C
+    local s="$1" i="$2" lead k x hex="" lo=128 hi=191
     _NYIA_UTF8_LEN=0
     printf -v lead '%d' "'${s:i:1}"; lead=$(( lead & 255 ))
     if (( lead >= 0xC2 && lead <= 0xDF )); then k=2
     elif (( lead >= 0xE0 && lead <= 0xEF )); then k=3
     elif (( lead >= 0xF0 && lead <= 0xF4 )); then k=4
     else return 0; fi
+    case "$lead" in 224) lo=160 ;; 237) hi=159 ;; 240) lo=144 ;; 244) hi=143 ;; esac
     for (( x = 0; x < k; x++ )); do
         [[ -n "${s:i+x:1}" ]] || return 0
         printf -v lead '%d' "'${s:i+x:1}"; lead=$(( lead & 255 ))
         (( x == 0 || (lead & 0xC0) == 0x80 )) || return 0
+        (( x != 1 || (lead >= lo && lead <= hi) )) || return 0
         printf -v hex '%s%02x' "$hex" "$lead"
     done
     case "$hex" in
-        c28?|c29?|e2808e|e2808f|e280a8|e280a9|e280a[a-e]|e281a[6-9]|efbbbf) return 0 ;;
+        c28?|c29?|d89c|e2808e|e2808f|e280a8|e280a9|e280a[a-e]|e281a[6-9]|efbbbf) return 0 ;;
     esac
     _NYIA_UTF8_LEN="$k"
 }
@@ -475,7 +481,8 @@ _nyia_utf8_keep_len() {
 # and locale, and a trust record must hash the same forever. Injective: every escape starts with a
 # backslash and a literal backslash is always doubled, so two distinct texts never give one result.
 nyia_escape_text() {
-    local s="$1" out="" i=0 b LC_ALL=C
+    local -x LC_ALL=C
+    local s="$1" out="" i=0 b
     if [[ ! "$s" =~ [^[:print:]] && "$s" != *\\* ]]; then REPLY="$s"; return 0; fi
     while (( i < ${#s} )); do
         printf -v b '%d' "'${s:i:1}"; b=$(( b & 255 ))
@@ -491,6 +498,29 @@ nyia_escape_text() {
         i=$(( i + 1 ))
     done
     REPLY="$out"
+}
+
+# nyia_show_config_text <text> — prints <text> fit for the host terminal (Plan 410), no newline added.
+# THE chokepoint for every host print of a config key, value, source label or config path, and of a
+# box-controlled name (Plan 415: skill, agent, branch, plan or file name, settings path): a project
+# nyia.conf is container-writable, so a value can carry ESC/OSC/CSI, CR, C1 or bidi controls. Valid text
+# comes back byte for byte (scripts parsing `nyia config view` keep working). Fails closed: escaper
+# missing, failing, or empty for a non-empty input -> the fixed marker, never the raw text.
+# Callers use it in a command substitution: echo "x = $(nyia_show_config_text "$val")".
+# Length cap: only the first 512 bytes are escaped and shown, then " ...(N bytes)". The escaper is
+# quadratic (60 KB of ESC took about a minute, on every launch warning); the cap lives HERE, not in
+# nyia_escape_text, whose output is hashed into trust records and must not change. A cut inside a
+# multibyte character shows the cut lead byte as \xHH.
+nyia_show_config_text() {
+    local -x LC_ALL=C
+    local REPLY="" s="$1" more=""
+    [[ -z "$s" ]] && return 0
+    if (( ${#s} > 512 )); then more=" ...(${#s} bytes)"; s="${s:0:512}"; fi
+    if declare -f nyia_escape_text >/dev/null 2>&1 && nyia_escape_text "$s" && [[ -n "$REPLY" ]]; then
+        printf '%s%s' "$REPLY" "$more"
+    else
+        printf '%s' '(unprintable value)'
+    fi
 }
 
 # === PER-PROJECT HOST-PRIVATE STATE (Plan 363, primitive P2) ===
@@ -510,7 +540,8 @@ nyia_sha256_stdin() {
 
 # _nyia_project_state_key <project> — the sha256 naming that project's state dir.
 _nyia_project_state_key() {
-    local project="$1" phys key LC_ALL=C
+    local -x LC_ALL=C
+    local project="$1" phys key
     [[ -n "$project" && -d "$project" ]] || { echo "nyia_project_state_dir: not a directory: $project" >&2; return 1; }
     phys="$(nyia_physical_path "$project")" || return 1
     key="$(printf '%s' "$phys" | nyia_sha256_stdin)" || return 1
@@ -539,7 +570,8 @@ nyia_project_state_dir() {
 # _nyia_trust_digest — the sha256 of stdin, shape-checked: a broken tool must not yield "" as a value
 # that two calls would agree on.
 _nyia_trust_digest() {
-    local d LC_ALL=C
+    local -x LC_ALL=C
+    local d
     d="$(nyia_sha256_stdin)" || return 3
     [[ "$d" =~ ^[0-9a-f]{64}$ ]] || return 3
     printf '%s\n' "$d"
@@ -558,12 +590,15 @@ _nyia_could_mkdir() {
     [[ -d "$d" && -w "$d" ]]
 }
 
-# _nyia_run_dir_peek — the run dir nyia_host_run_dir would pick, created by nobody. 2 = it does not
+# _nyia_run_dir_peek [avoid_dir]... — the run dir nyia_host_run_dir would pick, created by nobody. 2 = it does not
 # exist yet, so nothing can be recorded in it. Same order and same skips as the real pick, so a check
 # looks exactly where a put wrote.
 _nyia_run_dir_peek() {
     local run rc
     while IFS= read -r run; do
+        # Plan 388: the same skip as nyia_host_run_dir (a candidate inside [avoid_dir]..., e.g. a Nyia home
+        # inside the project): else a check looked in another run dir than the put wrote to.
+        (( $# )) && _nyia_path_is_inside "$run" "$@" && continue
         rc=0; _nyia_private_dir_status "$run" || rc=$?
         (( rc == 0 )) && { printf '%s\n' "$run"; return 0; }
         if (( rc == 2 )) && _nyia_could_mkdir "$run"; then return 2; fi
@@ -574,10 +609,11 @@ _nyia_run_dir_peek() {
 # _nyia_trust_path_peek <project> <name> — the record's path, for a check. WHY apart from
 # _nyia_trust_path: a question must not change the disk. 2 = a directory on the way is absent.
 _nyia_trust_path_peek() {
-    local key run rc=0 LC_ALL=C
+    local -x LC_ALL=C
+    local key run rc=0
     [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 3
     key="$(_nyia_project_state_key "$1")" || return 3
-    run="$(_nyia_run_dir_peek)" || return $?
+    run="$(_nyia_run_dir_peek "$1" ${_NYIA_WS_MOUNT_DIRS[@]+"${_NYIA_WS_MOUNT_DIRS[@]}"})" || return $?
     _nyia_private_dir_status "$run/project-$key" || return $?
     _nyia_private_dir_status "$run/project-$key/trust" || return $?
     printf '%s/project-%s/trust/%s\n' "$run" "$key" "$2"
@@ -586,9 +622,12 @@ _nyia_trust_path_peek() {
 # _nyia_trust_path <project> <name> — the record's path, its dir created 0700 (a link is refused).
 # WHY no avoid dirs for the state dir: the record must not move with what the conf lists.
 _nyia_trust_path() {
-    local state LC_ALL=C
+    local -x LC_ALL=C
+    local state
     [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 3
-    state="$(nyia_project_state_dir "$1")" || return 3
+    # Plan 388: while a workspace is mounted (_NYIA_WS_MOUNT_DIRS, dynamic scope), the record must not lie
+    # in ANY mounted dir (a Nyia home inside a repo): a session could forge it there.
+    state="$(nyia_project_state_dir "$1" ${_NYIA_WS_MOUNT_DIRS[@]+"${_NYIA_WS_MOUNT_DIRS[@]}"})" || return 3
     _nyia_prepare_run_dir "$state/trust" || return 3
     printf '%s/trust/%s\n' "$state" "$2"
 }
@@ -603,7 +642,8 @@ nyia_trust_record_put() {
 
 # nyia_trust_record_check <project> <name>  (bytes on stdin) — see the status list above.
 nyia_trust_record_check() {
-    local digest path rec LC_ALL=C
+    local -x LC_ALL=C
+    local digest path rec
     digest="$(_nyia_trust_digest)" || return 3
     path="$(_nyia_trust_path_peek "$1" "$2")" || return $?
     [[ -e "$path" || -L "$path" ]] || return 2
@@ -633,6 +673,14 @@ nyia_workspace_conf_template() {
 # /home/user/projects/my-api rw
 # /home/user/projects/shared-libs ro
 
+# --- Directives: one per line, key=value, no comment on the same line ---
+# consolidated=true: this project holds the Nyia state of its rw repositories;
+#   they only get a .nyiakeeper-workspace-member marker file.
+# consolidated=false: each rw repository gets its own .nyiakeeper/ folder.
+consolidated=true
+# sync_branches=true: rw repositories follow this project's work branch.
+sync_branches=false
+
 # --- Edit below: add your repositories ---
 # /path/to/your/main-project rw
 # /path/to/your/dependency ro
@@ -643,6 +691,7 @@ WORKSPACE_TEMPLATE
 # when the template changes, ADD the new digest and keep the old one: confs already on disk still hold it.
 _NYIA_WS_TEMPLATE_DIGESTS=(
     8f680f061b51ba8a4ea5ed5d05d7b7d3519342a289a5451b2dc0208a6f047f90
+    e3691a4e346b7c4d30b4f38f6a66ea4706ca2b6f1fe91e1879ee69a854160c29
 )
 
 # nyia_workspace_conf_is_template <digest> — 0 when <digest> is a shipped template's.

@@ -128,14 +128,14 @@ mandate_swap_preconditions() {
     for d in "$dir"/[0-9]*-*/; do
         [[ -d "$d" && -f "${d}plan.md" ]] || continue
         seen=1
-        _plan_has_explicit_status "${d}plan.md" || { printf 'blocked: plan %s has no explicit Status:\n' "$(basename "${d%/}")" >&2; missing=1; }
+        _plan_has_explicit_status "${d}plan.md" || { printf 'blocked: plan %s has no explicit Status:\n' "$(nyia_show_config_text "$(basename "${d%/}")")" >&2; missing=1; }   # 410-safe: every name is inside nyia_show_config_text (nested substitution)
     done
     for f in "$dir"/[0-9]*-*.md; do
         [[ -f "$f" ]] || continue
         base="$(basename "$f")"
         case "$base" in plan-review-*|pair-review-*|code-review-*) continue ;; esac
         seen=1
-        _plan_has_explicit_status "$f" || { printf 'blocked: plan %s has no explicit Status:\n' "$base" >&2; missing=1; }
+        _plan_has_explicit_status "$f" || { printf 'blocked: plan %s has no explicit Status:\n' "$(nyia_show_config_text "$base")" >&2; missing=1; }
     done
     # SF-2: an empty plan store is not "ready" — a vacuous pass would swap the mandate over an empty board.
     [[ "$seen" -eq 1 ]] || { printf 'blocked: no plans found in %s\n' "$dir" >&2; return 1; }

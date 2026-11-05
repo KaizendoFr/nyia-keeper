@@ -50,12 +50,20 @@ _nyia_hg_read_value() {
     printf '%s' "$v"
 }
 
-# _nyia_hg_check_commondir <gitdir> — a directory-form .git has no commondir, or the placeholder
-# `.`. MEASURED: a planted value made plain git read another repo's config and run its fsmonitor.
+# _nyia_hg_is_placeholder <value> — the commondir values that mean "this .git itself": `./`, what
+# the launch writes (Plan 425), and `.`, what beta.17 wrote. WHY not `.` alone any more: libgit2
+# (nix) cannot open a repo whose commondir is `.` (MEASURED, Nix 2.35.4); `./` works in git and nix.
+# The ONE place that decides, so the launch, the audit and hide_footprint never disagree.
+_nyia_hg_is_placeholder() {
+    [[ "$1" == "." || "$1" == "./" ]]
+}
+
+# _nyia_hg_check_commondir <gitdir> — a directory-form .git has no commondir, or the placeholder.
+# MEASURED: a planted value made plain git read another repo's config and run its fsmonitor.
 _nyia_hg_check_commondir() {
     local v
     [[ -e "$1/commondir" || -L "$1/commondir" ]] || return 0
-    if ! v="$(_nyia_hg_read_value "$1" commondir)" || [[ "$v" != "." ]]; then
+    if ! v="$(_nyia_hg_read_value "$1" commondir)" || ! _nyia_hg_is_placeholder "$v"; then
         _nyia_hg_fail skip "$1/commondir routes git to another location. Nyia skips its git work there. Fix: delete $1/commondir if you did not create it, then launch again."
         return 3
     fi
@@ -145,7 +153,8 @@ _nyia_hg_refuse_key() {
 # Promisor keys count without extensions.partialClone: MEASURED on git 2.39, remote.<n>.promisor
 # alone makes a missing object lazy-fetch and run that remote's uploadpack.
 _nyia_hg_check_keys() {
-    local cf="$1/config" k LC_ALL=C has_partial=0 upload=""
+    local -x LC_ALL=C
+    local cf="$1/config" k has_partial=0 upload=""
     while IFS= read -r k; do
         case "$k" in
             include.path|includeif.*)
@@ -166,7 +175,8 @@ _nyia_hg_check_keys() {
 # config defines. Its names are unknown in advance, so no fixed list could cover them. A name
 # `-c` cannot express (it splits at the first =) is refused rather than left armed.
 _nyia_hg_filter_overrides() {
-    local k n LC_ALL=C
+    local -x LC_ALL=C
+    local k n
     NYIA_HG_FILTER_ARGS=()
     while IFS= read -r k; do
         [[ "$k" == filter.*.* ]] || continue
@@ -407,14 +417,14 @@ _nyia_ges_control_file() {
 }
 
 # _nyia_ges_routing <common> — R4e, R4g: commondir files that send git to another repo's config.
-# WHY normal values stay out of the print: the launch writes `.` itself (R4e), and `git worktree add`
+# WHY normal values stay out of the print: the launch writes `./` itself (R4e, Plan 425; `.` before), and `git worktree add`
 # in a session writes `../..`. Neither is news.
 _nyia_ges_routing() {
     local c w v
     c="$1/commondir"
     if [[ -e "$c" || -L "$c" ]]; then
         v="$(_nyia_hg_read_value "$1" commondir 2>/dev/null)" || v="unreadable"
-        if [[ "$v" != "." ]]; then
+        if ! _nyia_hg_is_placeholder "$v"; then
             _nyia_ges_add "commondir $(_nyia_ges_hash_file "$1" commondir)"
             _nyia_ges_find "$c: routes git to '$v'"
         fi
@@ -667,15 +677,17 @@ nyia_git_exec_surface_warn() {
     {
         echo "Nyia Keeper: your own git can run what this repository sets. A container can write these:"
         for f in "${NYIA_GES_FINDINGS[@]}"; do
-            printf '  %s\n' "$(sanitize_git_finding "$f")"
+            printf '  %s\n' "$(nyia_show_config_text "$f")"
         done
         echo "If you did not set one of these, remove it before you run git in this repository."
     } >&2
 }
 
-# sanitize_git_finding <text> — a planted name must not write escape sequences to the terminal.
+# sanitize_git_finding <text> — a planted name must not write escape sequences to the terminal. A thin
+# wrapper (Plan 415 R1): the shared nyia_show_config_text, so C1 and bidi controls are escaped too, not
+# only C0 (the old `tr -d` kept them), and a missing escaper gives the fixed marker.
 sanitize_git_finding() {
-    printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'
+    nyia_show_config_text "$1"
 }
 
 # nyia_host_git_skipped <dir> — 0 when Nyia's branch handling must leave this repo alone.
@@ -713,7 +725,7 @@ NYIA_GIT_TRUST_NAME="git-exec-surface"
 _nyia_gt_print_findings() {
     local f
     for f in "${NYIA_GES_FINDINGS[@]}"; do
-        printf '  %s\n' "$(sanitize_git_finding "$f")" >&2
+        printf '  %s\n' "$(nyia_show_config_text "$f")" >&2
     done
 }
 
@@ -744,7 +756,7 @@ _nyia_gt_note_aliases() {
     [[ "$n" -gt 0 ]] || return 0
     list="${NYIA_GES_ALIASES[*]:0:5}"
     [[ "$n" -le 5 ]] || extra=" and $(( n - 5 )) more"
-    printf 'Nyia Keeper: note: %s sets git aliases, which run only when you type them: %s%s\n' "$1" "$(sanitize_git_finding "$list")" "$extra" >&2
+    printf 'Nyia Keeper: note: %s sets git aliases, which run only when you type them: %s%s\n' "$1" "$(nyia_show_config_text "$list")" "$extra" >&2
 }
 
 # nyia_git_trust_gate <repo> — R5. Equal = silent. WHY a repo with no finding records silently: nothing
@@ -849,7 +861,8 @@ _nyia_legacy_rewrite() {
 # and mode. WHY exact text: an edited block is no longer known to be ours, so the audit reports it.
 # WHY the byte count: bash drops NUL, so a binary hook must not be rewritten from a variable.
 _nyia_legacy_strip_block() {
-    local LC_ALL=C body block new phys dir="$1/hooks"
+    local -x LC_ALL=C
+    local body block new phys dir="$1/hooks"
     body="$(nyia_safe_read_under "$1" hooks/pre-commit; printf x)"; body="${body%x}"
     block="$(_nyia_legacy_hook_block; printf x)"; block="${block%x}"
     [[ "$body" == *"$block"* && "${#body}" == "$(wc -c < "$dir/pre-commit")" ]] || return 0
@@ -896,6 +909,45 @@ _nyia_gb_hooks_single_link() {
     done
 }
 
+# _nyia_gb_swap_placeholder — Plan 425 R2, in a subshell whose cwd is the pinned .git: commondir
+# `.` + newline becomes `./` + newline. WHY a temp + rename, never a write in place: a name that
+# is not ours (a hard link) keeps its bytes, and a failed write leaves the old file whole. WHY
+# re-check here: the checks before the cd ran on a path a container can swap. Two launches racing
+# rename the same bytes: the result is the same. The traps remove the temp on failure or a signal.
+# WHY an exclusive create (noclobber = O_CREAT|O_EXCL) under umask 022, a no-follow write, no chmod: the temp lives
+# in a .git a running box can write; a link it plants at the temp name would make a plain `>` or
+# chmod act on the link's target (code review MF-1). O_EXCL refuses an existing name, link or not.
+_nyia_gb_swap_placeholder() {
+    local tmp="" name
+    trap '[[ -z "$tmp" ]] || rm -f -- "$tmp"' EXIT
+    trap 'exit 1' INT TERM HUP XFSZ
+    [[ -f commondir && ! -L commondir ]] && _nyia_single_link commondir || exit 0
+    cmp -s -- <(printf '.\n') <(nyia_safe_read_file ./commondir) || exit 0
+    name="$(_nyia_gb_tmp_name)" || exit 1
+    ( set -C; umask 022; : > "./$name" ) 2>/dev/null || exit 1   # exclusive create: the name is ours
+    tmp="./$name"                                                  # so the trap may unlink it
+    printf './\n' | nyia_safe_write_file "$tmp" 2>/dev/null || exit 1   # no-follow if swapped meanwhile
+    [[ -f "$tmp" && ! -L "$tmp" ]] && cmp -s -- <(printf './\n') "$tmp" || exit 1
+    nyia_rename_nofollow "$tmp" ./commondir || exit 1
+    tmp=""
+}
+
+# _nyia_gb_tmp_name — a fresh temp name for the swap (a seam: tests plant a link at a known name).
+_nyia_gb_tmp_name() {
+    printf '.nyia-commondir.%s.%s%s' "$BASHPID" "$RANDOM" "$RANDOM"   # BASHPID: distinct per subshell
+}
+
+# _nyia_gb_migrate_placeholder <gitdir> — R2: only the exact bytes Nyia beta.17 wrote, in a
+# regular single-link file. Never fails a launch: `.` is still safe for git, only nix breaks on it.
+_nyia_gb_migrate_placeholder() {
+    local g="$1" phys
+    [[ -f "$g/commondir" && ! -L "$g/commondir" ]] || return 0
+    phys="$(nyia_physical_path "$g")" || return 0
+    ( nyia_pinned_cd "$g" "$phys" && _nyia_gb_swap_placeholder ) 2>/dev/null && return 0
+    echo "Nyia Keeper: could not replace $g/commondir ('.', written by an older Nyia) with './'. Git still works; nix (libgit2) cannot open this repository until the file holds './'. Check that $g is writable, then launch again." >&2
+    return 0
+}
+
 # _nyia_gb_prepare <gitdir> — what the binds need, before the box starts: Docker must find each
 # source, and a commondir absent at launch could be planted in a running session (R4e, MEASURED).
 _nyia_gb_prepare() {
@@ -903,7 +955,8 @@ _nyia_gb_prepare() {
     [[ -d "$g" && ! -L "$g" ]] || { _nyia_gb_refuse "$g is not a real directory."; return 1; }
     nyia_safe_mkdir_under "$g" hooks 2>/dev/null || { _nyia_gb_refuse "cannot create $g/hooks safely. Make $g writable and a real directory."; return 1; }
     [[ -e "$g/config" || -L "$g/config" ]] || : | nyia_safe_write_under "$g" config 2>/dev/null
-    [[ -e "$g/commondir" || -L "$g/commondir" ]] || printf '.\n' | nyia_safe_write_under "$g" commondir 2>/dev/null
+    [[ -e "$g/commondir" || -L "$g/commondir" ]] || printf './\n' | nyia_safe_write_under "$g" commondir 2>/dev/null
+    _nyia_gb_migrate_placeholder "$g"
     for f in config commondir; do
         [[ -f "$g/$f" ]] || { _nyia_gb_refuse "cannot create $g/$f safely. Make $g writable."; return 1; }
         _control_file_guard "$g/$f" "$g" || { VOLUME_ARGS=(); return 1; }

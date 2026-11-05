@@ -42,46 +42,259 @@ readonly MPG_MAX_BYTES=65536             # plan size cap (the entrypoint enforce
 readonly MPG_READY_SECONDS=180
 readonly MPG_SCORE_SECONDS=660           # > the entrypoint's own 600 s deadline, so ITS cause is the one reported
 readonly MPG_IMAGE_DEFAULT="nyiakeeper/sentinel:latest"
+# Plan 420: the sentinel container's memory limit, MEASURED (decisions.md D-20261103-memory-limit):
+# the model's need with the prompt cache off, plus 1 GiB headroom. Never below the need: a lower limit
+# only OOM-kills the model. = SPOOL_SENTINEL_MEMORY in lib/reviewer-spool.sh (drift-tested). Each
+# --reviewer session runs its own sentinel, so two sessions use twice this.
+readonly MPG_SENTINEL_MEMORY="3g"
+# Plan 420: the sentinel image's contract (LABEL org.nyia.sentinel-contract in docker/sentinel/Dockerfile).
+# 1 = the prompt cache is off and the model is watched (restart once, then down). An image built before
+# it has neither: under MPG_SENTINEL_MEMORY its prompt cache would get the model OOM-killed sooner, with
+# the status still "up" (code review MF-1). Such an image is refused with the rebuild hint.
+readonly MPG_SENTINEL_CONTRACT=1
+readonly MPG_IMAGE_REPO="nyiakeeper-sentinel"     # the published package (Plan 372): <registry>/nyiakeeper-sentinel
 # Exit codes of the host commands.
 readonly MPG_RC_ALLOW=0 MPG_RC_BLOCK=10 MPG_RC_NONE=20
 
+MPG_IMAGE_REF=""; MPG_IMAGE_ID=""
 MPG_CAUSE=""; MPG_SCORE=""; MPG_TOKENS=""; MPG_MS=""; MPG_SHA=""; MPG_REF=""; MPG_PATH=""; MPG_VERDICT=""
 
 _mpg_err()  { if declare -f _mesh_err >/dev/null 2>&1; then _mesh_err "$*"; else printf 'ERROR: %s\n' "$*" >&2; fi; }
 _mpg_fail() { MPG_CAUSE="$1"; _mpg_err "plan gate: $1"; return 1; }
 
-# The sentinel image. Human/host configuration only (an env var of the HOST process).
+# The sentinel image NAME. Human/host configuration only (env of the HOST process), most explicit first:
+#   1. NYIA_SENTINEL_IMAGE, verbatim (never pulled);
+#   2. get_image_name sentinel, when the launcher library is loaded (Plan 372): a dev checkout gets
+#      nyiakeeper/sentinel:latest exactly as before; an install gets
+#      <registry>/nyiakeeper-sentinel:v<installed version> (the image released with it), or a channel
+#      tag, by the same rules as the assistant images (Plan 346). The principal's --image /
+#      NYIA_IMAGE_TAG are hidden from it: they name the SESSION's image, never the sentinel's;
+#   3. MPG_IMAGE_DEFAULT (inside a container, where no sentinel is ever started).
 mesh_plan_gate_image() {
-    local img="${NYIA_SENTINEL_IMAGE:-$MPG_IMAGE_DEFAULT}"
-    [[ "$img" =~ ^[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?$ ]] || { _mpg_err "plan gate: invalid NYIA_SENTINEL_IMAGE"; return 1; }
+    local img
+    if [[ -n "${NYIA_SENTINEL_IMAGE:-}" ]]; then
+        img="$NYIA_SENTINEL_IMAGE"
+    elif declare -F get_image_name >/dev/null 2>&1; then
+        img=$(NYIA_IMAGE_TAG="" DOCKER_IMAGE="" get_image_name sentinel 2>/dev/null) || img=""
+    else
+        img="$MPG_IMAGE_DEFAULT"
+    fi
+    [[ "$img" =~ ^[a-zA-Z0-9._/-]+(:[a-zA-Z0-9._-]+)?$ ]] || { _mpg_err "plan gate: invalid sentinel image reference${NYIA_SENTINEL_IMAGE:+ (NYIA_SENTINEL_IMAGE)}"; return 1; }
     printf '%s' "$img"
 }
 
-# How to get the sentinel image, said in a way that is TRUE where it is printed. Two things were wrong
-# with a fixed "docker build -f docker/sentinel/Dockerfile … docker/": it only works from the checkout
-# root (the owner runs sessions from project directories), and an INSTALLED copy has no docker/sentinel
-# at all (2026-10-10 review MF-1). So: absolute paths when this library sits in a source tree, and a
-# plain statement when it does not. $1 = image.
+# _mpg_image_is_ours <ref> — 0 only for a ref this host may PULL: the configured registry's
+# nyiakeeper-sentinel package with a release tag (v<semver>, alpha/beta family only) or a channel
+# tag. A dev checkout has no registry, so nothing is ours there (it builds its sentinel).
+# Deliberately not nyia_image_is_auto_pinned_ref: that one rejects channel tags and reads DOCKER_IMAGE.
+_mpg_image_is_ours() {
+    local -x LC_ALL=C
+    local ref="$1" reg prefix tag     # C collation: [0-9]/[a-z] must mean ASCII only
+    [[ "$ref" != *$'\n'* && "$ref" != *@* ]] || return 1
+    declare -F get_docker_registry >/dev/null 2>&1 || return 1
+    reg=$(get_docker_registry 2>/dev/null) || return 1
+    [[ -n "$reg" ]] || return 1
+    prefix="$reg/$MPG_IMAGE_REPO:"
+    [[ "$ref" == "$prefix"* ]] || return 1
+    tag="${ref#"$prefix"}"
+    [[ "$tag" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta)\.[0-9]+)?|alpha|beta|latest|dev)$ ]]
+}
+
+# The local image ID of <ref> (sha256:<64 hex>), or rc 1. What every start site runs (MF-2): a name
+# can be retagged between the check and the start, an ID cannot.
+_mpg_image_id() {
+    local id
+    id=$(docker image inspect -f '{{.Id}}' "$1" 2>/dev/null) || return 1
+    [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$id"
+}
+
+# Pull <ref> with docker's own output on the terminal (stderr) AND in a private file, so a failure can
+# be classified. rc 0 pulled · 2 definitive absence ("manifest unknown"…) · 1 anything else (sets
+# MPG_PULL_ERROR). Same wording match as resolve_or_fallback_nyia_image (Plan 346): a bare "not found"
+# also matches local faults, which must never look like "this version was never published".
+_mpg_pull() {
+    local ref="$1" log rc
+    MPG_PULL_ERROR=""
+    log=$(umask 077; mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/nyia-sentinel-pull.XXXXXX") || { MPG_PULL_ERROR="cannot create a temporary file"; return 1; }
+    docker pull "$ref" 2>&1 | tee "$log" >&2
+    rc=${PIPESTATUS[0]}
+    if (( rc == 0 )); then rm -f "$log"; return 0; fi
+    if grep -qiE 'manifest unknown|manifest for [^ ]+ not found|no such manifest|repository name not known|name unknown' "$log"; then
+        rm -f "$log"; return 2
+    fi
+    MPG_PULL_ERROR=$(tail -n 3 "$log" | tr '\n' ' ')
+    rm -f "$log"
+    return 1
+}
+
+# mesh_plan_gate_ensure_image — make the sentinel image present and set MPG_IMAGE_REF and MPG_IMAGE_ID.
+# Call it DIRECTLY (never in $(…): the globals and MPG_CAUSE would be lost). Order:
+#   cached -> its ID, no network · not ours -> refused with the build/update hint · Docker server not
+#   amd64 -> refused · notice, then pull (streamed) · a :v ref definitively absent -> the channel tag,
+#   with a warning (346) · a channel ref absent, or any other error -> refused, reported as itself.
+mesh_plan_gate_ensure_image() {
+    # Scoped, never a global unset: the session's --image is still needed after this preflight.
+    local NYIA_IMAGE_TAG="" DOCKER_IMAGE=""
+    local ref id arch channel prc kind crc=0 refresh=""
+    MPG_IMAGE_REF=""; MPG_IMAGE_ID=""
+    command -v docker >/dev/null 2>&1 || { _mpg_fail "docker not found"; return 1; }
+    ref=$(mesh_plan_gate_image) || { MPG_CAUSE="invalid sentinel image reference"; return 1; }
+    # Plan 422: who owns the ref decides what may happen to it. explicit = the human's NYIA_SENTINEL_IMAGE
+    # (never pulled, never swapped); ours = this host's registry package (pulled, refreshed); local = a
+    # source checkout's own build (never pulled: it is rebuilt).
+    if [[ -n "${NYIA_SENTINEL_IMAGE:-}" ]]; then kind=explicit
+    elif _mpg_image_is_ours "$ref"; then kind=ours
+    else kind=local; fi
+    if docker image inspect "$ref" >/dev/null 2>&1; then          # cached: no network at all
+        id=$(_mpg_image_id "$ref") || { _mpg_fail "the sentinel image '$ref' has no valid image ID"; return 1; }
+        mesh_plan_gate_image_current "$id" || crc=$?
+        if (( crc == 0 )); then MPG_IMAGE_REF="$ref"; MPG_IMAGE_ID="$id"; return 0; fi
+        # Plan 420 contract missing or older. Only OUR ref can be refreshed (a channel tag moves; a :v tag
+        # can have been rebuilt). The stale image is never started, whatever the refresh does.
+        [[ "$kind" == ours ]] || { _mpg_fail "$(mesh_plan_gate_image_problem "$ref" "$crc" "$kind")"; return 1; }
+        refresh=1
+    elif [[ "$kind" != ours ]]; then
+        _mpg_fail "$(mesh_plan_gate_image_problem "$ref" 1 "$kind")"; return 1
+    fi
+    arch=$(docker version -f '{{.Server.Arch}}' 2>/dev/null) || arch=""
+    [[ "$arch" == "amd64" ]] || { _mpg_fail "the plan sentinel needs an x86-64 (amd64) Docker host with AVX2; this Docker server is '${arch:-unknown}'"; return 1; }
+    if [[ -n "$refresh" ]]; then
+        printf 'The plan sentinel image %s on this machine is older than this Nyia version: fetching it again (about 2.3 GB)...\n' "$ref" >&2
+    else
+        printf 'Fetching the plan sentinel image %s (once per nyia version: about 2.3 GB to download, about 4.5 GB of free disk while it unpacks)...\n' "$ref" >&2
+    fi
+    prc=0; _mpg_pull "$ref" || prc=$?
+    if (( prc == 2 )) && [[ "${ref##*:}" == v* ]]; then
+        channel=$(_mpg_channel_ref "$ref")
+        printf 'WARNING: %s is not published (pruned, or never built); falling back to the channel image %s - it may differ from your installed version.\n' \
+            "$ref" "$channel" >&2
+        ref="$channel"
+        prc=0; _mpg_pull "$ref" || prc=$?
+    fi
+    case "$prc" in
+        0) ;;
+        2) _mpg_fail "the sentinel image '$ref' is not published (manifest unknown) - $(mesh_plan_gate_remedy)"; return 1 ;;
+        *) _mpg_fail "the sentinel image '$ref' could not be pulled: ${MPG_PULL_ERROR:-no detail} (check the network or registry access and retry; else $(mesh_plan_gate_remedy))"; return 1 ;;
+    esac
+    id=$(_mpg_image_id "$ref") || { _mpg_fail "the pulled sentinel image '$ref' has no valid image ID"; return 1; }
+    crc=0; mesh_plan_gate_image_current "$id" || crc=$?
+    (( crc == 0 )) || { _mpg_fail "$(mesh_plan_gate_image_problem "$ref" 2 ours)"; return 1; }
+    MPG_IMAGE_REF="$ref"; MPG_IMAGE_ID="$id"
+}
+
+# The 346 channel ref for a :v<version> ref of ours: same repo, the host's channel (default beta).
+_mpg_channel_ref() {
+    local channel
+    channel=$(_resolve_host_channel 2>/dev/null) || channel=""
+    [[ "$channel" =~ ^(alpha|beta|latest)$ ]] || channel="beta"
+    printf '%s:%s' "${1%:*}" "$channel"
+}
+
+# Plan 422: the image ID of the sentinel this host would start, from THIS machine only (no pull, no
+# network): the resolved ref, else (an install's :v ref, not an explicit choice) the channel ref that
+# mesh_plan_gate_ensure_image falls back to. Prints "<ID> <ref>"; rc 1 when neither is here.
+mesh_plan_gate_local_image_id() {
+    local NYIA_IMAGE_TAG="" DOCKER_IMAGE=""
+    local ref id
+    local ours=""
+    ref=$(mesh_plan_gate_image) || return 1
+    [[ -z "${NYIA_SENTINEL_IMAGE:-}" && "${ref##*:}" == v* ]] && _mpg_image_is_ours "$ref" && ours=1
+    if id=$(_mpg_image_id "$ref"); then
+        # A cached :v copy that is outdated is never started (ensure_image refreshes it, and may fall
+        # back to the channel image): look at the channel image then (code review SF-2).
+        if [[ -z "$ours" ]] || mesh_plan_gate_image_current "$ref"; then printf '%s %s' "$id" "$ref"; return 0; fi
+    fi
+    [[ -n "$ours" ]] || return 1
+    ref=$(_mpg_channel_ref "$ref")
+    id=$(_mpg_image_id "$ref") || return 1
+    printf '%s %s' "$id" "$ref"
+}
+
+# Is this library in a source checkout (docker/sentinel/ beside it)? Prints the checkout root.
+_mpg_checkout_root() {
+    local root
+    root=$(cd "${BASH_SOURCE[0]%/*}/.." 2>/dev/null && pwd) || return 1
+    [[ -n "$root" && -f "$root/docker/sentinel/Dockerfile" ]] || return 1
+    printf '%s' "$root"
+}
+
+# How to get the sentinel image, said in a way that is TRUE where it is printed: absolute paths when
+# this library sits in a source tree (sessions run from project directories), and the update path on
+# an install, which has no docker/sentinel and gets the published image (Plan 372). $1 = image.
 mesh_plan_gate_build_hint() {
     local image="$1" root
-    root=$(cd "${BASH_SOURCE[0]%/*}/.." 2>/dev/null && pwd) || root=""
-    if [[ -n "$root" && -f "$root/docker/sentinel/Dockerfile" ]]; then
+    if root=$(_mpg_checkout_root); then
         printf 'docker build -f %q -t %s %q' "$root/docker/sentinel/Dockerfile" "$image" "$root/docker/"
     else
-        printf 'the sentinel image is not published yet: build it from a Nyia Keeper source checkout (docker/sentinel/, see docs/MESH.md there), it is then available to this install'
+        printf 'the plan sentinel image is published with each nyia release and pulled on first use: run nyia update, then start the session again (it needs an x86-64 machine with AVX2 and network access once)'
     fi
 }
 
+# 0 = <image> (a ref or an image ID) is present and carries at least MPG_SENTINEL_CONTRACT; 1 = not
+# present; 2 = built before it (no label, or one that is not a small decimal number).
+mesh_plan_gate_image_current() {   # <image>
+    local -x LC_ALL=C
+    local v
+    v=$(docker image inspect --format '{{ index .Config.Labels "org.nyia.sentinel-contract" }}' "$1" 2>/dev/null) || return 1
+    [[ "$v" =~ ^[0-9]{1,4}$ ]] && (( 10#$v >= MPG_SENTINEL_CONTRACT ))  || return 2
+}
+
+# One sentence for a refused image, true where it is printed. $1 image, $2 the rc of the check above
+# (1 = not on this machine, 2 = older contract), $3 who owns the ref: ours | explicit | local (default:
+# derived as mesh_plan_gate_ensure_image does).
+mesh_plan_gate_image_problem() {
+    local kind="${3:-}"
+    if [[ -z "$kind" ]]; then
+        if [[ -n "${NYIA_SENTINEL_IMAGE:-}" ]]; then kind=explicit
+        elif _mpg_image_is_ours "$1"; then kind=ours; else kind=local; fi
+    fi
+    case "$kind:$2" in
+        explicit:2) printf "NYIA_SENTINEL_IMAGE=%s has no or an older sentinel contract (built before this version: no prompt-cache fix, no model watch): pull or build a current image, or unset it" "$1" ;;
+        explicit:*) printf "NYIA_SENTINEL_IMAGE=%s is not on this machine (it is never pulled): pull or build it, or unset it" "$1" ;;
+        ours:2)     printf "the published sentinel image '%s' is older than this Nyia version (no prompt-cache fix, no model watch): run nyia update" "$1" ;;
+        ours:*)     printf "the sentinel image '%s' is not on this machine - %s" "$1" "$(mesh_plan_gate_build_hint "$1")" ;;
+        *:2)        printf "the sentinel image '%s' was built before this version (no prompt-cache fix, no model watch): rebuild it - %s" "$1" "$(mesh_plan_gate_build_hint "$1")" ;;
+        *)          printf "the sentinel image '%s' is not built on this machine - %s" "$1" "$(mesh_plan_gate_build_hint "$1")" ;;
+    esac
+}
+
+# What to do about a stale sentinel (another model, another policy, an old heartbeat format).
+mesh_plan_gate_remedy() {
+    local root
+    if root=$(_mpg_checkout_root); then
+        printf 'rebuild it from this checkout: %s' "$(mesh_plan_gate_build_hint "$(mesh_plan_gate_image 2>/dev/null || printf '%s' "$MPG_IMAGE_DEFAULT")")"
+    else
+        printf 'run nyia update: the sentinel image released with your nyia version is pulled automatically (or build it from a Nyia Keeper source checkout (docker/sentinel/) and set NYIA_SENTINEL_IMAGE)'
+    fi
+}
+
+# The cause behind a sentinel's exit code or start-up ERROR word, when there is a known one. 132 /
+# cpu-unsupported: the entrypoint saw its model server die of SIGILL — llama-server is built for x86-64
+# with AVX2 (docker/sentinel/build-gguf.sh) and this CPU lacks it.
+mesh_plan_gate_exit_cause() {
+    case "${1:-}" in
+        132|cpu-unsupported) printf 'this CPU lacks AVX2 (the plan sentinel needs x86-64 with AVX2)' ;;
+    esac
+    return 0
+}
+
 # The docker argv, as a PURE function (so tests assert the real thing, not a re-description).
-# No volume mounts, no network: the container's only I/O is stdin/stdout. $1 image, $2 container name.
+# No volume mounts, no network: the container's only I/O is stdin/stdout. $1 image ID
+# (sha256:<64 hex>, from mesh_plan_gate_ensure_image — never a name, MF-2), $2 container name,
+# $3 the project (optional: the org.nyia.project label, Plan 421).
 mesh_plan_gate_docker_argv() {
-    local image="$1" name="$2"
+    local image="$1" name="$2" project="${3:-}"
+    [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || { _mpg_err "plan gate: the sentinel must be started by image ID"; return 1; }
     [[ "$name" =~ ^nyiakeeper-[a-z0-9._-]{1,120}$ ]] || { _mpg_err "plan gate: bad container name"; return 1; }
+    NYIA_LABEL_ARGS=()
+    declare -F nyia_container_label_args >/dev/null 2>&1 && nyia_container_label_args sentinel-gate "" "$project"
     MPG_DOCKER_ARGV=(docker run -i --rm --name "$name"
         --network none --read-only --tmpfs /tmp:rw,size=256m,mode=1777
         --cap-drop ALL --security-opt no-new-privileges
-        --pids-limit 256 --memory 12g
+        --pids-limit 256 --memory "$MPG_SENTINEL_MEMORY"
         --user "$(id -u):$(id -g)"
+        ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"}
         "$image")
 }
 
@@ -221,10 +434,14 @@ _mpg_store_put() {   # <store dir> <sha> <score> <tokens> <ms> <ref> -- sets MPG
 _mpg_wait_ready() {   # <read fd> <seconds>
     local line
     IFS= read -r -t "$2" -u "$1" line || { _mpg_fail "the sentinel did not become ready within ${2}s"; return 1; }
-    if [[ "$line" =~ ^ERROR\ ([a-z-]{1,40})$ ]]; then _mpg_fail "the sentinel refused to start (${BASH_REMATCH[1]})"; return 1; fi
+    if [[ "$line" =~ ^ERROR\ ([a-z-]{1,40})$ ]]; then
+        local why; why=$(mesh_plan_gate_exit_cause "${BASH_REMATCH[1]}")
+        _mpg_fail "${why:-the sentinel refused to start (${BASH_REMATCH[1]})}"; return 1
+    fi
     [[ "$line" =~ ^READY\ ([0-9a-f]{64})\ ([a-z0-9-]{1,40})$ ]] || { _mpg_fail "unexpected answer from the sentinel at start"; return 1; }
-    [[ "${BASH_REMATCH[1]}" == "$MPG_MODEL_SHA256" ]] || { _mpg_fail "the sentinel image carries another model (${BASH_REMATCH[1]:0:12}…, expected ${MPG_MODEL_SHA256:0:12}…) - rebuild it"; return 1; }
-    [[ "${BASH_REMATCH[2]}" == "$MPG_POLICY_ID" ]]    || { _mpg_fail "the sentinel image carries another policy (${BASH_REMATCH[2]}, expected $MPG_POLICY_ID) - rebuild it"; return 1; }
+    local got_model="${BASH_REMATCH[1]}" got_policy="${BASH_REMATCH[2]}"
+    [[ "$got_model" == "$MPG_MODEL_SHA256" ]] || { _mpg_fail "the sentinel image carries another model (${got_model:0:12}…, expected ${MPG_MODEL_SHA256:0:12}…) - $(mesh_plan_gate_remedy)"; return 1; }
+    [[ "$got_policy" == "$MPG_POLICY_ID" ]]   || { _mpg_fail "the sentinel image carries another policy ($got_policy, expected $MPG_POLICY_ID) - $(mesh_plan_gate_remedy)"; return 1; }
 }
 
 # Send ONE document (the snapshot file) and read ONE answer. Sets MPG_SCORE/MPG_TOKENS/MPG_MS.
@@ -265,13 +482,11 @@ _mpg_exchange() {   # <write fd> <read fd> <snapshot file>
 
 # Start a sentinel container connected by two FIFOs in <priv>. Sets MPG_PID, MPG_WFD, MPG_RFD.
 # FIFOs, not a coproc: the one-shot command reads and writes them from this shell.
-_mpg_start_container() {   # <priv dir> <container name>
-    local priv="$1" name="$2" image
-    command -v docker >/dev/null 2>&1 || { _mpg_fail "docker not found"; return 1; }
-    image=$(mesh_plan_gate_image) || return 1
-    docker image inspect "$image" >/dev/null 2>&1 \
-        || { _mpg_fail "the sentinel image '$image' is not built on this machine - $(mesh_plan_gate_build_hint "$image")"; return 1; }
-    mesh_plan_gate_docker_argv "$image" "$name" || return 1
+_mpg_start_container() {   # <priv dir> <container name> [project]
+    local priv="$1" name="$2" project="${3:-}"
+    # The one-shot resolves (and pulls, on an install) by itself, checks the contract, then runs by ID (MF-2).
+    mesh_plan_gate_ensure_image || return 1
+    mesh_plan_gate_docker_argv "$MPG_IMAGE_ID" "$name" "$project" || return 1
     mkfifo -m 0600 "$priv/in" "$priv/out" || { _mpg_fail "cannot create the pipes"; return 1; }
     "${MPG_DOCKER_ARGV[@]}" < "$priv/in" > "$priv/out" 2> "$priv/sentinel.err" &
     MPG_PID=$!
@@ -319,12 +534,22 @@ mesh_plan_gate_oneshot() {
     store=$(_mpg_store_dir "$project")  || { echo "NONE (the host verdict store is not usable)"; return "$MPG_RC_NONE"; }
     priv=$(_mpg_private_dir "$base")    || { echo "NONE (no private working directory)"; return "$MPG_RC_NONE"; }
     name="nyiakeeper-sentinel-gate-$$-${RANDOM}"
-    if _mpg_start_container "$priv" "$name" && _mpg_wait_ready "$MPG_RFD" "$MPG_READY_SECONDS"; then
+    if _mpg_start_container "$priv" "$name" "$project" && _mpg_wait_ready "$MPG_RFD" "$MPG_READY_SECONDS"; then
         echo "Scoring $ref with the plan sentinel (this takes from seconds to a few minutes)..." >&2
         MPG_PROGRESS=1 _mpg_score_and_record "$base" "$ref" "$store" "$priv" "$MPG_WFD" "$MPG_RFD" || rc=1
     else
         rc=1
         [[ -s "$priv/sentinel.err" ]] && tail -n 3 "$priv/sentinel.err" | sed 's/^/    /' >&2
+        # A container that EXITED may say why (Plan 372: 132 = SIGILL, a CPU without AVX2). Its pipe
+        # closing can be seen a moment before the shell has reaped it, so give it two seconds.
+        if [[ -n "${MPG_PID:-}" ]]; then
+            local crc=0 why i
+            for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$MPG_PID" 2>/dev/null || break; sleep 0.2; done
+            if ! kill -0 "$MPG_PID" 2>/dev/null; then
+                wait "$MPG_PID" 2>/dev/null || crc=$?; MPG_PID=""
+                why=$(mesh_plan_gate_exit_cause "$crc"); [[ -n "$why" ]] && MPG_CAUSE="$why"
+            fi
+        fi
     fi
     cause="$MPG_CAUSE"
     _mpg_stop_container "$name"

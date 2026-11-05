@@ -10,6 +10,9 @@
 # subcommand re-sources it alongside bin/nyia) would print "readonly variable" noise.
 # Plan 375: all host git goes through nyia_host_git (a sibling in both layouts).
 declare -f nyia_host_git >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/host-git.sh" 2>/dev/null || true
+# Plan 410: fail closed when the escaper lib could not be loaded (never print the raw text).
+declare -f nyia_show_config_text >/dev/null 2>&1 \
+    || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
 
 if [[ -n "${_NYIA_WORKSPACE_LOADED:-}" ]]; then
     return 0 2>/dev/null || true
@@ -140,8 +143,7 @@ parse_workspace_sync_directive() {
         "") ;;
         true|false) echo "$found_value" ;;
         *)
-            nyia_escape_text "$found_value"
-            echo "Warning: Invalid value '$REPLY' for sync_branches in workspace.conf, ignoring" >&2
+            echo "Warning: Invalid value '$(nyia_show_config_text "$found_value")' for sync_branches in workspace.conf, ignoring" >&2
             ;;
     esac
 }
@@ -354,7 +356,8 @@ _nyia_ws_verify_one() {
         _nyia_ws_err "Workspace cannot include itself: $3"; return 1   # Issue #8
     fi
     [[ -d "$3" ]] || { _nyia_ws_err "Workspace repo not found: $3"; return 1; }
-    if [[ "$4" == rw && ! -d "$3/.git" ]]; then   # RO repos don't need git
+    # Only an exact "ro" skips the git check: an unknown mode fails closed, like the other git steps.
+    if [[ "$4" != ro && ! -d "$3/.git" ]]; then   # RO repos don't need git
         _nyia_ws_err "Workspace repo is not a git repository: $3"
         _nyia_ws_not_git_hint "$3"
         return 1
@@ -847,6 +850,8 @@ _nyia_ws_show_for_approval() {
         echo "  ${_WS_P_MODES[i]} $REPLY" >&2
     done
     (( ${#_WS_P_REPOS[@]} > 0 )) || echo "  (no repositories)" >&2
+    # Shown explicitly: the template's own directive lines are not listed below.
+    (( ${#_WS_P_REPOS[@]} == 0 )) || echo "  consolidated=$_WS_P_CONSOLIDATED" >&2
     _nyia_ws_show_other_lines "$2"
 }
 
@@ -866,10 +871,10 @@ _nyia_ws_confirm() {
 _nyia_ws_ask_approval() {
     _nyia_ws_show_for_approval "$1" "$3"
     if ! _nyia_ws_can_ask; then
-        _nyia_ws_err "Nyia refuses to start: this workspace.conf is not approved, and there is no terminal to ask. Run once in a terminal: nyia-<assistant> --workspace-edit, then launch again."
+        _nyia_ws_err "Nyia refuses to start: this workspace.conf is not approved, and there is no terminal to ask. Run once in a terminal: nyia workspace edit, then launch again."
         return 1
     fi
-    _nyia_ws_confirm "Use this workspace.conf?" || { _nyia_ws_err "Refused: nothing was mounted. Check or fix: nyia-<assistant> --workspace-edit"; return 1; }
+    _nyia_ws_confirm "Use this workspace.conf?" || { _nyia_ws_err "Refused: nothing was mounted. Check or fix: nyia workspace edit"; return 1; }
     _nyia_ws_record "$1" "$2" && return 0
     _nyia_ws_err "Nyia refuses to start: the approval could not be recorded."
     return 1
@@ -970,11 +975,11 @@ nyia_workspace_trusted() {
     fi
     if (( rc == 0 )); then _nyia_ws_approval_status "$1" "$_WS_R_DIGEST" || rc=$?; fi
     (( rc != 0 )) || return 0
-    _nyia_ws_err "Notice: $1/$_NYIA_WS_CONF_REL is not approved or not readable, so this is treated as a plain project. Approve it: nyia-<assistant> --workspace-edit"
+    _nyia_ws_err "Notice: $1/$_NYIA_WS_CONF_REL is not approved or not readable, so this is treated as a plain project. Approve it: nyia workspace edit"
     return 1
 }
 
-# === --workspace-init AND --workspace-edit (Plan 376 R4a, R4b) ===
+# === nyia workspace init AND edit (Plan 376 R4a, R4b; command moved by Plan 407) ===
 
 # _nyia_ws_only_comments <text> — 0 when every line is blank or a comment. Stricter than R0b's rule: a
 # directive is the user's setting, and init would erase it.
@@ -992,8 +997,10 @@ nyia_workspace_init() {
     local rc=0
     _nyia_ws_read "$1" || rc=$?
     (( rc == 0 )) || { _nyia_ws_refuse_read "$rc" "$1"; return 1; }
-    if ! _nyia_ws_only_comments "$_WS_R_TEXT"; then
-        _nyia_ws_err "$1/$_NYIA_WS_CONF_REL already has settings. Change them with --workspace-edit."
+    # A shipped template (the launch writes one in every project) holds directives but no setting of
+    # the user's: init may replace it, e.g. an old template by the current one.
+    if ! _nyia_ws_only_comments "$_WS_R_TEXT" && ! nyia_workspace_conf_is_template "$_WS_R_DIGEST"; then
+        _nyia_ws_err "$1/$_NYIA_WS_CONF_REL already has settings. Change them with: nyia workspace edit"
         return 1
     fi
     nyia_safe_mkdir_control_dir "$1/.nyiakeeper" || return 1
@@ -1044,7 +1051,7 @@ _nyia_ws_validate_edit() {
 _nyia_ws_save_edit() {
     _nyia_ws_read "$1" || { _nyia_ws_err "workspace.conf can no longer be read safely; nothing written."; return 1; }
     if [[ "$_WS_R_DIGEST" != "$3" ]]; then
-        _nyia_ws_err "workspace.conf changed while you were editing; nothing written. Run --workspace-edit again."
+        _nyia_ws_err "workspace.conf changed while you were editing; nothing written. Run nyia workspace edit again."
         return 1
     fi
     _nyia_ws_validate_edit "$1" "$2" || return 1
@@ -1076,7 +1083,7 @@ _nyia_ws_edit_loop() {
 # is not disturbed and the file changes only once it is valid.
 nyia_workspace_edit() {
     local project="$1" state tmp rc=0 digest
-    _nyia_ws_can_ask || { _nyia_ws_err "--workspace-edit needs a terminal."; return 1; }
+    _nyia_ws_can_ask || { _nyia_ws_err "nyia workspace edit needs a terminal."; return 1; }
     nyia_safe_mkdir_control_dir "$project/.nyiakeeper" || return 1
     if [[ ! -e "$project/$_NYIA_WS_CONF_REL" && ! -L "$project/$_NYIA_WS_CONF_REL" ]]; then
         nyia_workspace_conf_template | nyia_safe_write_under "$project" "$_NYIA_WS_CONF_REL" || return 1
