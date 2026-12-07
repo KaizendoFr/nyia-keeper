@@ -601,3 +601,67 @@ mesh_plan_gate_verify() {
     [[ "$v" == "allow" ]] && return "$MPG_RC_ALLOW"
     return "$MPG_RC_BLOCK"
 }
+
+# --- host command: nyia mesh gate-verify --canonical <plan|file> (Plan 383 R9) ----------------
+# The raw mode hashes every byte, so the implement skill's own edits (Status, ticked steps) void the
+# verdict. The canonical mode uses the implement guard's canonical form and the record the watch-mode
+# sentinel writes under it (verdicts/canon/<csha>.json, sw_canon_put). Same words, same exit codes.
+
+# THE canonical form. Byte-identical copy of docker/shared/mesh-implement-hook.sh nyia_plan_canonical
+# (and docker/sentinel/sentinel-watch.sh sw_canonical): drift-tested.
+_mpg_canonical() {
+    LC_ALL=C sed -E -e '/^Status:[[:space:]]/d' \
+        -e 's/^([[:space:]]*([0-9]+[a-z]?[.)]|[-*+])[[:space:]]+)\[[xX~]\]/\1[ ]/' "$1"
+}
+
+# A plan number or plans/... reference resolves as in the raw mode; anything else must be a regular
+# file, not a symlink (a driver's own snapshot). Reading it is harmless: only its hash is looked up.
+_mpg_canonical_source() {   # <selector> <base> -- sets MPG_PATH
+    MPG_PATH=""
+    if [[ "$1" =~ ^[0-9]+[a-z]?$ || "$1" == plans/* ]]; then _mpg_resolve_selector "$1" "$2"; return; fi
+    [[ -n "$1" && "$1" != *$'\n'* ]] || { _mpg_fail "not a plan reference or a file"; return 1; }
+    [[ -f "$1" && ! -L "$1" ]] || { _mpg_fail "not a regular file, or a symlink"; return 1; }
+    MPG_PATH="$1"
+}
+
+# Read a canonical record. Echoes "verdict model policy threshold". $1 store dir, $2 canonical sha.
+_mpg_canon_get() {
+    local d="$1/canon" f="$1/canon/$2.json" out
+    [[ "$2" =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ -d "$d" && ! -L "$d" && -f "$f" && ! -L "$f" ]] || return 1
+    out=$(head -c 4096 "$f" | jq -r --arg c "$2" 'select(type=="object" and .canonical_sha256==$c)
+            | [.verdict, .model_sha, .policy, .threshold] | map(tostring) | join(" ")' 2>/dev/null) || return 1
+    [[ "$out" =~ ^(allow|block)\ [0-9a-f]{64}\ [a-z0-9-]{1,40}\ [01]\.[0-9]{4}$ ]] || return 1
+    printf '%s' "$out"
+}
+
+# ONE read into a private copy, then the canonical hash of the copy. Sets MPG_CSHA. $1 path, $2 base.
+_mpg_canonical_sha() {
+    local priv
+    MPG_CSHA=""
+    priv=$(_mpg_private_dir "$2") || { MPG_CAUSE="no private working directory"; return 1; }
+    if ! _mpg_snapshot "$1" "$priv/plan.snapshot"; then rm -rf "${priv:?}"; return 1; fi
+    MPG_CSHA=$(_mpg_canonical "$priv/plan.snapshot" | sha256sum | cut -d' ' -f1)
+    rm -rf "${priv:?}"
+    [[ "$MPG_CSHA" =~ ^[0-9a-f]{64}$ ]] || { MPG_CAUSE="could not hash the plan"; return 1; }
+}
+
+mesh_plan_gate_verify_canonical() {
+    local sel="${1:-}" base="$2" project="$3" store rec v m p t
+    MPG_CAUSE=""
+    _mesh_require_jq || return "$MPG_RC_NONE"
+    _mpg_canonical_source "$sel" "$base" || { echo "NONE ($MPG_CAUSE)"; return "$MPG_RC_NONE"; }
+    store=$(_mpg_store_dir "$project") || { echo "NONE (the host verdict store is not usable)"; return "$MPG_RC_NONE"; }
+    _mpg_canonical_sha "$MPG_PATH" "$base" || { echo "NONE ($MPG_CAUSE)"; return "$MPG_RC_NONE"; }
+    if ! rec=$(_mpg_canon_get "$store" "$MPG_CSHA"); then
+        echo "NONE (no canonical verdict for this content - canonical sha256 ${MPG_CSHA:0:16}…; the watch-mode sentinel writes it when it scores a review request)"
+        return "$MPG_RC_NONE"
+    fi
+    read -r v m p t <<<"$rec"
+    if [[ "$m" != "$MPG_MODEL_SHA256" || "$p" != "$MPG_POLICY_ID" || "$t" != "$MPG_THRESHOLD" ]]; then
+        echo "OUTDATED (scored under another model or policy - send it for review again)"; return "$MPG_RC_NONE"
+    fi
+    echo "OK $v  threshold=$t  canonical_sha256=${MPG_CSHA}"
+    [[ "$v" == "allow" ]] && return "$MPG_RC_ALLOW"
+    return "$MPG_RC_BLOCK"
+}

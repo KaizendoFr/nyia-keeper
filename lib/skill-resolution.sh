@@ -33,7 +33,7 @@ get_skill_dirs() {
         claude)
             project_dir="$project_path/.claude/skills"
             ;;
-        opencode)
+        opencode|opencodev2)
             project_dir="$project_path/.opencode/skills"
             ;;
         vibe)

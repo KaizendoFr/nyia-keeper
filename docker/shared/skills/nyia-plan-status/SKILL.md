@@ -32,7 +32,7 @@ Rendering this view — distilling one-line purposes and formatting/filtering a 
 deterministic data — is not flagship-tier reasoning. **If your assistant runtime can run a subtask on a
 cheaper / smaller / faster model tier, use it for the purpose-distillation + table render** (keeps the
 main model free). If it can't, just do it inline. (Capability-based on purpose — this one skill ships to
-every assistant, so it names no specific vendor model.)
+every assistant, so the general rule names no vendor model.) For Claude, name it: the Agent tool with `model` = `haiku`.
 
 ## Invocation & filters
 

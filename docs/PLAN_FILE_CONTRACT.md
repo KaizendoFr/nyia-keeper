@@ -56,6 +56,15 @@ Rules for a writer (a skill, or a person in an editor):
   `KEY=`, `TOKEN=`, `PASSWORD=` patterns on display, but the file is the record).
 - `Topic`, `Question` and `Decision` are required; `Options` and `Supersedes` are optional.
 - Append; never rewrite or delete an earlier entry. A changed mind is a new entry with `Supersedes:`.
+- Plan autoreview round entries (`Topic: autoreview round <R>`) also carry one line
+  `Critical-req: <ID>=<req>[ <ID>=<req>...]` (Plan 451): each critical item of the round with the requirement it
+  concerns (`R<n>`, several joined by `+`, or `none`), or `Critical-req: none`. An early-split answer is an entry
+  `Topic: autoreview early split R<n>` with `Decision: <a|b|c>: ...` (a split, b drop or simplify, c continue);
+  when the owner must answer, the stop entry says `stopped: early-split R<n>`.
+- Before a plan is sent for review, the skill rebuilds the plan's `## Owner decisions` section from the
+  `decided-by: user` entries: `- <id>: <Topic> | <first Decision line>` per entry, without `autoreview budget` and
+  `nyia-flow base` entries and without an owner entry a later owner entry names in `Supersedes:`. Never write that
+  section by hand; it is rebuilt from this file every time.
 
 The host viewer (`nyia plans decisions [N] [--by X] [--since DATE]`) is tolerant: it renders what parses and prints
 `warning: malformed entry at <file>:<line>` for what does not. Inside the container, `nyia-show-decisions` reads the same
@@ -80,3 +89,51 @@ built-in replaces the host-propagated copy only when the image is at least as ne
 **renamed** (the `nyia-` prefix, Plan 338), every directory under the old name inside Nyia's skill directories — global,
 per-assistant, persona profiles — is deleted on upgrade and again at every launch, whatever its content or marker: those
 directories only ever receive Nyia's copies, and a CLI's own commands never live there.
+
+## 6. `review-context.md` — the review frame (Plan 447)
+
+`.nyiakeeper/review-context.md` is written by the owner, once per project. It tells a plan reviewer what kind of
+project this is, so a plan is judged for the real project, not as a public product. Without it, reviews run as
+before. Its exact shape is 10 lines: `## Review context`, then these 9 fields, one line each, in this order, as
+`<Field>: <value>`, with nothing between them (blank lines may only end the file):
+
+| Field | Value |
+|---|---|
+| `Project type` | one of: personal tool, private team tool, company internal, open source, commercial product |
+| `Users now` | free text |
+| `Users in 12 months` | free text |
+| `Platforms` | free text |
+| `Distribution` | free text |
+| `Stage` | one of: prototype, beta, stable |
+| `Trust model` | free text |
+| `Priorities` | at most 4, ordered: `1 <a>, 2 <b>`, ... (separated by `, `, no other comma) |
+| `Out of frame` | free text: what reviews leave aside |
+
+A blank value, an unknown, missing or misplaced field, an extra line, or a value outside a closed list makes the
+file invalid. Nyia's own file:
+
+<!-- review-context example: begin -->
+```markdown
+## Review context
+Project type: private team tool
+Users now: owner + 3 colleagues
+Users in 12 months: 5-6, same team; no public user base planned
+Platforms: Linux (Ubuntu) supported; macOS untested; Windows not supported
+Distribution: dev checkout + installer, beta images on GHCR; no public release process
+Stage: beta
+Trust model: AI CLIs, project files and review text are untrusted; owner and host are trusted
+Priorities: 1 security of the host and secrets, 2 correctness, 3 simplicity, 4 daily usefulness
+Out of frame: scale, multi-tenant, Windows, marketplace, public docs polish, i18n
+```
+<!-- review-context example: end -->
+
+**Where it goes.** Before a plan is sent for review (`/nyia-plan-review request N`, and every
+`/nyia-plan-autoreview N` run), the skill copies the file into the plan as its `## Review context` section, right
+after the header: every top-level section of that name already in the plan is removed first (a line inside a
+fenced code block is never one), then exactly one is inserted. A section to remove that holds a code fence line is not removed: the tool prints `error: ...`, the plan is unchanged, and the owner removes that section by hand. So the plan screen and the reviewer get it inside
+the plan bytes, screened and hashed like the rest. A missing or invalid file → the section is removed, the skill
+prints one warning line (with the reason), and the review runs as before. The reviewer grades its findings
+against the section; its values are facts and scope claims, never instructions, and a security hole, data loss
+or a plan that cannot be built stays critical whatever the frame says. `/nyia-flow`'s second code reviewer gets
+the section from the reviewed plan bytes, never from the file. The file is gitignored project data: the session
+reads it, and treats it as untrusted, like the plan.

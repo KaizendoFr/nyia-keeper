@@ -152,13 +152,14 @@ parse_workspace_sync_directive() {
 
 # Internal: Extract path and mode from a workspace.conf line
 # Handles quoted paths ("path with spaces" rw) and unquoted (path rw)
-# Sets variables: _ws_path, _ws_mode
+# Sets variables: _ws_path, _ws_mode (ro or rw), _ws_local (true for `rw+local`, Plan 452 R1)
 # Returns 1 with error message on stderr if line is malformed
 _parse_workspace_line() {
     local line="$1" REPLY shown
     nyia_escape_text "$2"; shown="$REPLY"   # R4e: the line is untrusted text
     _ws_path=""
     _ws_mode=""
+    _ws_local=false
 
     if [[ "$line" == \"* ]]; then
         # Quoted path: extract between first and last quote
@@ -183,9 +184,11 @@ _parse_workspace_line() {
         return 1
     fi
     _ws_mode="${_ws_mode,,}"
+    # Plan 452 R1: `rw+local` is an rw member plus a flag; everything that reads the mode sees `rw`.
+    if [[ "$_ws_mode" == "rw+local" ]]; then _ws_mode=rw; _ws_local=true; fi
     if [[ "$_ws_mode" != "ro" && "$_ws_mode" != "rw" ]]; then
         nyia_escape_text "$_ws_mode"
-        echo "ERROR: Invalid access mode '$REPLY' for: $shown. Use 'ro' or 'rw'." >&2
+        echo "ERROR: Invalid access mode '$REPLY' for: $shown. Use 'ro', 'rw' or 'rw+local'." >&2
         return 1
     fi
     return 0
@@ -225,17 +228,17 @@ _nyia_ws_parse_consolidated() {
 }
 
 # _nyia_ws_parse_text <text> — the ONE parse. Sets _WS_P_REPOS (real paths), _WS_P_LEXICAL (as written,
-# `~` expanded) and _WS_P_MODES, in file order. R0c: 1 on the first bad line, shown on stderr; a
-# caller treats that as a refusal, never as fewer repos.
+# `~` expanded), _WS_P_MODES and _WS_P_LOCAL (Plan 452: true for `rw+local`), in file order. R0c: 1 on
+# the first bad line, shown on stderr; a caller treats that as a refusal, never as fewer repos.
 _nyia_ws_parse_text() {
     local line trimmed REPLY
-    _WS_P_REPOS=(); _WS_P_LEXICAL=(); _WS_P_MODES=()
+    _WS_P_REPOS=(); _WS_P_LEXICAL=(); _WS_P_MODES=(); _WS_P_LOCAL=()
     while IFS= read -r line || [[ -n "$line" ]]; do
         _nyia_ws_line_is_active "$line" || continue
         trimmed="$REPLY"
         _parse_workspace_line "$trimmed" "$line" || return 1
         _nyia_ws_expand_path "$_ws_path"
-        _WS_P_REPOS+=("$REPLY"); _WS_P_LEXICAL+=("$_WS_E_LEX"); _WS_P_MODES+=("$_ws_mode")
+        _WS_P_REPOS+=("$REPLY"); _WS_P_LEXICAL+=("$_WS_E_LEX"); _WS_P_MODES+=("$_ws_mode"); _WS_P_LOCAL+=("$_ws_local")
     done <<<"$1"
     _nyia_ws_parse_consolidated "$1" || return 1
     (( ${#_WS_P_REPOS[@]} > 0 )) || _WS_P_CONSOLIDATED=false   # R1: no repo line = normal mode
@@ -391,6 +394,7 @@ build_workspace_volume_args() {
     # Plan 373 (phase A R2): every dir this build mounts, read by the mount libs through
     # dynamic scope so the stub sources are placed outside all of them.
     local -a _NYIA_WS_MOUNT_DIRS=("$workspace_path" "${_build_repos[@]}")
+    local -a _NYIA_WS_MOUNT_MODES=(rw ${_build_modes[@]+"${_build_modes[@]}"})   # Plan 450 R12: same indexes
     local _NYIA_WS_ROOT="$workspace_path" _NYIA_WS_ROOT_CP="$container_path"   # read by _nyia_member_mounts
     nyia_ws_load_consolidated "$workspace_path"
 
@@ -480,6 +484,8 @@ _protect_nested_pair() {
     alias="${cpath[o]}/${phys[n]#"${phys[o]}"/}"
     _volume_dest_hidden "$alias" && return 0
     mirror_nested_exclusions "${cpath[n]}" "$alias"
+    # Plan 450 R12: an ro repo's .git mask (added with its own mount) is a placeholder, so the mirror above
+    # repeats it at this alias; the gitdir masks already cover every mounted alias. Tested, not repeated here.
     _nested_needs_control_dir "${host[n]}" "${mode[o]}" || return 0
     if [[ "${kind[n]}" == root ]]; then
         _ensure_control_files_or_fail "${host[n]}" true || return 1
@@ -703,6 +709,10 @@ _nyia_ws_consolidated_check() {
         seen["$id"]="${_WS_P_REPOS[i]}"
         _nyia_ws_check_nesting "$1" "$i" || return 1
         _nyia_ws_check_member_paths "${_WS_P_REPOS[i]}" || return 1
+        if [[ "${_WS_P_LOCAL[i]:-false}" == true ]]; then
+            _nyia_ws_rwl_old_marker "${_WS_P_REPOS[i]}" || return 1
+            _nyia_ws_rwl_check_dir "${_WS_P_REPOS[i]}" || return 1
+        fi
         _nyia_ws_check_member_dir "$1" "$id" || return 1
         _nyia_ws_check_member_conf "$1" "$id" || return 1
     done
@@ -747,6 +757,7 @@ _nyia_ws_report_member() {
         [[ -e "$2/$p" ]] && hidden+="${hidden:+, }$p"
     done < <(nyia_member_override_paths)
     echo "  $id [$3]: hidden from the assistant: ${hidden:-nothing}" >&2
+    [[ "$3" != rw+local ]] || return 0   # Plan 452 R5: its own list applies (the union), so no "no longer applies"
     [[ -f "$2/.nyiakeeper/exclusions.conf" ]] || return 0
     nyia_escape_text "$2/.nyiakeeper/exclusions.conf"; shown="$REPLY"
     nyia_escape_text "$1/.nyiakeeper/projects/$id/exclusions.conf"
@@ -759,11 +770,16 @@ _nyia_ws_consolidated_apply() {
     local i
     for (( i = 0; i < ${#WORKSPACE_REPOS[@]}; i++ )); do
         [[ "${WORKSPACE_REPO_MODES[i]}" == rw ]] || continue
+        nyia_ws_member_is_local "${WORKSPACE_REPOS[i]}" && continue   # Plan 452 R2: no marker
         nyia_member_mark "${WORKSPACE_REPOS[i]}" || return 1
     done
     echo "Consolidated workspace: Nyia state of these repositories lives in this project." >&2
     for (( i = 0; i < ${#WORKSPACE_REPOS[@]}; i++ )); do
-        _nyia_ws_report_member "$1" "${WORKSPACE_REPOS[i]}" "${WORKSPACE_REPO_MODES[i]}"
+        if nyia_ws_member_is_local "${WORKSPACE_REPOS[i]}"; then
+            _nyia_ws_report_member "$1" "${WORKSPACE_REPOS[i]}" rw+local
+        else
+            _nyia_ws_report_member "$1" "${WORKSPACE_REPOS[i]}" "${WORKSPACE_REPO_MODES[i]}"
+        fi
     done
     declare -f nyia_consolidated_gitignore >/dev/null 2>&1 || _nyia_need_footprint_lib 2>/dev/null || return 0
     nyia_consolidated_gitignore "$1" || true
@@ -773,6 +789,372 @@ _nyia_ws_consolidated_apply() {
 nyia_member_refuse_direct() {
     [[ -e "$1/$NYIA_MEMBER_MARKER" || -L "$1/$NYIA_MEMBER_MARKER" ]] || return 0
     printf '%s\n' "Nyia refuses to start: this project is a member of a consolidated workspace. Its Nyia state lives in the parent project. Open the parent, or remove this project from the parent's workspace.conf and delete .nyiakeeper-workspace-member." >&2
+    return 1
+}
+
+# === rw+local MEMBERS (Plan 452) ===
+# A consolidated member that is also opened alone as a local project. It is an rw member everywhere,
+# except: no marker (R2), its own exclusions.conf also hides in the workspace box (R4, R5), an empty
+# .nyiakeeper/ is pre-created on the host and must stay the masked dir until the mount (R6), the
+# override paths that were absent at launch are named after the session (R6, owner D-20261130-150100-q1q2
+# A + B), and an old marker stops the launch (R7). Owner-accepted gap (q1q2): the window between the last
+# host check and Docker's mount, for every by-path mask (docs/WORKSPACE.md).
+
+declare -gA NYIA_WS_LOCAL=()        # real repo path -> true, set by the gate, consolidated only
+declare -gA _NYIA_RWL_IDENT=()      # real repo path -> dev:inode of the pre-created/masked .nyiakeeper
+declare -gA _NYIA_RWL_ABSENT=()     # real repo path -> override paths absent at launch (one per line)
+declare -gA _NYIA_RWL_RECORD=()     # real repo path -> this launcher's host-private pending record
+declare -gA _NYIA_RWL_MERGED=()     # real repo path -> older records of the same root it merged (one per line)
+declare -gA _NYIA_RWL_EMPTY=()      # real repo path -> true when this launch pre-created its .nyiakeeper
+_NYIA_RWL_PENDING_PREFIX="rw-local-pending-"
+# Plan 456 R1: the session container of this launch (set just before `docker run` by run_docker_container).
+# Three states: both empty = the launch never reached `docker run`; _BAD=true = the name was unusable;
+# a name = the end check asks Docker whether that container still exists.
+_NYIA_RWL_CONTAINER=""
+_NYIA_RWL_CONTAINER_BAD=""
+
+# nyia_ws_rwl_note_container <name> — Plan 456 R1: remember the container name for the end check, or mark
+# it unusable (it goes into a docker filter, so only a plain name is accepted). ASCII only (LC_ALL=C).
+nyia_ws_rwl_note_container() {
+    local -x LC_ALL=C
+    _NYIA_RWL_CONTAINER=""; _NYIA_RWL_CONTAINER_BAD=""
+    if [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then _NYIA_RWL_CONTAINER="$1"; else _NYIA_RWL_CONTAINER_BAD=true; fi
+}
+
+# _nyia_ws_rwl_peer — Plan 456 R4: this process is a launcher's own --reviewer peer (the pair of variables
+# the reviewer launcher sets for its peers; a worker started by hand has no NYIA_MESH_PEER).
+_nyia_ws_rwl_peer() { [[ "${MESH_WORKER:-false}" == true && "${NYIA_MESH_PEER:-}" == 1 ]]; }
+
+# nyia_ws_member_is_local <repo> — 0 for an `rw+local` member of the consolidated workspace being launched.
+nyia_ws_member_is_local() {
+    [[ "${NYIA_WS_CONSOLIDATED:-}" == true && -n "${1:-}" && "${NYIA_WS_LOCAL["$1"]:-}" == true ]]
+}
+
+# _nyia_ws_rwl_old_marker <repo> — R7: a member switched from rw to rw+local still holds the marker. Stop,
+# and name every override path that exists: earlier workspace sessions could have written them (G2), and
+# the first local launch would read them. Nyia deletes nothing (the user's own data may be there).
+_nyia_ws_rwl_old_marker() {
+    local p found="" REPLY
+    [[ -e "$1/$NYIA_MEMBER_MARKER" || -L "$1/$NYIA_MEMBER_MARKER" ]] || return 0
+    while IFS= read -r p; do
+        if [[ -e "$1/$p" || -L "$1/$p" ]]; then found+="${found:+, }$p"; fi
+    done < <(nyia_member_override_paths)
+    _nyia_ws_err "Nyia refuses to start: $1 is an rw+local member but still holds $NYIA_MEMBER_MARKER from when it was a plain rw member."
+    if [[ -n "$found" ]]; then
+        _nyia_ws_err "  Earlier workspace sessions could have written these paths in it: $found. A local launch reads them: check them, or move them away, BEFORE you delete the marker."
+    fi
+    _nyia_ws_err "  Then delete $1/$NYIA_MEMBER_MARKER and launch again. Nyia deletes nothing here."
+    return 1
+}
+
+# _nyia_ws_rwl_check_dir <repo> — R6 at the gate: the mask over .nyiakeeper needs it absent (it is then
+# pre-created) or a real directory. A link is refused by _nyia_ws_check_member_paths already; a file here.
+_nyia_ws_rwl_check_dir() {
+    [[ -e "$1/.nyiakeeper" && ! -L "$1/.nyiakeeper" && ! -d "$1/.nyiakeeper" ]] || return 0
+    _nyia_ws_err "Consolidated workspace refused: $1/.nyiakeeper is not a directory (rw+local member: it must be a folder, or absent). Remove it, then launch again."
+    return 1
+}
+
+# _nyia_ws_count_patterns <file> — the pattern lines (no blank line, no comment) of an exclusions list.
+_nyia_ws_count_patterns() {
+    local line n=0 REPLY
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        _nyia_ws_trim "$line"
+        [[ -z "$REPLY" || "$REPLY" == "#"* ]] || n=$((n + 1))
+    done < "$1"
+    printf '%s\n' "$n"
+}
+
+# nyia_ws_rwl_own_conf <repo> <id> — R4: REPLY = a private file holding the member's own exclusions as the
+# 388 gate verified them (approved, or the most hiding fallback), or "" when exclusions are off. Only the
+# gate reads the member's file: the caller scans this snapshot. A `!` line refuses (it would hide less).
+# R5: one warning line naming the member and the count; the patterns in verbose mode. 1 = refuse.
+nyia_ws_rwl_own_conf() {
+    local snap n line shown
+    REPLY=""
+    [[ "${ENABLE_MOUNT_EXCLUSIONS:-}" == true ]] || return 0
+    nyia_escape_text "$1/.nyiakeeper/exclusions.conf"; shown="$REPLY"
+    if ! declare -f nyia_pt_gate_exclusions >/dev/null 2>&1 || ! nyia_pt_gate_exclusions "$1" launch || [[ ! -f "$REPLY" ]]; then
+        printf 'Nyia Keeper: refusing to launch: the exclusions of the rw+local member %s could not be checked (%s)\n' "$2" "$shown" >&2
+        return 1
+    fi
+    snap="$REPLY"
+    if _nyia_member_conf_has_override "$snap"; then
+        rm -f -- "$snap"
+        printf "Nyia Keeper: refusing to launch: %s has a '!' line. In a workspace a member's own list can only hide more. Remove the line, then launch again.\n" "$shown" >&2
+        return 1
+    fi
+    n="$(_nyia_ws_count_patterns "$snap")"
+    if (( n > 0 )); then
+        printf 'Warning: workspace member %s (rw+local): its own exclusions.conf adds %s pattern(s) to what this session hides.\n' "$2" "$n" >&2
+        if [[ "${VERBOSE:-}" == true ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                _nyia_ws_trim "$line"
+                [[ -z "$REPLY" || "$REPLY" == "#"* ]] && continue
+                nyia_escape_text "$REPLY"
+                printf '  %s hides: %s (from %s)\n' "$2" "$REPLY" "$shown" >&2
+            done < "$snap"
+        fi
+    fi
+    REPLY="$snap"
+}
+
+# nyia_ws_rwl_precreate <repo> — R6, before the member's masks are built: an absent .nyiakeeper/ becomes
+# an EMPTY dir (no-follow), so the box gets the read-only mask over it and cannot plant one. No ignore
+# rule: git does not show an empty dir. A link or another type is refused by _nyia_member_hide after this.
+nyia_ws_rwl_precreate() {
+    local REPLY
+    _nyia_member_path_kind "$1/.nyiakeeper" || return 0   # refused, with its message, by _nyia_member_hide
+    [[ "$REPLY" == absent ]] || return 0
+    if nyia_safe_mkdir_under "$1" .nyiakeeper >/dev/null 2>&1; then _NYIA_RWL_EMPTY["$1"]=true; return 0; fi
+    nyia_escape_text "$1/.nyiakeeper"
+    printf 'Nyia Keeper: refusing to launch: cannot create %s (a link or a file on the way? remove it on the host)\n' "$REPLY" >&2
+    return 1
+}
+
+# _nyia_ws_dir_identity <path> — REPLY = "<device>:<inode>" of a real directory (lstat); 1 otherwise.
+_nyia_ws_dir_identity() {
+    local -x LC_ALL=C
+    local id
+    REPLY=""
+    [[ -d "$1" && ! -L "$1" ]] || return 1
+    id="$(stat -c '%d:%i' -- "$1" 2>/dev/null)" || id="$(stat -f '%d:%i' -- "$1" 2>/dev/null)" || return 1
+    [[ "$id" =~ ^[0-9]+:[0-9]+$ && -d "$1" && ! -L "$1" ]] || return 1
+    REPLY="$id"
+}
+
+# _nyia_ws_rwl_same_dir <repo> — the masked .nyiakeeper is still the dir that was sealed: same device and
+# inode, and still empty when this launch pre-created it (a new dir can get the old inode back).
+_nyia_ws_rwl_same_dir() {
+    local REPLY e
+    _nyia_ws_dir_identity "$1/.nyiakeeper" && [[ "$REPLY" == "${_NYIA_RWL_IDENT["$1"]:-}" ]] || return 1
+    [[ "${_NYIA_RWL_EMPTY["$1"]:-}" == true ]] || return 0
+    e="$(ls -A -- "$1/.nyiakeeper" 2>/dev/null)" || return 1
+    [[ -z "$e" ]]
+}
+
+# _nyia_ws_has_dir_mask <dest> — VOLUME_ARGS binds the read-only dir placeholder exactly at <dest>.
+_nyia_ws_has_dir_mask() {
+    local i
+    for (( i = 0; i + 1 < ${#VOLUME_ARGS[@]}; i++ )); do
+        [[ "${VOLUME_ARGS[i]}" == -v && "${VOLUME_ARGS[i+1]}" == "$NYIA_STUB_DIR:$1:ro" ]] && return 0
+    done
+    return 1
+}
+
+# _nyia_ws_rwl_record_path <repo> — REPLY = the prefix of this root's pending records for the member, in the
+# member's host-private state dir (never mounted): rw-local-pending-<16 hex of the root>. . A record is
+# <prefix><random>.<launcher pid> (Plan 456: the random part is unique, so a reused pid never overwrites an
+# earlier record). One file per launch: a member can be in several workspaces, and one root can run several
+# launchers at once, so a launcher that ends never removes the record of one still running.
+_nyia_ws_rwl_record_path() {
+    local state key phys
+    state="$(nyia_project_state_dir "$1" ${_NYIA_WS_MOUNT_DIRS[@]+"${_NYIA_WS_MOUNT_DIRS[@]}"})" || return 1
+    phys="$(nyia_physical_path "${_NYIA_WS_ROOT:-}")" && [[ -n "$phys" ]] || return 1
+    key="$(printf '%s' "$phys" | nyia_sha256_stdin)" || return 1
+    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+    REPLY="$state/$_NYIA_RWL_PENDING_PREFIX${key:0:16}."
+}
+
+# _nyia_ws_rwl_read_record <file> — the record's entries that are override path names, one per line.
+# Any other line is dropped: the file is host-private, but a name read back must never become a path.
+_nyia_ws_rwl_read_record() {
+    local line
+    local -A ok=()
+    [[ -f "$1" && ! -L "$1" ]] || return 0
+    while IFS= read -r line; do ok["x$line"]=1; done < <(nyia_member_override_paths)
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "${ok["x$line"]+x}" ]] && printf '%s\n' "$line"
+    done < "$1"
+    return 0
+}
+
+# _nyia_ws_write_private <file> <text> — temp + rename in the file's own dir, a host-private state dir
+# (never mounted; nyia_project_state_dir made it 0700 and checked its owner).
+_nyia_ws_write_private() {
+    local tmp
+    tmp="$(mktemp "${1%/*}/.rwl.XXXXXX")" || return 1
+    if { [[ -z "$2" ]] || printf '%s\n' "$2"; } > "$tmp" && mv -f -- "$tmp" "$1"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# nyia_ws_append_private <dst> <src> — append <src> to <dst> on lines of its own. Both are private temps
+# of this launch (the member's snapshot and the gate's snapshot), never a project path.
+nyia_ws_append_private() {
+    [[ -f "$2" ]] || return 1
+    { printf '\n' && cat -- "$2" && printf '\n'; } >> "$1"
+}
+
+# nyia_ws_rwl_seal <repo> <cpath> — R6, after _nyia_member_hide: the mask over .nyiakeeper is mandatory
+# (a real dir, masked; else refuse), its device and inode are kept for the last check before `docker run`,
+# and the override paths absent now are kept, in memory and in the host-private record, for the check
+# after the session (or the next local launch, when that check never ran). 1 = refuse.
+nyia_ws_rwl_seal() {
+    local p list="" f old merged pre ph REPLY shown
+    nyia_escape_text "$1/.nyiakeeper"; shown="$REPLY"
+    if ! _nyia_ws_dir_identity "$1/.nyiakeeper" || ! _nyia_ws_has_dir_mask "$2/.nyiakeeper"; then
+        printf 'Nyia Keeper: refusing to launch: %s is not a plain directory under a read-only mask (rw+local member). Remove what is there on the host, then launch again.\n' "$shown" >&2
+        return 1
+    fi
+    _nyia_ws_dir_identity "$1/.nyiakeeper" || return 1
+    _NYIA_RWL_IDENT["$1"]="$REPLY"
+    # Plan 456 R4: a --reviewer peer keeps no record. The main launcher's record, made from the same paths at
+    # its own launch, is the one record of the session; the main end check runs after the peers are gone.
+    ! _nyia_ws_rwl_peer || return 0
+    while IFS= read -r p; do
+        [[ "$p" != .nyiakeeper ]] || continue
+        if [[ ! -e "$1/$p" && ! -L "$1/$p" ]]; then list+="$p"$'\n'; fi
+    done < <(nyia_member_override_paths)
+    if ! _nyia_ws_rwl_record_path "$1"; then
+        printf 'Nyia Keeper: refusing to launch: no host-private state dir for the rw+local member %s\n' "$shown" >&2
+        return 1
+    fi
+    pre="$REPLY"
+    # Older records of this root (a killed launcher, one still running, or one of this very pid) stay where
+    # they are; their paths are watched by this launch too, so a plant they could not report yet is named at
+    # this end check. Only files named <prefix><random>.<pid> count (not another launch's placeholder).
+    merged=""
+    for old in "$pre"*; do
+        [[ -f "$old" && ! -L "$old" && "${old##*.}" =~ ^[0-9]+$ ]] && merged+="$old"$'\n'
+    done
+    # Plan 456: the name is made unique by mktemp (O_EXCL), so nothing is ever overwritten.
+    if ! ph="$(mktemp "${pre}XXXXXX")" || [[ -e "$ph.$$" || -L "$ph.$$" ]]; then
+        [[ -z "${ph:-}" ]] || rm -f -- "$ph"
+        echo "Nyia Keeper: refusing to launch: cannot write the rw+local record" >&2
+        return 1
+    fi
+    f="$ph.$$"
+    if ! list="$( { printf '%s' "$list"; while IFS= read -r old; do [[ -z "$old" ]] || _nyia_ws_rwl_read_record "$old"; done <<<"$merged"; } | LC_ALL=C sort -u)" \
+        || ! _nyia_ws_write_private "$f" "$list"; then
+        rm -f -- "$ph"
+        echo "Nyia Keeper: refusing to launch: cannot write the rw+local record" >&2
+        return 1
+    fi
+    rm -f -- "$ph"
+    _NYIA_RWL_MERGED["$1"]="$merged"
+    _NYIA_RWL_ABSENT["$1"]="$list"
+    _NYIA_RWL_RECORD["$1"]="$f"
+}
+
+# nyia_ws_rwl_recheck — R6, from nyia_workspace_snapshot_recheck (the Plan 373 last check before
+# `docker run`): each masked .nyiakeeper is still the same real directory. 1 = refuse (fail closed).
+nyia_ws_rwl_recheck() {
+    local repo REPLY
+    for repo in "${!_NYIA_RWL_IDENT[@]}"; do
+        _nyia_ws_rwl_same_dir "$repo" && continue
+        _nyia_ws_err "Nyia refuses to start: $repo/.nyiakeeper changed during launch (rw+local member: it must stay the masked folder). Check it, then launch again."
+        return 1
+    done
+}
+
+# _nyia_ws_rwl_can_tell — the warning reaches a person: stderr is a terminal. A seam for the tests.
+_nyia_ws_rwl_can_tell() { [[ -t 2 ]]; }
+
+# _nyia_ws_rwl_pid_of <record> — the launcher pid in the record's name, or 1 when it has none.
+_nyia_ws_rwl_pid_of() {
+    local -x LC_ALL=C
+    REPLY="${1##*.}"
+    [[ "$REPLY" =~ ^[0-9]+$ ]]
+}
+
+# nyia_ws_rwl_post_session — R6, after the session (normal end, a refused launch, INT/TERM/HUP/QUIT, or
+# EXIT): a replaced .nyiakeeper, and override paths that appeared, are named in one warning line per member.
+# The record goes only when nothing appeared, or the warning was written to a terminal; otherwise it stays
+# for the next local launch (a closed terminal, a log nobody reads). Older records it merged go too when
+# their launcher is gone (their paths were checked here). Idempotent: it forgets what it checked, so the
+# EXIT trap after a normal end prints nothing twice.
+nyia_ws_rwl_post_session() {
+    local repo p now="" told old REPLY
+    local -A repos=()
+    for repo in "${!_NYIA_RWL_IDENT[@]}" "${!_NYIA_RWL_RECORD[@]}"; do repos["$repo"]=1; done
+    # Plan 456 R1: the session's container may still exist (detach with ctrl-p ctrl-q, a killed docker client, a
+    # closed terminal), or Docker cannot say: the session may still run, so nothing is checked or removed here.
+    # The records stay for the next local launch or workspace launch, as a killed launcher's do.
+    if (( ${#repos[@]} > 0 )) && _nyia_ws_rwl_container_may_live; then
+        _nyia_ws_rwl_forget
+        return 0
+    fi
+    for repo in "${!repos[@]}"; do
+        told=true
+        if [[ -n "${_NYIA_RWL_IDENT["$repo"]+x}" ]] && ! _nyia_ws_rwl_same_dir "$repo"; then
+            nyia_escape_text "$repo/.nyiakeeper"
+            printf 'Warning: %s was replaced or written during this workspace session (rw+local member). Check it before a local launch of this repo.\n' "$REPLY" >&2
+        fi
+        now=""
+        while IFS= read -r p; do
+            [[ -n "$p" ]] || continue
+            if [[ -e "$repo/$p" || -L "$repo/$p" ]]; then now+="${now:+, }$p"; fi
+        done <<<"${_NYIA_RWL_ABSENT["$repo"]:-}"
+        if [[ -n "$now" ]]; then
+            nyia_escape_text "$repo"
+            if ! printf 'Warning: %s (rw+local member): %s appeared during this workspace session. A workspace session could have written them: check them before a local launch of this repo.\n' "$REPLY" "$now" >&2 \
+                || ! _nyia_ws_rwl_can_tell; then
+                told=false
+            fi
+        fi
+        [[ "$told" == true ]] || continue   # the record stays: the next local launch stops once
+        [[ -z "${_NYIA_RWL_RECORD["$repo"]:-}" ]] || rm -f -- "${_NYIA_RWL_RECORD["$repo"]}"
+        while IFS= read -r old; do
+            [[ -n "$old" ]] && _nyia_ws_rwl_pid_of "$old" || continue
+            # an older record of THIS pid is a dead launcher's too (the pid was reused): kill -0 would say alive
+            [[ "$REPLY" == "$$" ]] || ! kill -0 "$REPLY" 2>/dev/null || continue
+            rm -f -- "$old"
+        done <<<"${_NYIA_RWL_MERGED["$repo"]:-}"
+    done
+    _nyia_ws_rwl_forget
+    return 0
+}
+
+# _nyia_ws_rwl_forget — the launch's in-memory state, container names included (a name never carries into a
+# later launch).
+_nyia_ws_rwl_forget() {
+    _NYIA_RWL_IDENT=(); _NYIA_RWL_ABSENT=(); _NYIA_RWL_RECORD=(); _NYIA_RWL_MERGED=(); _NYIA_RWL_EMPTY=()
+    _NYIA_RWL_CONTAINER=""; _NYIA_RWL_CONTAINER_BAD=""
+}
+
+# _nyia_ws_rwl_container_may_live — Plan 456 R1: 0 when the session container of this launch still exists
+# or cannot be told (an unusable name, docker missing or failing); 1 when the launch never reached
+# `docker run`, or Docker answered that no such container exists. The dots of the name are escaped (the
+# filter is a regular expression).
+_nyia_ws_rwl_container_may_live() {
+    local out name
+    [[ "$_NYIA_RWL_CONTAINER_BAD" != true ]] || return 0
+    [[ -n "$_NYIA_RWL_CONTAINER" ]] || return 1
+    name="${_NYIA_RWL_CONTAINER//./\\.}"
+    out="$(docker ps -aq --filter "name=^${name}\$" 2>/dev/null)" || return 0
+    [[ -n "$out" ]]
+}
+
+# nyia_ws_rwl_pending_check <project> — R6 (R5-MF2), at a local launch, before its container starts: a
+# record still present means a workspace session's end check has not run yet (still running) or never ran
+# (killed), or its warning reached no terminal. When one of its paths now exists the launch stops ONCE,
+# naming them, and those names leave the record (removed when empty); a record with nothing found stays as
+# it is, so a later plant still stops a later local launch. Every run dir candidate is looked in (the
+# workspace launch avoided its own mounts, so it may have used another one); nothing is created. 1 = stop.
+nyia_ws_rwl_pending_check() {
+    local key run d f p found="" left hit REPLY
+    key="$(_nyia_project_state_key "$1" 2>/dev/null)" || return 0
+    while IFS= read -r run; do
+        d="$run/project-$key"
+        _nyia_private_dir_status "$run" && _nyia_private_dir_status "$d" || continue
+        for f in "$d/$_NYIA_RWL_PENDING_PREFIX"*; do
+            [[ -f "$f" && ! -L "$f" ]] || continue
+            left=""; hit=false
+            while IFS= read -r p; do
+                if [[ -e "$1/$p" || -L "$1/$p" ]]; then
+                    hit=true
+                    [[ ", $found, " == *", $p, "* ]] || found+="${found:+, }$p"
+                else
+                    left+="$p"$'\n'
+                fi
+            done < <(_nyia_ws_rwl_read_record "$f")
+            [[ "$hit" == true ]] || continue   # nothing planted (yet): the record stays as it is
+            if [[ -z "$left" ]]; then rm -f -- "$f"; else _nyia_ws_write_private "$f" "${left%$'\n'}" || true; fi   # Plan 456 R2: a failed rewrite keeps the old record (atomic: untouched)
+        done
+    done < <(_nyia_run_dir_candidates)
+    [[ -n "$found" ]] || return 0
+    _nyia_ws_err "Nyia refuses to start (once): $found appeared in this repo during a workspace session (rw+local member) whose end-of-session check has not run, did not finish, or reached no terminal. A workspace session could have written them. Check them, then launch again: the next launch goes on."
     return 1
 }
 
@@ -797,8 +1179,13 @@ nyia_workspace_trust_payload() {
     printf 'workspace-trust-v1\n%s\n' "$1"
     for (( i = 0; i < ${#_WS_P_REPOS[@]}; i++ )); do
         nyia_escape_text "${_WS_P_REPOS[i]}"
-        printf '%s %s\n' "${_WS_P_MODES[i]}" "$REPLY"
+        printf '%s %s\n' "$(_nyia_ws_mode_label "$i")" "$REPLY"
     done
+}
+
+# _nyia_ws_mode_label <i> — the mode of the last parse's line <i> as the user wrote it: ro, rw or rw+local.
+_nyia_ws_mode_label() {
+    if [[ "${_WS_P_LOCAL[$1]:-false}" == true ]]; then printf 'rw+local'; else printf '%s' "${_WS_P_MODES[$1]}"; fi
 }
 
 # _nyia_ws_approval_status <project> <digest> — 0 exact template or matching record, 1 differs,
@@ -847,7 +1234,7 @@ _nyia_ws_show_for_approval() {
     echo "  It says the next session mounts:" >&2
     for (( i = 0; i < ${#_WS_P_REPOS[@]}; i++ )); do
         nyia_escape_text "${_WS_P_REPOS[i]}"
-        echo "  ${_WS_P_MODES[i]} $REPLY" >&2
+        echo "  $(_nyia_ws_mode_label "$i") $REPLY" >&2
     done
     (( ${#_WS_P_REPOS[@]} > 0 )) || echo "  (no repositories)" >&2
     # Shown explicitly: the template's own directive lines are not listed below.
@@ -894,7 +1281,7 @@ _nyia_ws_decide() {
     local rc=0
     _nyia_ws_read "$1" || rc=$?
     (( rc == 0 )) || { _nyia_ws_refuse_read "$rc" "$1"; return 1; }
-    [[ "$_WS_R_PRESENT" == true ]] || { _WS_P_REPOS=(); _WS_P_LEXICAL=(); _WS_P_MODES=(); return 0; }
+    [[ "$_WS_R_PRESENT" == true ]] || { _WS_P_REPOS=(); _WS_P_LEXICAL=(); _WS_P_MODES=(); _WS_P_LOCAL=(); return 0; }
     _nyia_ws_parse_text "$_WS_R_TEXT" || return 1
     verify_workspace_repos "$1" _WS_P_REPOS _WS_P_MODES || return 1
     if [[ "$_WS_P_CONSOLIDATED" == true ]]; then _nyia_ws_consolidated_check "$1" || return 1
@@ -914,6 +1301,7 @@ nyia_workspace_gate() {
     NYIA_WS_SNAP_PROJECT=""
     WORKSPACE_MODE=false; WORKSPACE_REPOS=(); WORKSPACE_REPO_MODES=()
     NYIA_WS_CONSOLIDATED=false; _WS_P_CONSOLIDATED=false
+    NYIA_WS_LOCAL=()
     _nyia_ws_decide "$1" || return 1
     NYIA_WS_SNAP_PRESENT="$_WS_R_PRESENT"; NYIA_WS_SNAP_TEXT="$_WS_R_TEXT"; NYIA_WS_SNAP_DIGEST="$_WS_R_DIGEST"
     NYIA_WS_SNAP_REPOS=(${_WS_P_REPOS[@]+"${_WS_P_REPOS[@]}"})
@@ -924,6 +1312,13 @@ nyia_workspace_gate() {
         WORKSPACE_REPOS=("${_WS_P_REPOS[@]}"); WORKSPACE_REPO_MODES=("${_WS_P_MODES[@]}")
     fi
     NYIA_WS_CONSOLIDATED="$_WS_P_CONSOLIDATED"
+    # Plan 452 R1: the flag counts only in a consolidated workspace; elsewhere `rw+local` is plain `rw`.
+    local i
+    if [[ "$NYIA_WS_CONSOLIDATED" == true ]]; then
+        for (( i = 0; i < ${#_WS_P_REPOS[@]}; i++ )); do
+            if [[ "${_WS_P_LOCAL[i]:-false}" == true && "${_WS_P_MODES[i]}" == rw ]]; then NYIA_WS_LOCAL["${_WS_P_REPOS[i]}"]=true; fi
+        done
+    fi
     [[ "$NYIA_WS_CONSOLIDATED" != true ]] || _nyia_ws_consolidated_apply "$1"
 }
 
@@ -960,6 +1355,7 @@ nyia_workspace_snapshot_recheck() {
     for (( i = 0; i < ${#NYIA_WS_SNAP_REPOS[@]}; i++ )); do
         _nyia_ws_check_member_paths "${NYIA_WS_SNAP_REPOS[i]}" || return 1
     done
+    nyia_ws_rwl_recheck   # Plan 452 R6: each pre-created .nyiakeeper is still the dir that was masked
 }
 
 # nyia_workspace_trusted <project> — for read-only commands (exclusions listing, git history): 0 when

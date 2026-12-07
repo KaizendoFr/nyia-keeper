@@ -17,7 +17,7 @@ _nyia() {
     _init_completion || return
 
     # Top-level subcommands
-    local commands="config exclusions workspace protected-config mesh profile git-history plans todo update list status ps restart clean completions rollback logo help"
+    local commands="config exclusions workspace addon protected-config mesh profile git-history plans todo update list status ps restart clean completions rollback logo help"
 
     # Global flags
     local global_flags="--help --verbose --version --path"
@@ -41,7 +41,12 @@ _nyia() {
                         COMPREPLY=($(compgen -W "--show-origin" -- "$cur"))
                         ;;
                     project|global)
-                        COMPREPLY=($(compgen -W "--yes" -- "$cur"))
+                        # Plan 453: log_level and its three values (bash splits log_level=debug at the "=").
+                        if [[ "$prev" == "=" && "${words[cword-2]:-}" == "log_level" ]]; then
+                            COMPREPLY=($(compgen -W "critical warning debug" -- "$cur"))
+                        else
+                            COMPREPLY=($(compgen -W "--yes log_level=critical log_level=warning log_level=debug" -- "$cur"))
+                        fi
                         ;;
                 esac
             fi
@@ -49,7 +54,11 @@ _nyia() {
         mesh)
             # Plan 313a: cross-assistant review mesh (host-side conveniences only).
             if [[ "$cword" -eq 2 ]]; then
-                COMPREPLY=($(compgen -W "post status log verify gate gate-verify help" -- "$cur"))
+                COMPREPLY=($(compgen -W "post status log why verify gate gate-verify help" -- "$cur"))
+            elif [[ "$cword" -ge 3 && "${words[2]}" == "why" ]]; then
+                COMPREPLY=($(compgen -W "--plan --last --all" -- "$cur"))
+            elif [[ "$cword" -eq 3 && "${words[2]}" == "gate-verify" ]]; then
+                COMPREPLY=($(compgen -W "--canonical" -- "$cur"))
             fi
             ;;
         exclusions)
@@ -64,6 +73,14 @@ _nyia() {
                         COMPREPLY=($(compgen -W "--force --workspace" -- "$cur"))
                         ;;
                 esac
+            fi
+            ;;
+        addon)
+            # Plan 458: host add-ons. The names for `run` and `show` come from `nyia addon list` (read-only).
+            if [[ "$cword" -eq 2 ]]; then
+                COMPREPLY=($(compgen -W "list show run help" -- "$cur"))
+            elif [[ "$cword" -eq 3 && ( "${words[2]}" == run || "${words[2]}" == show ) ]]; then
+                COMPREPLY=($(compgen -W "$(nyia addon list 2>/dev/null | cut -f1 | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$')" -- "$cur"))
             fi
             ;;
         protected-config)
@@ -135,9 +152,11 @@ _nyia_assistant() {
         --mcp-auth
         --image
         --profile
+        --role
         --flavor
         --agent
         --command-mode
+        --codex-sandbox
         --list-images --list-flavors --list-agents --list-skills
         --check-requirements
         --verbose -v
@@ -145,8 +164,10 @@ _nyia_assistant() {
         --base-branch
         --work-branch -w
         --create
+        --launch-id
         --disable-exclusions
         --hide
+        --force-old-image
         --skip-checks
         --rag --rag-verbose
         --build-custom-image --egress --no-cache
@@ -159,7 +180,16 @@ _nyia_assistant() {
             COMPREPLY=($(compgen -W "safe full" -- "$cur"))
             return
             ;;
-        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w)
+        --codex-sandbox)
+            COMPREPLY=($(compgen -W "auto bwrap apparmor" -- "$cur"))
+            return
+            ;;
+        --role)
+            # The built-in roles; your own role files are not listed here
+            COMPREPLY=($(compgen -W "dev devops sysadmin dba general" -- "$cur"))
+            return
+            ;;
+        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id)
             # These take a value — no static completions, let shell default
             return
             ;;
@@ -176,3 +206,5 @@ for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-vibe; do
     complete -F _nyia_assistant "$_nyia_asst"
 done
 unset _nyia_asst
+# Plan 448 R13: OpenCode V2 is a dev-checkout assistant for now; registered only where its launcher exists.
+if command -v nyia-opencodev2 >/dev/null 2>&1; then complete -F _nyia_assistant nyia-opencodev2; fi

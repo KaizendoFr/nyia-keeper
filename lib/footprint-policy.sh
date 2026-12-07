@@ -53,6 +53,21 @@ _fp_hide_denies() {
 _fp_is_md_name() { local -x LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9_-]+\.md$ ]]; }
 _fp_has_cntrl()  { local -x LC_ALL=C; [[ "$1" =~ [[:cntrl:]] ]]; }
 
+# nyia_warn_global_hide_footprint — Plan 452 R10: hide_footprint is per project only; say once per process
+# that a value in the GLOBAL config is ignored. Call it from the main shell (a $(...) subshell would lose
+# the guard variable); nyia_hide_mode itself never warns about it.
+nyia_warn_global_hide_footprint() {
+    [[ "${_NYIA_FP_GLOBAL_WARNED:-}" == 1 ]] && return 0
+    if ! declare -f nyia_global_hide_footprint_value >/dev/null 2>&1 && [[ -f "$_nyia_fp_dir/command-policy.sh" ]]; then
+        # shellcheck source=lib/command-policy.sh
+        source "$_nyia_fp_dir/command-policy.sh" 2>/dev/null || true
+    fi
+    declare -f nyia_global_hide_footprint_value >/dev/null 2>&1 || return 0
+    [[ -n "$(nyia_global_hide_footprint_value)" ]] || return 0
+    _NYIA_FP_GLOBAL_WARNED=1
+    _fp_warn "hide_footprint in the global config is ignored: it is per project. Set it with: nyia config project hide_footprint=<off|local>"
+}
+
 # nyia_hide_mode <project> [quiet] — off | local. --hide (NYIA_HIDE_FOOTPRINT_CLI) wins over config.
 nyia_hide_mode() {
     local project="$1" m="${NYIA_HIDE_FOOTPRINT_CLI:-}"
@@ -406,6 +421,7 @@ _fp_has_exclude_block() {
 # nyia_apply_gitignore_policy <project> — the launch call site (init_shared_structure).
 nyia_apply_gitignore_policy() {
     local project="$1" mode
+    nyia_warn_global_hide_footprint
     _fp_in_worktree "$project" || return 0
     mode="$(nyia_hide_mode "$project")"
     # Plan 309 self-heal stays reachable in every mode (it only rewrites a legacy whole-dir line).

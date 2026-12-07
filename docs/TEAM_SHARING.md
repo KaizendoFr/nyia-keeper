@@ -5,6 +5,10 @@ sync however you like (git, Dropbox, NFS, a symlink — your choice). Nyia only 
 **skills, personas (agents), and prompt overlays** — the resources the assistant uses. *(It does not carry
 `config` values: command-mode and the RAG model must never be silently inherited from a shared source.)*
 
+**A fourth kind, host scripts.** `<team dir>/addons/<name>/` holds [add-ons](ADDONS.md): scripts that run on
+**your** machine, not in a session. A teammate can push code that runs on your host after **you** approve it
+(you see the diff and answer at a terminal; what runs is the approved copy). Add-ons are off until you enable them.
+
 **How to sync it is up to you, and that's the review gate.** If you keep the folder in git, your own
 `git pull` is where you *see the diff* before new team content reaches your assistants — a deliberate
 human checkpoint.

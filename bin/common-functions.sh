@@ -67,6 +67,15 @@ if ! source "$_nyia_pc_lib" 2>/dev/null; then
     nyia_pc_install_shipped_agents() { return 0; }
 fi
 
+# Plan 458 R9: missing library = no session (the check that keeps add-ons out of every mount would vanish).
+_nyia_ad_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/addons.sh"
+[[ -f "$_nyia_ad_lib" ]] || _nyia_ad_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/nyiakeeper/addons.sh"
+# shellcheck source=/dev/null
+if ! source "$_nyia_ad_lib" 2>/dev/null; then
+    echo "Nyia Keeper: $_nyia_ad_lib is missing; sessions are disabled. Reinstall Nyia Keeper." >&2
+    nyia_addon_recheck() { return 1; }
+fi
+
 # Plan 418: missing library = no session (a session would otherwise see every project's state).
 _nyia_ps_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/project-state.sh"
 [[ -f "$_nyia_ps_lib" ]] || _nyia_ps_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/nyiakeeper/project-state.sh"
@@ -133,6 +142,25 @@ fi
 # Load input validation functions for security
 if [[ -z "$_NYIA_SOURCE_CHECKOUT" && -f "$HOME/.local/lib/nyiakeeper/input-validation.sh" ]]; then
     source "$HOME/.local/lib/nyiakeeper/input-validation.sh"
+fi
+
+# Plan 453: the log level helper. cli-parser.sh loads it first in the launchers; this covers the runtime
+# dispatcher and any caller that sources only this file. Candidate pair as for host-git.sh above, plus the
+# installed layout. Missing everywhere -> stubs that keep every critical message and drop the rest (a launch
+# never fails for a missing helper, and a security notice is never lost).
+if ! declare -f nyia_log_debug >/dev/null 2>&1; then
+    for _nyia_ll in "$_nyia_cf_dir/../lib/log-level.sh" "$_nyia_cf_dir/../lib/nyiakeeper/log-level.sh" \
+        "$HOME/.local/lib/nyiakeeper/log-level.sh"; do
+        if [[ -f "$_nyia_ll" ]]; then source "$_nyia_ll"; break; fi
+    done
+    unset _nyia_ll
+fi
+if ! declare -f nyia_log_debug >/dev/null 2>&1; then
+    validate_log_level() { case "${1-}" in critical|warning|debug) return 0 ;; esac; return 1; }
+    _nyia_log_rank() { printf '%s' 0; }
+    nyia_log_critical() { printf '%s\n' "${1-}" >&2; }
+    nyia_log_warning() { return 0; }
+    nyia_log_debug() { return 0; }
 fi
 
 # Load auto-update library (runtime only — best-effort, never blocks)
@@ -207,18 +235,120 @@ readonly NYIA_EGRESS_MIN_FW_VERSION=2   # refuse a variant whose firewall predat
 #      and empty, so it fails), and an old vibe image writes session logs into the project's repo.
 readonly NYIA_SESSION_CONFIG_REQUIRED=6
 
-# nyia_image_session_capability <image> <min> — 0 iff the image's org.nyia.session-config label is an
-# integer >= min. Anything else (older, absent, malformed, inspect failure) refuses, naming the fixes.
+# NYIA_FORCE_OLD_IMAGE_CLI: set to "true" by --force-old-image (lib/cli-parser.sh) for ONE launch only.
+# Parser-owned, reset on every parse, never exported, and never read from any config file: project config
+# is container-writable (Plan 388), so a session could otherwise lower its own image contract next launch.
+
+# _nyia_image_session_label <image> — the raw org.nyia.session-config label ("" when absent/unreadable).
+_nyia_image_session_label() {
+    local label
+    label=$(docker image inspect --format '{{ index .Config.Labels "org.nyia.session-config" }}' "$1" 2>/dev/null) || label=""
+    [[ "$label" == "<no value>" ]] && label=""
+    printf '%s' "$label"
+}
+
+# _nyia_session_label_ok <label> <min> — a well-formed integer label at or above min.
+_nyia_session_label_ok() {
+    [[ "$1" =~ ^[0-9]{1,6}$ ]] && (( 10#$1 >= $2 ))
+}
+
+# nyia_image_session_capability <image> <min> [assistant] — 0 iff the image's org.nyia.session-config
+# label is an integer >= min. Anything else (older, absent, malformed, inspect failure) refuses, naming
+# the image that must be rebuilt. --force-old-image starts an integer-labelled old image anyway.
 nyia_image_session_capability() {
-    local image="$1" min="$2" label
-    label=$(docker image inspect --format '{{ index .Config.Labels "org.nyia.session-config" }}' "$image" 2>/dev/null) || label=""
-    if [[ "$label" =~ ^[0-9]{1,6}$ ]] && (( 10#$label >= min )); then
+    local image="$1" min="$2" assistant="${3:-}" label
+    label=$(_nyia_image_session_label "$image")
+    _nyia_session_label_ok "$label" "$min" && return 0
+    if [[ "${NYIA_FORCE_OLD_IMAGE_CLI:-}" == "true" && "$label" =~ ^[0-9]{1,6}$ ]]; then
+        _nyia_session_force_warning "$image" "$label" "$min"
+        _nyia_session_fix_hint "$image" "$min" "$assistant" print_warning
         return 0
     fi
     print_error "Image '$image' is too old for this Nyia (session-config ${label:-none}, need >= $min)."
-    print_error "Rebuild or update it: nyia-<assistant> --build (dev), nyia update (release),"
-    print_error "and rebuild any overlay image built FROM an older one."
+    _nyia_session_fix_hint "$image" "$min" "$assistant" print_error
+    if [[ "${NYIA_FORCE_OLD_IMAGE_CLI:-}" == "true" ]]; then
+        print_error "--force-old-image does not apply: the image has no valid session-config label (not a Nyia image, or unreadable)."
+    else
+        print_error "To start it anyway for this launch only, with the guards above missing: --force-old-image (see --help)."
+    fi
     return 1
+}
+
+# _nyia_session_level_risk <level> — what an image BELOW <level> lacks (the table above, user-facing).
+_nyia_session_level_risk() {
+    case "$1" in
+        1) echo "no per-session config: AI files are written into the project, no staging, no upgrade cleanup" ;;
+        2) echo "the image does not deliver the Nyia prompt: the session starts without it" ;;
+        3) echo "SECURITY: the placeholder guard does not run, so commits with placeholders are NOT blocked" ;;
+        4) echo "SECURITY: workspace members are not found, their git protection is skipped, CLIs start where they are not allowed" ;;
+        5) echo "the entrypoint writes to the read-only skills/ and agents/ dirs: the container can end at start" ;;
+        6) echo "no per-project state: codex keeps its DBs in the masked shared dir (fails), vibe writes session logs into the repo" ;;
+        *) echo "a guard this launcher requires (session-config level $1)" ;;
+    esac
+}
+
+# _nyia_session_force_warning <image> <label> <min> — the loud notice of a forced launch: every level
+# the image lacks, so the user sees exactly which guards this session runs without.
+_nyia_session_force_warning() {
+    local image="$1" label="$2" min="$3" lvl
+    print_warning "FORCED by --force-old-image: starting '$image' (session-config $label, need >= $min)."
+    print_warning "This session runs WITHOUT these guards:"
+    for (( lvl = 10#$label + 1; lvl <= min; lvl++ )); do
+        print_warning "  level $lvl: $(_nyia_session_level_risk "$lvl")"
+    done
+    print_warning "The flag applies to this launch only. Rebuild the image to get the guards back."
+}
+
+# _nyia_session_fix_hint <image> <min> <assistant> <printer> — the exact rebuild command(s). A custom
+# overlay image records its base (org.nyia.custom-base-ref) and inherits that base's label, so rebuilding
+# only the custom layer on an old base reproduces the old number: name the base when it is the culprit.
+_nyia_session_fix_hint() {
+    local image="$1" min="$2" assistant="$3" printer="$4" base
+    base=$(_read_image_label "$image" "$NYIA_CUSTOM_BASE_REF_LABEL" 2>/dev/null) || base=""
+    if [[ "$assistant" =~ ^[a-z][a-z0-9-]{0,30}$ ]] && _is_valid_custom_base_ref "$base"; then
+        _nyia_custom_chain_hint "$min" "$assistant" "$base" "$printer"
+        return 0
+    fi
+    "$printer" "Rebuild or update it: nyia-<assistant> --build (dev), nyia update (release),"
+    "$printer" "and rebuild any overlay image built FROM an older one."
+}
+
+# _nyia_custom_chain_hint <min> <assistant> <base-ref> <printer> — custom image: is the base itself old?
+_nyia_custom_chain_hint() {
+    local min="$1" assistant="$2" base="$3" printer="$4" base_label flavor="" custom_cmd
+    base_label=$(_nyia_image_session_label "$base")
+    flavor=$(_nyia_base_ref_flavor "$base" "$assistant") || flavor=""
+    custom_cmd="nyia-${assistant} --build-custom-image${flavor:+ --flavor $flavor} --no-cache"
+    if _nyia_session_label_ok "$base_label" "$min"; then
+        "$printer" "Its base $base is current (session-config $base_label): rebuild the custom image:"
+        "$printer" "  $custom_cmd"
+        return 0
+    fi
+    "$printer" "It is a custom image built FROM $base (session-config ${base_label:-none}): that base is the stale one."
+    "$printer" "Rebuilding only the custom image keeps the old number. Rebuild the base first, then the custom image:"
+    "$printer" "  $(_nyia_base_rebuild_cmd "$assistant" "$flavor")"
+    "$printer" "  $custom_cmd"
+}
+
+# _nyia_base_ref_flavor <base-ref> <assistant> — the flavor a base ref names: "" for the assistant image
+# (nyiakeeper/claude, ghcr.io/x/nyiakeeper-claude), "python" for ...claude-python. 1 = not a Nyia base.
+_nyia_base_ref_flavor() {
+    local name
+    name=$(_image_ref_repository "$1"); name="${name##*/}"; name="${name#nyiakeeper-}"
+    [[ "$name" == "$2" ]] && return 0
+    [[ "$name" == "$2"-* ]] || return 1
+    printf '%s' "${name#"$2"-}"
+}
+
+# _nyia_base_rebuild_cmd <assistant> <flavor> — refreshes the base a custom image is built FROM. Dev
+# (local images): a NON --dev build, since --dev tags :dev-<branch> and never touches the :latest base.
+_nyia_base_rebuild_cmd() {
+    local assistant="$1" flavor="$2"
+    if [[ -z "$(get_docker_registry 2>/dev/null)" ]]; then
+        echo "nyia-${assistant} --build --no-cache${flavor:+ --flavor $flavor}   # no --dev: --dev never updates :latest"
+    else
+        echo "nyia update"
+    fi
 }
 
 # is_egress_hardened_image <image> — true iff <image> carries the org.nyia.egress label,
@@ -890,7 +1020,8 @@ This directory allows you to customize the system prompts for all Nyia Keeper as
 Nyia Keeper uses a layered prompt system. Your custom prompts are merged with the system prompts in this order:
 
 1. **Protected System Constraints** (cannot be overridden)
-2. **Universal Base Prompt** (shared by all assistants)
+2. **Nyia Core, then the Session Role** (the core cannot be overridden; the role is one file, `dev` by
+   default: choose another with `nyia config project role=<name>`, see docs/ROLES.md)
 3. **Your Base Customizations** (`base-overrides.md`) ← YOU CUSTOMIZE HERE
 4. **Assistant-Specific System Prompts** (claude, codex, etc.)
 5. **Your Assistant Customizations** (`{assistant}-overrides.md`) ← YOU CUSTOMIZE HERE
@@ -964,6 +1095,7 @@ Nyia Keeper uses a layered prompt system. Your custom prompts are merged with th
 - **User Global**: `~/.config/nyiakeeper/prompts/` (this directory)
 - **Project Specific**: `{project}/.nyiakeeper/prompts/`
 - **System Prompts**: `{nyiakeeper}/docker/shared/system-prompts/`
+- **Your own roles**: `~/.config/nyiakeeper/roles/<name>.md` (a role replaces the built-in role text)
 
 ## Troubleshooting
 
@@ -979,7 +1111,7 @@ Nyia Keeper uses a layered prompt system. Your custom prompts are merged with th
 3. Avoid conflicting with system constraints
 
 ### Need help?
-Check the system prompt files in `docker/shared/system-prompts/configurable/` for examples of proper syntax and structure.
+Check the role files in `docker/shared/system-prompts/roles/` for examples of proper syntax and structure.
 EOF
         if [[ "$VERBOSE" == "true" ]]; then
             print_info "Generated prompts README: prompts/README.md"
@@ -2121,7 +2253,7 @@ resolve_team_dir() {
     # Dir exists but has no recognizable content → warning
     # (config dropped — Plan 328a: team source carries skills/agents/prompts only)
     local has_content=false
-    for subdir in skills agents prompts; do
+    for subdir in skills agents prompts addons; do
         if [[ -d "$team_dir/$subdir" ]]; then
             has_content=true
             break
@@ -2514,8 +2646,14 @@ find_best_image() {
 # === OUTPUT & UI ===
 # WHY printf %s, not echo -e: messages name paths and config values a container can plant, and these
 # printers run after nyia_escape_text. echo -e turned its \xHH back into a raw terminal sequence.
+# Plan 453: the coloured line of each printer is built in ONE place, so a site moved behind a log level
+# prints exactly what it printed before (nyia_log_debug "$(_nyia_fmt_status "...")").
+_nyia_fmt_status()  { printf '\033[0;34m🔧 %s\033[0m' "$1"; }
+_nyia_fmt_info()    { printf '\033[0;37m📍 %s\033[0m' "$1"; }
+_nyia_fmt_warning() { printf '\033[1;33m⚠️  %s\033[0m' "$1"; }
+
 print_status() {
-    printf '\033[0;34m🔧 %s\033[0m\n' "$1"
+    _nyia_fmt_status "$1"; printf '\n'
 }
 
 print_success() {
@@ -2527,7 +2665,7 @@ print_error() {
 }
 
 print_warning() {
-    printf '\033[1;33m⚠️  %s\033[0m\n' "$1" >&2
+    { _nyia_fmt_warning "$1"; printf '\n'; } >&2
 }
 
 print_fix() {
@@ -2535,7 +2673,7 @@ print_fix() {
 }
 
 print_info() {
-    printf '\033[0;37m📍 %s\033[0m\n' "$1"
+    _nyia_fmt_info "$1"; printf '\n'
 }
 
 # Print a deprecation warning for legacy paths (non-verbose: always visible on stderr)
@@ -2556,7 +2694,7 @@ print_deprecation() {
     _DEPRECATION_SHOWN["$old_path"]=1
 
     printf '\033[33m⚠️  DEPRECATED: %s → use %s instead.\033[0m\n' "$old_path" "$new_path" >&2
-    echo -e "\033[33m   Run scripts/migrate-to-shared-structure.sh to migrate.\033[0m" >&2
+    echo -e "\033[33m   Move the files to the new path by hand.\033[0m" >&2
 }
 
 # === PATH & PROJECT MANAGEMENT ===
@@ -2706,9 +2844,6 @@ check_git_clean_state() {
     if [[ -n "$out" ]]; then
         print_warning "Uncommitted changes detected"
         print_info "Recommended: Commit changes before AI assistance"
-        print_fix "Commit changes:"
-        print_fix "  git add ."
-        print_fix "  git commit -m 'Pre-AI changes'"
         # Return 0 - this is a warning, not a blocker
     fi
     return 0
@@ -2747,6 +2882,14 @@ check_requirements_fast() {
 
     print_status "Checking system requirements..."
 
+    # Plan 442 R5: the codex prerequisite comes first, so a launch that would be refused later stops
+    # here before any docker call (the Docker probe below is one). $3 = detail: --check-requirements,
+    # where a codex FAIL is recorded and every other check still runs, so the diagnostic shows them all.
+    if ! _check_codex_prerequisite "$project_path" "${3:-}"; then
+        [[ "${3:-}" == detail ]] || return 1
+        exit_code=1
+    fi
+
     # Critical checks that must pass
     check_git_available || exit_code=1
     # Skip git check only for workspace roots that are NOT git repos
@@ -2769,6 +2912,19 @@ check_requirements_fast() {
     return $exit_code
 }
 
+# _check_codex_prerequisite <project> [detail] — Plan 442 R5: the ordered codex rules of lib/command-policy.sh
+# with this launch's own values (its assistant, its --reviewer list, its effective command mode). 1 = the
+# launch would be refused later; a warning (2) lets it go on. Without the library the check is skipped:
+# it only reports early what the later guards (which stay) refuse anyway.
+_check_codex_prerequisite() {
+    local project="$1" detail="${2:-}" mode="" rc=0
+    _nyia_load_project_trust 2>/dev/null || return 0
+    declare -F nyia_codex_requirement_check >/dev/null 2>&1 || return 0
+    mode=$(get_effective_command_mode "${ASSISTANT_CLI:-}" "$project" 2>/dev/null) || mode=""
+    nyia_codex_requirement_check "${ASSISTANT_CLI:-}" "$project" "$mode" "${MESH_REVIEWERS:-}" "$detail" || rc=$?
+    (( rc != 1 ))
+}
+
 # Full requirements check (includes expensive operations)
 # Args: $1 = project_path, $2 = workspace_mode (true/false)
 check_requirements_full() {
@@ -2779,7 +2935,7 @@ check_requirements_full() {
     print_status "Running comprehensive requirements check..."
 
     # Run fast checks first (now includes the Docker daemon reachability check, Plan 294)
-    check_requirements_fast "$project_path" "$workspace_mode" || exit_code=1
+    check_requirements_fast "$project_path" "$workspace_mode" detail || exit_code=1
 
     if [[ $exit_code -eq 0 ]]; then
         print_success "All requirements satisfied ✓"
@@ -2889,6 +3045,435 @@ _language_line() {
     _language_line_text "$lang" "$docs"
 }
 
+# === ROLE OVERLAYS (Plan 436) ===
+# The composed prompt has ONE role slot, between Nyia's protected core and the user layers
+# (compose_project_prompt). A role is one markdown file: it fills that slot and nothing else.
+# Every role file is read ONCE into a host-private copy (nyia_role_read). The content checks, the trust
+# record, the approval diff and the composer all use that copy: never the source a second time, and
+# never the bytes in a shell variable (command substitution drops final newlines, variables drop NULs).
+NYIA_ROLE_MAX_BYTES=32768
+# A role file with one of Nyia's protected titles as a heading is refused: the composed prompt holds each
+# of them exactly once, where the composer puts it. Matched at any heading level, after leading blanks,
+# ASCII case ignored. The titles are the first lines of protected/universal-prefix.md, universal-suffix.md,
+# output-style.md and nyia-core.md, the footer's title and the role header (drift test: test_role_overlays.bats).
+# Plan 441 R10: the titles alone, so the underline (setext) form can be checked too.
+NYIA_ROLE_PROTECTED_TITLES_RE='(SYSTEM CONSTRAINTS|FINAL SYSTEM ENFORCEMENT|Prompt Composition Info|Output Style \[NYIA BASE BEHAVIOUR\]|Nyia Keeper Universal System Prompt - Configurable Base|Session Role:)'
+NYIA_ROLE_PROTECTED_HEADING_RE="^[[:space:]]*#+[[:space:]]*$NYIA_ROLE_PROTECTED_TITLES_RE"
+# Plan 441 R11: a changed line reaches the approval screen as "added:   <line>" (_nyia_pt_role_show_change:
+# the diff marker and its blank, renamed by sed), so it carries 9 bytes in front of it.
+_NYIA_ROLE_SHOW_PREFIX_BYTES=9
+_NYIA_ROLE_TMP=""        # the ONE private directory (0700) of this process's role copies
+_NYIA_ROLE_TMP_PID=""    # the process that made it: a subshell never reuses or removes its parent's
+_NYIA_ROLE_SEQ=0
+NYIA_ROLE_WHY=""         # why the last nyia_role_read refused a file
+
+# _nyia_system_prompts_dir — Nyia's own prompt files (dev checkout or install), next to this file's bin/.
+_nyia_system_prompts_dir() {
+    printf '%s\n' "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../docker/shared/system-prompts"
+}
+
+# nyia_role_name_ok <name> — R8: ^[a-z][a-z0-9-]{0,31}$ on bytes. LC_ALL=C: under a UTF-8 collating
+# locale [a-z] also matches accented letters. No "/" and no ".": a name is never a path.
+nyia_role_name_ok() {
+    local -x LC_ALL=C
+    [[ "${1-}" =~ ^[a-z][a-z0-9-]{0,31}$ ]]
+}
+
+# _nyia_role_tmp — REPLY = this process's private directory for role copies, made on first use.
+_nyia_role_tmp() {
+    REPLY=""
+    if [[ -z "$_NYIA_ROLE_TMP" || "$_NYIA_ROLE_TMP_PID" != "$BASHPID" || -L "$_NYIA_ROLE_TMP" || ! -d "$_NYIA_ROLE_TMP" ]]; then
+        local d
+        d="$(umask 077; mktemp -d)" && [[ -n "$d" && -d "$d" && ! -L "$d" ]] || return 1
+        _NYIA_ROLE_TMP="$d"; _NYIA_ROLE_TMP_PID="$BASHPID"
+    fi
+    REPLY="$_NYIA_ROLE_TMP"
+}
+
+# nyia_role_cleanup — THE cleanup of the role copies (one owner, one path): the process that made the
+# private directory removes it, with every copy in it. Idempotent. Called when the composition ends, when
+# a resolution fails, after --status, and by the EXIT trap of a launch that stops in between.
+nyia_role_cleanup() {
+    if [[ -n "${_NYIA_ROLE_TMP:-}" && "${_NYIA_ROLE_TMP_PID:-}" == "$BASHPID" ]]; then
+        rm -rf -- "$_NYIA_ROLE_TMP" 2>/dev/null || true
+        _NYIA_ROLE_TMP=""; _NYIA_ROLE_TMP_PID=""
+        NYIA_ROLE_FILE=""
+    fi
+    return 0
+}
+
+# _nyia_role_utf8_ok <file> — valid UTF-8, by iconv, else perl. No tool: refused (unchecked is not valid).
+_nyia_role_utf8_ok() {
+    if command -v iconv >/dev/null 2>&1; then
+        iconv -f UTF-8 -t UTF-8 < "$1" >/dev/null 2>&1 && return 0
+    elif command -v perl >/dev/null 2>&1; then
+        perl -e 'binmode STDIN; local $/; my $d = <STDIN>; exit(utf8::decode($d) ? 0 : 1)' < "$1" 2>/dev/null && return 0
+    else
+        NYIA_ROLE_WHY="its encoding cannot be checked here (needs iconv or perl)"
+        return 1
+    fi
+    NYIA_ROLE_WHY="it is not valid UTF-8"
+    return 1
+}
+
+# _nyia_role_content_ok <copy> — the content phase of R9, on the private copy only: not empty, no NUL
+# byte, valid UTF-8, no protected heading. 1 = refused (NYIA_ROLE_WHY).
+# WHY these four: a NUL or a bad byte makes the image refuse the WHOLE prompt file (session-prompt.py),
+# so one role file would drop Nyia's protected sections with it.
+_nyia_role_content_ok() {
+    local f="$1" size kept
+    [[ -s "$f" ]] || { NYIA_ROLE_WHY="it is empty"; return 1; }
+    # No pipeline status to trust here: a failed tr counts fewer bytes, which refuses the file.
+    size="$(wc -c < "$f")" || { NYIA_ROLE_WHY="it is unreadable"; return 1; }
+    kept="$(LC_ALL=C tr -d '\000' < "$f" | wc -c)"
+    [[ "${size//[!0-9]/}" == "${kept//[!0-9]/}" ]] || { NYIA_ROLE_WHY="it holds a NUL byte"; return 1; }
+    _nyia_role_utf8_ok "$f" || return 1
+    if LC_ALL=C grep -i -q -E -- "$NYIA_ROLE_PROTECTED_HEADING_RE" "$f"; then
+        NYIA_ROLE_WHY="it holds a heading reserved for Nyia's protected sections"
+        return 1
+    fi
+    _nyia_role_lines_ok "$f" || return 1
+    return 0
+}
+
+# _nyia_role_max_line_bytes — Plan 441 R11: the longest line, in bytes, the approval screen shows whole: the
+# display limit of nyia_show_config_text (NYIA_SHOW_TEXT_MAX_BYTES, lib/exclusions-cache-utils.sh, the one
+# constant) minus the diff prefix. 1 = the limit is not loaded (the caller refuses: fail closed).
+_nyia_role_max_line_bytes() {
+    [[ "${NYIA_SHOW_TEXT_MAX_BYTES:-}" =~ ^[0-9]+$ ]] || return 1
+    (( NYIA_SHOW_TEXT_MAX_BYTES > _NYIA_ROLE_SHOW_PREFIX_BYTES )) || return 1
+    printf '%s\n' "$(( NYIA_SHOW_TEXT_MAX_BYTES - _NYIA_ROLE_SHOW_PREFIX_BYTES ))"
+}
+
+# _nyia_role_lines_ok <copy> — one pass over the lines of the copy, in bytes (LC_ALL=C):
+# R10 / Plan 442 R12: a protected title in the UNDERLINE form is refused like the `#` form. Markdown makes
+# the WHOLE paragraph above an underline its heading, so the rule is per paragraph: the lines since the last
+# blank line, or since the start of the file. Here a paragraph ends ONLY at a blank line (spaces and tabs,
+# with an optional CR at its end for a CRLF file; a form feed or a vertical tab is not blank). Markdown also
+# ends a paragraph at other lines (a list item, a `>` line, a fence, a `#` heading, a thematic break); the
+# rule keeps the paragraph open there, so it refuses more than Markdown would. A protected title at the start
+# of any line of a paragraph, followed inside it by an underline line (up to 3 leading spaces, then only `=`
+# or only `-`, then blanks), refuses the file, naming the title's line. Any case (nocasematch). A file
+# refused only for an unusual layout is the price of failing closed.
+# Plan 442 (review round 2): Markdown also ends a line at a bare CR, which LF-split reading would miss; a
+# CR left inside a line once its one trailing CR is removed refuses the file (this covers the `#` form too).
+# R11: a line longer than the approval screen shows whole is refused, naming the line and its length, so
+# no line of an approved role file is ever shown cut. 1 = refused (NYIA_ROLE_WHY).
+_nyia_role_lines_ok() {
+    local -x LC_ALL=C
+    local f="$1" max line n=0 title=0 re ul='^( |  |   )?(=+|-+)[[:space:]]*$' nc why="" blank=$'^[ \t]*\r?$'
+    max="$(_nyia_role_max_line_bytes)" || { NYIA_ROLE_WHY="the approval screen's line limit is not known here"; return 1; }
+    re="^[[:space:]]*$NYIA_ROLE_PROTECTED_TITLES_RE"
+    nc="$(shopt -p nocasematch)"
+    shopt -s nocasematch
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        if (( ${#line} > max )); then
+            why="line $n is ${#line} bytes long, over the $max bytes the approval screen shows whole (split the line)"; break
+        fi
+        [[ "${line%$'\r'}" == *$'\r'* ]] && { why="line $n holds a carriage return inside the line (Markdown reads it as a line break)"; break; }
+        if [[ "$line" =~ $blank ]]; then title=0; continue; fi                # a blank line ends the paragraph
+        if (( title )) && [[ "$line" =~ $ul ]]; then
+            why="it holds a heading reserved for Nyia's protected sections (an underlined title at line $title)"; break
+        fi
+        if (( ! title )) && [[ "$line" =~ $re ]]; then title=$n; fi
+    done < "$f"
+    eval "$nc"
+    [[ -z "$why" ]] || { NYIA_ROLE_WHY="$why"; return 1; }
+    return 0
+}
+
+# nyia_role_read <built-in|global|project> <dir> <name> — R9: read ONE role file ONCE into a new
+# host-private copy (0600) and check it. REPLY = the path of that copy, never the bytes.
+# <dir> is the PROJECT for a project role: the path walked is .nyiakeeper/roles/<name>.md, so a link or a
+# non-directory at .nyiakeeper or at roles is refused. For a global or built-in role it is the roles
+# directory itself (host-owned).
+# Source phase (nyia_safe_read_control_under, no check-then-read gap): the file is opened no-follow and
+# non-blocking from the pinned parent directory, so a link or a FIFO swapped in after the path walk is
+# refused, never followed, never waited on; a non-regular file, a second hard link and more than
+# NYIA_ROLE_MAX_BYTES are refused. Content phase: _nyia_role_content_ok, on the copy.
+# Returns 0 usable, 2 no file of that name there, 1 refused (NYIA_ROLE_WHY; the copy is removed).
+nyia_role_read() {
+    local source="${1:-}" dir="${2:-}" name="${3:-}" rel copy
+    REPLY=""; NYIA_ROLE_WHY=""
+    nyia_role_name_ok "$name" || { NYIA_ROLE_WHY="it is not a role name"; return 1; }
+    case "$source" in
+        project) rel=".nyiakeeper/roles/$name.md" ;;
+        global|built-in) rel="$name.md" ;;
+        *) NYIA_ROLE_WHY="unknown role source"; return 1 ;;
+    esac
+    [[ -n "$dir" ]] || return 2
+    [[ -e "$dir/$rel" || -L "$dir/$rel" ]] || return 2
+    if ! declare -f nyia_safe_read_control_under >/dev/null 2>&1; then
+        _nyia_load_project_trust >/dev/null 2>&1 || true
+        declare -f nyia_safe_read_control_under >/dev/null 2>&1 || { NYIA_ROLE_WHY="the safe reader is missing"; return 1; }
+    fi
+    _nyia_role_tmp || { NYIA_ROLE_WHY="no private temporary directory"; return 1; }
+    _NYIA_ROLE_SEQ=$(( _NYIA_ROLE_SEQ + 1 ))
+    copy="$REPLY/$_NYIA_ROLE_SEQ-$source-$name.md"; REPLY=""
+    # File to file, through the no-follow writer. pipefail: a refused read fails the copy (without it the
+    # writer's success would leave an empty file that looks like a read one).
+    if ! ( umask 077; set -o pipefail
+           nyia_safe_read_control_under "$dir" "$rel" "$NYIA_ROLE_MAX_BYTES" | nyia_safe_write_file "$copy" "role copy" ) 2>/dev/null; then
+        rm -f -- "$copy"
+        NYIA_ROLE_WHY="it is a link, not a regular file, has a second hard link, is over $(( NYIA_ROLE_MAX_BYTES / 1024 )) KiB or is unreadable"
+        return 1
+    fi
+    if ! _nyia_role_content_ok "$copy"; then
+        rm -f -- "$copy"
+        return 1
+    fi
+    REPLY="$copy"
+}
+
+# The role resolved for this process (nyia_role_resolve). The composer reads these.
+NYIA_ROLE_CLI="${NYIA_ROLE_CLI:-}"   # --role <name> (lib/cli-parser.sh); wins over every config
+NYIA_ROLE_NAME=""            # the role
+NYIA_ROLE_SOURCE=""          # where its file came from: built-in | global | project
+NYIA_ROLE_FILE=""            # the verified host-private copy of that file (what the composer appends)
+NYIA_ROLE_PROJECT=""         # the project it was resolved for
+NYIA_ROLE_SELECTED_BY=""     # --role | project config | global config | default
+NYIA_ROLE_SKIPPED=""         # the role name whose project file was left out as not approved ("" = none)
+
+# _nyia_role_global_dir — the user's own roles: <Nyia home>/roles (~/.config/nyiakeeper/roles).
+_nyia_role_global_dir() { printf '%s/roles\n' "$(get_nyiakeeper_home)"; }
+
+# _nyia_role_say <line> — one stderr line about a role file that is not used (the 388 notice style).
+_nyia_role_say() { printf 'Nyia Keeper: %s\n' "$1" >&2; }
+
+# _nyia_role_lookup <project> <name> <launch|check> — R6: the first USABLE file of that name wins: the
+# project's .nyiakeeper/roles/<name>.md when this host approved its bytes, then the global one, then the
+# built-in one. Sets NYIA_ROLE_SOURCE and NYIA_ROLE_FILE; 1 = no usable file.
+# A refused file (R9) says why once and the lookup goes on. An unapproved or declined project file is
+# "not usable" at its own level only (R14): its copy is removed at once and the lookup goes on too.
+_nyia_role_lookup() {
+    local project="$1" name="$2" mode="$3" rc=0 copy=""
+    NYIA_ROLE_SOURCE=""; NYIA_ROLE_FILE=""
+    nyia_role_read project "$project" "$name" || rc=$?
+    copy="$REPLY"
+    case "$rc" in
+        0)  if nyia_pt_gate_role "$project" "$name" "$copy" "$mode"; then
+                NYIA_ROLE_SOURCE="project"; NYIA_ROLE_FILE="$copy"
+                return 0
+            fi
+            rm -f -- "$copy"
+            [[ -n "$NYIA_ROLE_SKIPPED" ]] || NYIA_ROLE_SKIPPED="$name" ;;
+        2)  [[ -d "$project" ]] && nyia_pt_gate_role "$project" "$name" "" "$mode" || true ;;   # gone: its record is revoked
+        *)  _nyia_role_say "ignoring the project role file .nyiakeeper/roles/$name.md: $NYIA_ROLE_WHY" ;;
+    esac
+    rc=0; nyia_role_read global "$(_nyia_role_global_dir)" "$name" || rc=$?
+    case "$rc" in
+        0)  NYIA_ROLE_SOURCE="global"; NYIA_ROLE_FILE="$REPLY"; return 0 ;;
+        1)  _nyia_role_say "ignoring the global role file roles/$name.md: $NYIA_ROLE_WHY" ;;
+    esac
+    rc=0; nyia_role_read built-in "$(_nyia_system_prompts_dir)/roles" "$name" || rc=$?
+    case "$rc" in
+        0)  NYIA_ROLE_SOURCE="built-in"; NYIA_ROLE_FILE="$REPLY"; return 0 ;;
+        1)  _nyia_role_say "the built-in role file roles/$name.md cannot be used: $NYIA_ROLE_WHY" ;;
+    esac
+    return 1
+}
+
+# nyia_role_names <project> — the role names a session of this project could select: one
+# "<name><TAB><where>" line each, sorted. From DIRECTORY ENTRIES only (*.md whose name passes R8): no role
+# file is opened and nothing is asked. A project file with no record on this host reads "project, not
+# approved" (a file changed since its approval still reads "project": a launch asks about it).
+nyia_role_names() {
+    local project="${1:-}" label dir f n where
+    local -A where_of=()
+    for label in project global built-in; do
+        case "$label" in
+            project)
+                # The reader refuses a link at .nyiakeeper or roles: nothing is listed through one either.
+                [[ -n "$project" ]] && declare -f nyia_dirs_are_real_under >/dev/null 2>&1 \
+                    && nyia_dirs_are_real_under "$project" ".nyiakeeper/roles" 2>/dev/null || continue
+                dir="$project/.nyiakeeper/roles" ;;
+            global)   dir="$(_nyia_role_global_dir)" ;;
+            built-in) dir="$(_nyia_system_prompts_dir)/roles" ;;
+        esac
+        [[ -d "$dir" ]] || continue
+        for f in "$dir"/*.md; do
+            [[ -e "$f" || -L "$f" ]] || continue
+            n="${f##*/}"; n="${n%.md}"
+            nyia_role_name_ok "$n" || continue
+            where="$label"
+            if [[ "$label" == project ]] && ! { declare -f nyia_pt_role_has_record >/dev/null 2>&1 && nyia_pt_role_has_record "$project" "$n"; }; then
+                where="project, not approved"
+            fi
+            where_of[$n]="${where_of[$n]:+${where_of[$n]}; }$where"
+        done
+    done
+    for n in "${!where_of[@]}"; do printf '%s\t%s\n' "$n" "${where_of[$n]}"; done | LC_ALL=C sort
+}
+
+# _nyia_role_print_names <project> — the list shown with a --role error (R14), 100 names at most.
+_nyia_role_print_names() {
+    local n where total=0
+    echo "Roles this project can use:"
+    while IFS=$'\t' read -r n where; do
+        total=$(( total + 1 ))
+        (( total <= 100 )) && printf '  %-16s (%s)\n' "$n" "$where"
+    done < <(nyia_role_names "$1")
+    (( total <= 100 )) || echo "  ... and $(( total - 100 )) more"
+    echo "Use one with --role <name>, or for every launch: nyia config project role=<name>"
+}
+
+# nyia_role_resolve <project> [launch|check] — the role of a session (R14): the selector, then the lookup.
+#   Selector, first match wins: --role > project config `role` > global config `role` > dev.
+#   Lookup for that name (R6):  project file (approved) > global file > built-in file.
+# Sets NYIA_ROLE_NAME, NYIA_ROLE_SOURCE, NYIA_ROLE_FILE (the verified host-private copy, kept until
+# nyia_role_cleanup), NYIA_ROLE_PROJECT and NYIA_ROLE_SELECTED_BY; prints "<name><TAB><source>".
+# Call it DIRECTLY, never in $(...): the copy belongs to the calling process.
+# No usable file for the selected name:
+#   --role                 1, with the role names this project can use (an explicit choice is never
+#                          replaced by another role);
+#   a configured name      one warning, then dev (project > global > built-in, as any name);
+#   dev itself             1: the install is broken (its built-in file is the last one looked at, so it is
+#                          fatal only when it is the file that would be used).
+# check (--status) asks nothing and writes nothing; launch may ask at a terminal when the caller set
+# _NYIA_PT_ASK=1.
+nyia_role_resolve() {
+    local project="${1:-}" mode="${2:-launch}" name="" by="" r="" label="" default
+    # A second resolution in the same process replaces the first: its copy goes (never a parent's copy).
+    if [[ -n "${NYIA_ROLE_FILE:-}" && "${_NYIA_ROLE_TMP_PID:-}" == "$BASHPID" && "$NYIA_ROLE_FILE" == "$_NYIA_ROLE_TMP"/* ]]; then
+        rm -f -- "$NYIA_ROLE_FILE"
+    fi
+    NYIA_ROLE_NAME=""; NYIA_ROLE_SOURCE=""; NYIA_ROLE_FILE=""; NYIA_ROLE_PROJECT=""
+    NYIA_ROLE_SELECTED_BY=""; NYIA_ROLE_SKIPPED=""
+    _nyia_load_project_trust || return 1
+    if ! declare -f nyia_pt_gate_role >/dev/null 2>&1 || ! declare -f nyia_resolve_role_config >/dev/null 2>&1; then
+        print_error "Nyia Keeper: the role support of lib/project-trust.sh and lib/command-policy.sh is missing (an older library was loaded); refusing"
+        return 1
+    fi
+    default="${NYIA_DEFAULT_ROLE:-dev}"
+    if [[ -n "${NYIA_ROLE_CLI:-}" ]]; then
+        name="$NYIA_ROLE_CLI"; by="--role"
+    else
+        r="$(nyia_resolve_role_config "$project" 2>/dev/null)" || r=""
+        name="${r%%$'\t'*}"; label="${r#*$'\t'}"
+        case "$label" in
+            project-global*) by="project config" ;;
+            global*)         by="global config" ;;
+            *)               name="" ;;
+        esac
+        [[ -n "$name" ]] || { name="$default"; by="default"; }
+    fi
+    NYIA_ROLE_SELECTED_BY="$by"
+
+    local valid=true
+    nyia_role_name_ok "$name" || valid=false
+    if [[ "$valid" != true ]] || ! _nyia_role_lookup "$project" "$name" "$mode"; then
+        if [[ "$by" == "--role" ]]; then
+            if [[ "$valid" == true ]]; then
+                print_error "No usable role file for --role $name."
+            else
+                print_error "--role: not a role name. Use lower-case letters, digits and '-' (a letter first, 32 characters at most)."
+            fi
+            _nyia_role_print_names "$project" >&2
+            return 1
+        fi
+        if [[ "$valid" != true ]]; then
+            print_warning "role in the $by is not a role name; using $default"
+        elif [[ "$name" != "$default" ]]; then
+            print_warning "role '$name' ($by) has no usable role file; using $default"
+        fi
+        if [[ "$valid" == true && "$name" == "$default" ]] || ! _nyia_role_lookup "$project" "$default" "$mode"; then
+            print_error "No usable '$default' role file: this Nyia Keeper install is broken (docker/shared/system-prompts/roles/$default.md)"
+            return 1
+        fi
+        name="$default"
+    fi
+    NYIA_ROLE_NAME="$name"; NYIA_ROLE_PROJECT="$project"
+    printf '%s\t%s\n' "$NYIA_ROLE_NAME" "$NYIA_ROLE_SOURCE"
+}
+
+# --- A launch holds the resolved copy from nyia_role_launch_prepare to nyia_role_release ---
+_NYIA_ROLE_TRAP_ON=""          # 1 while the EXIT handler below guards the copy
+_NYIA_ROLE_TRAP_PREV=""        # `trap -p EXIT` as it was before
+_NYIA_ROLE_TRAP_PREV_CMD=""    # the command of that handler
+
+# _nyia_role_on_exit — EXIT handler while a launch holds a role copy: the copy goes, then the handler that
+# was there before runs with the same status ($? restored for it). The shell's exit status is unchanged.
+# set +e: the shell is ending, and errexit must not cut the handler short at `(exit "$_st")`.
+_nyia_role_on_exit() {
+    local _st=$?
+    set +e
+    nyia_role_cleanup
+    if [[ -n "${_NYIA_ROLE_TRAP_PREV_CMD:-}" ]]; then
+        (exit "$_st")
+        eval "$_NYIA_ROLE_TRAP_PREV_CMD"
+    fi
+    exit "$_st"
+}
+
+# nyia_role_launch_prepare <project> — a launch resolves its role ONCE, here, before anything touches
+# Docker: a bad --role stops the launch (1, with the role names), and the question about an unapproved
+# project role file is asked now, in this terminal. The verified copy is then held until the prompt is
+# composed (nyia_role_release in run_assistant). A launch can stop in between (a failed requirements
+# check, a refused launch id, Ctrl-C at a later question): the EXIT handler removes the copy then.
+nyia_role_launch_prepare() {
+    local project="$1" prev=""
+    local _NYIA_PT_ASK=1        # this resolution may ask; the caller's own setting is left as it is
+    if [[ -z "$_NYIA_ROLE_TRAP_ON" ]]; then
+        prev="$(trap -p EXIT)"
+        _nyia_env_trap_cmd "$prev"
+        if [[ "$REPLY" != "_nyia_role_on_exit" ]]; then
+            _NYIA_ROLE_TRAP_PREV="$prev"; _NYIA_ROLE_TRAP_PREV_CMD="$REPLY"
+        fi
+        trap _nyia_role_on_exit EXIT
+        _NYIA_ROLE_TRAP_ON=1
+    fi
+    if ! nyia_role_resolve "$project" launch >/dev/null; then
+        nyia_role_release
+        return 1
+    fi
+    if [[ "$NYIA_ROLE_NAME" == "${NYIA_DEFAULT_ROLE:-dev}" && "$NYIA_ROLE_SOURCE" == "built-in" ]]; then
+        print_verbose "Role: $NYIA_ROLE_NAME ($NYIA_ROLE_SOURCE)"
+    else
+        print_status "Role: $NYIA_ROLE_NAME ($NYIA_ROLE_SOURCE)"
+    fi
+    return 0
+}
+
+# nyia_role_release — the composition is over, or the launch gave up: the copy goes, and the EXIT handler
+# that was there before nyia_role_launch_prepare is put back (only while ours is still the one installed).
+nyia_role_release() {
+    nyia_role_cleanup
+    [[ -n "$_NYIA_ROLE_TRAP_ON" ]] || return 0
+    _NYIA_ROLE_TRAP_ON=""
+    _nyia_env_trap_cmd "$(trap -p EXIT)"
+    if [[ "$REPLY" == "_nyia_role_on_exit" ]]; then
+        if [[ -n "$_NYIA_ROLE_TRAP_PREV" ]]; then eval "$_NYIA_ROLE_TRAP_PREV"; else trap - EXIT; fi
+    fi
+    _NYIA_ROLE_TRAP_PREV=""; _NYIA_ROLE_TRAP_PREV_CMD=""
+    return 0
+}
+
+# nyia_role_status_lines <project> — R16, for --status: the role a launch from here would use, and where
+# its file comes from. Read-only (check mode): nothing is asked, recorded or revoked, and the copies it
+# made are removed before it returns.
+nyia_role_status_lines() {
+    local project="$1" rc=0
+    nyia_role_resolve "$project" check >/dev/null || rc=$?
+    if [[ -n "$NYIA_ROLE_SKIPPED" ]]; then
+        echo "  Role: $NYIA_ROLE_SKIPPED (project, not approved: launch would skip it)"
+        if (( rc == 0 )); then
+            echo "  Fallback: $NYIA_ROLE_NAME ($NYIA_ROLE_SOURCE)"
+        else
+            echo "  Fallback: none (a launch would stop)"
+        fi
+        echo "  A launch from a terminal asks to approve .nyiakeeper/roles/$NYIA_ROLE_SKIPPED.md first."
+    elif (( rc == 0 )); then
+        echo "  Role: $NYIA_ROLE_NAME ($NYIA_ROLE_SOURCE)"
+    else
+        echo "  Role: none usable (a launch would stop: see the message above)"
+    fi
+    [[ -z "$NYIA_ROLE_SELECTED_BY" ]] || echo "  Selected by: $NYIA_ROLE_SELECTED_BY"
+    echo "  Change it: nyia config project role=<name>, or --role <name> for one launch"
+    nyia_role_cleanup
+    return 0
+}
+
 compose_project_prompt() {
     local assistant_type="$1"
     local project_path="$2"
@@ -2898,7 +3483,7 @@ compose_project_prompt() {
     
     local final_prompt=""
     local script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
-    local nyia_prompts="$script_dir/../docker/shared/system-prompts"
+    local nyia_prompts="$(_nyia_system_prompts_dir)"
     # User override source per the active profile's MODE (Plan 288): global for
     # auth-only, the profile's own dir for a persona. ORDERING CONTRACT:
     # NYIA_AUTH_PROFILE_CLI is exported by cli-parser.sh at launcher startup, before
@@ -2928,10 +3513,20 @@ compose_project_prompt() {
         return 1
     fi
 
-    # 2. Configurable universal base
-    if [[ -f "$nyia_prompts/configurable/universal-base.md" ]]; then
-        final_prompt+="$(cat "$nyia_prompts/configurable/universal-base.md")"$'\n\n'
+    # 2a. Nyia core (Plan 436): what every role keeps. Protected: fatal if missing.
+    if [[ -f "$nyia_prompts/protected/nyia-core.md" ]]; then
+        final_prompt+="$(cat "$nyia_prompts/protected/nyia-core.md")"$'\n\n'
+    else
+        print_error "Critical: Missing protected Nyia core"
+        return 1
     fi
+
+    # 2b. Session role (Plan 436 R3-R5): exactly ONE role file fills this slot, and only this slot. The
+    # order of the layers is fixed here, so no role, whoever chose it, can remove, move or replace
+    # another layer. The role is appended as a FILE when the prompt is written out below: everything
+    # composed so far is the head, the layers that follow are collected as the tail.
+    local prompt_head="$final_prompt"
+    final_prompt=""
 
     # 3. User global base overrides
     if [[ -f "$user_prompts/base-overrides.md" ]]; then
@@ -3015,15 +3610,45 @@ compose_project_prompt() {
         return 1
     fi
     
-    # Add composition metadata
+    # The role of this session (slot 2b). A launch resolved it before anything else and owns the copy
+    # (nyia_role_launch_prepare). Any other caller gets it resolved here, with no question: a project role
+    # file this host did not approve is skipped, and the copy is removed before this function returns.
+    local role_owned=false
+    if [[ -z "${NYIA_ROLE_FILE:-}" || "${NYIA_ROLE_PROJECT:-}" != "$project_path" || -L "$NYIA_ROLE_FILE" || ! -f "$NYIA_ROLE_FILE" ]]; then
+        local _NYIA_PT_ASK=""
+        role_owned=true
+        nyia_role_resolve "$project_path" launch >/dev/null || { nyia_role_cleanup; return 1; }
+    fi
+    local role_file="$NYIA_ROLE_FILE" role_name="$NYIA_ROLE_NAME" role_source="$NYIA_ROLE_SOURCE"
+    local role_bytes role_sep="" composed_bytes
+    if ! nyia_role_name_ok "$role_name" || [[ ! -r "$role_file" ]] || ! role_bytes="$(wc -c < "$role_file")"; then
+        print_error "Critical: the session role could not be read"
+        [[ "$role_owned" != true ]] || nyia_role_cleanup
+        return 1
+    fi
+    role_bytes="${role_bytes//[!0-9]/}"
+    # R9: the role bytes go in as they are. ONE newline of the composer's own when the file does not end
+    # with one, so the next layer starts on its own line (a separator, not part of the role).
+    [[ -z "$(tail -c 1 -- "$role_file")" ]] || role_sep=$'\n'
+    prompt_head+="# Session Role: $role_name"$'\n'
+
+    # Add composition metadata (the sizes count the head, the role file and the tail so far)
     final_prompt+="# Prompt Composition Info"$'\n'
     final_prompt+="- Assistant: $assistant_type"$'\n'
+    final_prompt+="- Role: $role_name ($role_source)"$'\n'
     final_prompt+="- Composed: $(date -Iseconds)"$'\n'
-    final_prompt+="- System Prompt: $(echo "$final_prompt" | head -c 10000 | wc -c) chars"$'\n'
+    composed_bytes=$(( $(printf '%s' "$prompt_head$final_prompt" | wc -c) + role_bytes + ${#role_sep} + 1 ))
+    final_prompt+="- System Prompt: $(( composed_bytes < 10000 ? composed_bytes : 10000 )) chars"$'\n'
     final_prompt+="- User Prompt: 1 chars"$'\n'
-    final_prompt+="- Total Size: $(echo "$final_prompt" | wc -c) chars"$'\n'
-    
-    echo "$final_prompt"
+    composed_bytes=$(( $(printf '%s' "$prompt_head$final_prompt" | wc -c) + role_bytes + ${#role_sep} + 1 ))
+    final_prompt+="- Total Size: $composed_bytes chars"$'\n'
+
+    # Head, the role file to file (never through a variable: its bytes stay exact), then the tail.
+    printf '%s' "$prompt_head"
+    cat -- "$role_file"
+    printf '%s%s\n' "$role_sep" "$final_prompt"
+    [[ "$role_owned" != true ]] || nyia_role_cleanup
+    return 0
 }
 
 get_prompt_filename() {
@@ -3031,7 +3656,7 @@ get_prompt_filename() {
     case "$assistant_cli" in
         claude) echo "nyia-prompt.md" ;;   # Plan 396: claude auto-loads a nested CLAUDE.md (a second copy)
         codex) echo "AGENTS.md" ;;
-        opencode) echo "OPENCODE.md" ;;
+        opencode|opencodev2) echo "OPENCODE.md" ;;   # 448: each in its own per-assistant dir
         vibe) echo "VIBE.md" ;;
         *) echo "$(echo "$assistant_cli" | tr '[:lower:]' '[:upper:]').md" ;;
     esac
@@ -3164,7 +3789,7 @@ nyia_prune_legacy_claude_prompt() {
 # the reason and returns 1 when delivery would fail. Never fatal (the caller only warns).
 nyia_prompt_delivery_problem() {
     local cli="$1" file="$2" size
-    case "$cli" in claude|codex|opencode|vibe) ;; *) return 0 ;; esac
+    case "$cli" in claude|codex|opencode|opencodev2|vibe) ;; *) return 0 ;; esac
     if [[ -L "$file" || -L "${file%/*}" || -L "${file%/*/*}" ]]; then
         echo "it or a parent directory is a link"; return 1
     fi
@@ -3219,6 +3844,23 @@ _resolve_custom_base_id() {
     fi
     _is_valid_image_id "$base_id" || return 1
     echo "$base_id"
+}
+
+# _custom_base_session_ok <base> <assistant> <flavor> — 0 iff the base carries a current session-config
+# label. A custom build never refreshes its base, so an old base must be fixed first (by its own command).
+_custom_base_session_ok() {
+    local base="$1" assistant="$2" flavor="$3" label
+    label=$(_nyia_image_session_label "$base")
+    _nyia_session_label_ok "$label" "$NYIA_SESSION_CONFIG_REQUIRED" && return 0
+    print_error "Base image $base is too old (session-config ${label:-none}, need >= $NYIA_SESSION_CONFIG_REQUIRED)."
+    print_error "A custom image inherits it and would be refused at every launch, however often it is rebuilt."
+    if _nyia_base_ref_flavor "$base" "$assistant" >/dev/null; then
+        print_error "Rebuild the base first:  $(_nyia_base_rebuild_cmd "$assistant" "$flavor")"
+    else
+        print_error "Rebuild or update that base first (it is not a Nyia-named image)."
+    fi
+    print_error "Then retry:  nyia-${assistant} --build-custom-image${flavor:+ --flavor $flavor} --no-cache"
+    return 1
 }
 
 # Custom image building for end-users (power user feature)
@@ -3305,7 +3947,10 @@ build_custom_image() {
         print_info "Build or pull the base first, then retry --build-custom-image"
         return 1
     fi
-    
+    # The custom image inherits the base's session-config label: on an old base it would be refused
+    # at every launch however often it is rebuilt. Refuse here, naming the base and its fix.
+    _custom_base_session_ok "$base_image" "$assistant_name" "${FLAVOR:-}" || return 1
+
     # Plan 388 OWNER-4: the project overlay is container-writable, so it is used only with the host's
     # approval (a trust record over its bytes; the diff and a y/N question otherwise). The build reads a
     # host-private copy of the verified bytes, never the project file.
@@ -3508,7 +4153,7 @@ declare -a DOCKER_ENV_ARGS
 # get_assistant_settings_keys <assistant> — space-separated allowlist; empty for assistants with none.
 get_assistant_settings_keys() {
     case "${1:-}" in
-        opencode) echo "OLLAMA_AUTO_SETUP ENABLE_OLLAMA OLLAMA_FILTER_TOOLS OLLAMA_HOST OLLAMA_DEFAULT_MODEL" ;;
+        opencode|opencodev2) echo "OLLAMA_AUTO_SETUP ENABLE_OLLAMA OLLAMA_FILTER_TOOLS OLLAMA_HOST OLLAMA_DEFAULT_MODEL" ;;
         *)        echo "" ;;
     esac
 }
@@ -3529,7 +4174,7 @@ get_assistant_native_keys() {
         claude)   echo "ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_AUTH_TOKEN" ;;
         codex)    echo "OPENAI_API_KEY" ;;
         vibe)     echo "MISTRAL_API_KEY" ;;
-        opencode) get_well_known_provider_keys ;;
+        opencode|opencodev2) get_well_known_provider_keys ;;
         *)        echo "" ;;
     esac
 }
@@ -3706,6 +4351,10 @@ _nyia_env_on_exit() {
     set +e
     [[ -n "$_NYIA_ENV_SIGNALED" ]] && _st="$_NYIA_ENV_SIGNALED"
     nyia_env_file_cleanup
+    # Plan 456 R3-MF1: the --reviewer peers go BEFORE the end check, so a path a peer wrote is still seen.
+    declare -f reviewer_teardown >/dev/null 2>&1 && reviewer_teardown
+    # Plan 452 R6: the end-of-session check of rw+local members (idempotent: once per launch).
+    declare -F nyia_ws_rwl_post_session >/dev/null 2>&1 && nyia_ws_rwl_post_session
     if [[ -n "${_NYIA_ENV_PREV_EXIT:-}" ]]; then
         (exit "$_st")
         eval "$_NYIA_ENV_PREV_EXIT"
@@ -3720,6 +4369,10 @@ _nyia_env_on_signal() {
     local sig="$1" prev_var="_NYIA_ENV_PREV_$1" n
     set +e
     nyia_env_file_cleanup
+    # Plan 456 R3-MF1: the peers go before the end check (see _nyia_env_on_exit).
+    declare -f reviewer_teardown >/dev/null 2>&1 && reviewer_teardown
+    # Plan 452 R6: an interrupted launch still names what appeared in its rw+local members.
+    declare -F nyia_ws_rwl_post_session >/dev/null 2>&1 && nyia_ws_rwl_post_session
     [[ -n "${!prev_var:-}" ]] && eval "${!prev_var}"
     # Set only now: an `exit N` in the previous handler above must keep its N at EXIT.
     n=$(kill -l "$sig" 2>/dev/null) && _NYIA_ENV_SIGNALED=$(( 128 + n ))
@@ -3904,7 +4557,8 @@ source "$1"
 [[ -n "${4:-}" ]] && printf '%s' "${AUTH_METHOD:-}" > "$4"
 
 # Debug: Show AUTH_METHOD value
-if [[ "${VERBOSE:-}" == "true" ]] || [[ "${NYIA_DEBUG:-}" == "true" ]]; then
+# Plan 453: $7 = "debug" when the launcher's log level is debug (the child has no helper, only this flag).
+if [[ "${VERBOSE:-}" == "true" ]] || [[ "${NYIA_DEBUG:-}" == "true" ]] || [[ "${7:-}" == "debug" ]]; then
     echo "# DEBUG: AUTH_METHOD=$AUTH_METHOD" >&2
 fi
 
@@ -3916,7 +4570,7 @@ for var_name in GOOGLE_CLOUD_PROJECT $5; do
     fi
     # Only pass OPENAI_API_KEY if not using chatgpt_signin authentication (AUTH_METHOD from the conf)
     if [[ "$var_name" == "OPENAI_API_KEY" && "${AUTH_METHOD:-}" == "chatgpt_signin" ]]; then
-        if [[ "${VERBOSE:-}" == "true" ]] || [[ "${NYIA_DEBUG:-}" == "true" ]]; then
+        if [[ "${VERBOSE:-}" == "true" ]] || [[ "${NYIA_DEBUG:-}" == "true" ]] || [[ "${7:-}" == "debug" ]]; then
             echo "# DEBUG: NOT passing OPENAI_API_KEY (AUTH_METHOD='$AUTH_METHOD')" >&2
         fi
         continue
@@ -3935,7 +4589,8 @@ if [[ -n "${3:-}" ]]; then
 fi
 EOF
         bash "$temp_script" "$config_file" "$settings_keys" "$settings_scratch" "$auth_marker" \
-            "$(get_assistant_conf_shell_keys "$assistant_name")" "${_cred_names[*]}" >> "$env_file"
+            "$(get_assistant_conf_shell_keys "$assistant_name")" "${_cred_names[*]}" \
+            "$([[ "$(_nyia_log_rank)" -ge 2 ]] && printf debug)" >> "$env_file"
         rm -f "$temp_script"
         append_validated_assistant_settings "$settings_scratch" "$env_file"
         rm -f "$settings_scratch"
@@ -4035,7 +4690,7 @@ check_credentials() {
             print_verbose "Claude credentials found at $cfg_dir/.credentials.json"
             return 0
             ;;
-        opencode)
+        opencode|opencodev2)
             # No pre-flight credentials needed - handles auth internally
             print_verbose "No pre-flight credential check needed for $cli"
             return 0
@@ -4504,7 +5159,7 @@ generate_container_name() {
 # === CONTAINER LABELS (Plan 421 R2) ===
 # Every `docker run` Nyia starts carries these labels; `nyia ps` lists by org.nyia.owner, `nyia
 # restart` selects by owner + role. The assistant names a label may carry (a fixed list).
-NYIA_KNOWN_ASSISTANTS="claude codex opencode vibe"
+NYIA_KNOWN_ASSISTANTS="claude codex opencode opencodev2 vibe"
 nyia_known_assistant() { [[ "${1:-}" =~ ^[a-z][a-z0-9-]{0,39}$ && " $NYIA_KNOWN_ASSISTANTS " == *" $1 "* ]]; }
 
 # nyia_container_label_args <role> [assistant] [project] [reviewer] — sets the array NYIA_LABEL_ARGS
@@ -4517,7 +5172,7 @@ nyia_container_label_args() {
     local role="${1:-}" assistant="${2:-}" project="${3:-}" reviewer="${4:-}" phys=""
     NYIA_LABEL_ARGS=(--label org.nyia.owner=nyia-keeper)
     case "$role" in
-        session|shell|login|reviewer|sentinel-watch|sentinel-gate|helper) NYIA_LABEL_ARGS+=(--label "org.nyia.role=$role") ;;
+        session|shell|login|reviewer|screen-plan|screen-review|sentinel-watch|sentinel-gate|helper) NYIA_LABEL_ARGS+=(--label "org.nyia.role=$role") ;;
         *) _nyia_label_skip role ;;
     esac
     if [[ -n "$assistant" ]]; then
@@ -4580,6 +5235,52 @@ _nyia_cutoff_tag_sha() {
     return 1
 }
 
+# _nyia_cutoff_trust_gate <repo> <effective cutoff> — Plan 450 R9: removing or weakening a cutoff the host
+# had at its last launch is widening; the launch asks before any mount (lib/project-trust.sh). 1 = refuse.
+_nyia_cutoff_trust_gate() {
+    if ! declare -f nyia_pt_gate_cutoff >/dev/null 2>&1 && ! _nyia_load_project_trust; then
+        print_error "git history cutoff: the project-trust library could not be loaded; refusing to launch (FAIL-CLOSED)."
+        return 1
+    fi
+    nyia_pt_gate_cutoff "$1" "$2"
+}
+
+# _nyia_cutoff_lock <shallow_dir> — Plan 450 R1: the per-shallow launch lock (released after docker run).
+_nyia_cutoff_lock() {
+    declare -f nyia_gh_lock_acquire >/dev/null 2>&1 || return 0
+    nyia_gh_lock_acquire "$1" && return 0
+    print_error "git history cutoff: another launch or rebuild holds this project's protected session. Try again in a moment."
+    return 1
+}
+
+# _nyia_cutoff_unlock — release the launch lock on an error return between the acquire and `docker run`
+# (idempotent; the success path releases after docker run). Always 0, so it never changes a return code.
+_nyia_cutoff_unlock() {
+    declare -F nyia_gh_lock_release >/dev/null 2>&1 && nyia_gh_lock_release
+    return 0
+}
+
+# _nyia_cutoff_nested_refuse <root> <repo> <repo>... — Plan 450 R2 (Q4 = B): a repo with a cutoff that lies
+# inside another mounted dir (the root, or another member) is reachable there with its REAL .git, so the
+# launch is refused. Compared on resolved paths: a link cannot hide it. 1 = refuse.
+_nyia_cutoff_nested_refuse() {
+    local repo="$1" p o op
+    shift
+    p="$(nyia_physical_path "$repo")" || p=""
+    for o in "$@"; do
+        [[ "$o" != "$repo" ]] || continue
+        op="$(nyia_physical_path "$o")" || op=""
+        if [[ -z "$p" || -z "$op" ]]; then
+            print_error "git history cutoff: cannot resolve the real path of $(nyia_show_config_text "$repo") or $(nyia_show_config_text "$o"). Refusing to launch (FAIL-CLOSED)."
+            return 1
+        fi
+        [[ "$p" == "$op/"* ]] || continue
+        print_error "git history cutoff: $(nyia_show_config_text "$repo") has a cutoff but lies inside $(nyia_show_config_text "$o"), which is mounted too: the box would see its real .git (full history) there."
+        print_error "Refusing to launch. Move $(nyia_show_config_text "$repo") out of $(nyia_show_config_text "$o"), or remove its cutoff."
+        return 1
+    done
+}
+
 # apply_git_history_cutoff_mount <project_path> <container_path> <assistant_cli>
 # When the git_history_cutoff config key is set, build a protected shallow `.git`
 # and append the over-mount to the global VOLUME_ARGS so the container sees only
@@ -4626,7 +5327,10 @@ apply_git_history_cutoff_mount() {
     fi
 
     local cutoff cutoff_sha
+    # Plan 450 R9: the effective cutoff is resolved ONCE; this value is compared with the host's record,
+    # then used for the build, the reuse and the mount, so a config change after the check has no effect.
     cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "$assistant_cli" "$project_path")
+    _nyia_cutoff_trust_gate "$project_path" "$cutoff" || return 1
     [[ -z "$cutoff" ]] && return 0  # feature off — full history (today's behavior)
     _nyia_cutoff_tag_sha "$project_path" "$cutoff" || return 1
     cutoff_sha="$REPLY"
@@ -4635,6 +5339,7 @@ apply_git_history_cutoff_mount() {
     # lives in the host-private run dir, never in a dir a container can rename.
     local shallow_dir
     shallow_dir="$(_gh_private_shallow_dir "$project_path")" || return 1
+    _nyia_cutoff_lock "$shallow_dir" || return 1
     local spec
     if ! spec=$(prepare_git_history_cutoff_mount "$project_path" "$container_path" "$cutoff" "$shallow_dir" "$cutoff_sha"); then
         print_error "git history cutoff: could not build protected shallow .git for cutoff '$cutoff'."
@@ -4680,9 +5385,21 @@ apply_git_history_cutoff_mounts_workspace() {
     # The run dir must avoid EVERY repo of the workspace (each is mounted; R3-MF1).
     local repo wmode
     local -a ws_repos=()
+    local -A ws_mode_of=()
     while IFS=$'\t' read -r repo wmode; do
-        [[ -n "$repo" ]] && ws_repos+=("$repo")
+        [[ -n "$repo" ]] || continue
+        ws_repos+=("$repo"); ws_mode_of["$repo"]="$wmode"
     done < <(workspace_git_repos "$root")
+    # R2: the nested check compares against EVERY mounted dir (the same list the mount builder uses), not
+    # only the git repos: a cutoff member inside a plain-folder member shows its real .git there.
+    local -a all_mounted=("$root") _ws_all=()
+    if declare -f parse_workspace_repos >/dev/null 2>&1; then
+        mapfile -t _ws_all < <(parse_workspace_repos "$root")
+    fi
+    local _wm
+    for _wm in ${_ws_all[@]+"${_ws_all[@]}"} ${ws_repos[@]+"${ws_repos[@]}"}; do
+        [[ -n "$_wm" ]] && all_mounted+=("$_wm")
+    done
     for repo in ${ws_repos[@]+"${ws_repos[@]}"}; do
         local cutoff
         # Plan 391 R13: a consolidated member has no config of its own; the root's setting applies.
@@ -4694,8 +5411,12 @@ apply_git_history_cutoff_mounts_workspace() {
             { declare -f nyia_pt_gate_member_settings >/dev/null 2>&1 || _nyia_load_project_trust; } \
                 && nyia_pt_gate_member_settings "$repo" || return 1
         fi
-        cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "$assistant_cli" "$cutoff_scope")
+        cutoff=$(resolve_config_value_raw "NYIA_GIT_HISTORY_CUTOFF" "$assistant_cli" "$cutoff_scope")   # once (R9)
+        _nyia_cutoff_trust_gate "$repo" "$cutoff" || return 1
         [[ -z "$cutoff" ]] && continue  # this repo is unprotected — full .git (intended)
+        _nyia_cutoff_nested_refuse "$repo" ${all_mounted[@]+"${all_mounted[@]}"} || return 1
+        # Plan 450 R12: an ro member shows no .git at all (the mount builder masks it), so it has no shallow.
+        [[ "${ws_mode_of[$repo]:-rw}" != ro ]] || continue
         _nyia_cutoff_tag_sha "$repo" "$cutoff" || return 1
         local cutoff_sha="$REPLY"
 
@@ -4705,6 +5426,7 @@ apply_git_history_cutoff_mounts_workspace() {
 
         local shallow_dir
         shallow_dir="$(_gh_private_shallow_dir "$repo" "$root" "${ws_repos[@]}")" || return 1
+        _nyia_cutoff_lock "$shallow_dir" || return 1
         local spec
         if ! spec=$(prepare_git_history_cutoff_mount "$repo" "$repo_container" "$cutoff" "$shallow_dir" "$cutoff_sha"); then
             print_error "git history cutoff: could not build protected shallow .git for repo '$repo' (cutoff '$cutoff')."
@@ -4742,6 +5464,8 @@ nyia_shared_config_aliases() {
     printf '%s\n' /nyia-global "/home/node/.$1" "/home/node/.config/$1"
     # codex: OpenAI CLI compatibility (session and --shell; login never had them)
     [[ "$1" == codex && "$2" != login ]] && printf '%s\n' /home/node/.openai /home/node/.config/openai
+    # opencodev2 (Plan 448): the V2 binary is still named opencode and reads ~/.config/opencode
+    [[ "$1" == opencodev2 ]] && printf '%s\n' /home/node/.config/opencode
     return 0
 }
 
@@ -4797,6 +5521,8 @@ run_debug_shell() {
     # Plan 388: the project settings gate (asks in a terminal; the answers hold for this launch).
     _NYIA_PT_ASK=1
     _nyia_load_project_trust && nyia_pt_gate_settings "$project_path" "$assistant_cli" || return 1
+    # Plan 453 stage B: after the trust gate, only when stage A selected nothing.
+    declare -f nyia_log_resolve_stage_b >/dev/null 2>&1 && nyia_log_resolve_stage_b "$project_path"
 
     print_verbose "Starting debug shell container $container_name"
     print_verbose "Image: $full_image_name"
@@ -4813,7 +5539,11 @@ run_debug_shell() {
     local env_file=""
     # Every explicit call (bail-outs, right after docker run) also restores the handlers that were there
     # before the launch (idempotent; the file is gone, so nothing is left for our wrappers to guard).
-    cleanup_env_file() { nyia_env_file_cleanup || true; nyia_env_traps_restore; return 0; }
+    cleanup_env_file() {
+        nyia_env_file_cleanup || true
+        declare -F nyia_ws_rwl_post_session >/dev/null 2>&1 && nyia_ws_rwl_post_session   # Plan 452 R6: a refused launch too
+        nyia_env_traps_restore; return 0
+    }
     nyia_env_traps_install
 
     # The debug shell overrides the entrypoint with bash, so the egress image's root-init
@@ -4912,6 +5642,7 @@ run_debug_shell() {
     # Layer the protected shallow .git over the project's .git when a history
     # cutoff is configured (Plan 278a). FAIL-CLOSED: abort launch if it can't build.
     if ! apply_git_history_cutoff_mount "$project_path" "$container_path" "$assistant_cli"; then
+        declare -F nyia_gh_lock_release >/dev/null 2>&1 && nyia_gh_lock_release   # Plan 450 R1
         cleanup_env_file
         return 1
     fi
@@ -4950,6 +5681,7 @@ run_debug_shell() {
     # The shared config dir at every alias, its executing paths read-only (Plan 389)
     if ! nyia_shared_config_mount_args "$assistant_cli" "$global_config_dir" shell "$project_data_dir" "$project_path"; then
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
 
@@ -4980,30 +5712,46 @@ run_debug_shell() {
     if declare -f resolve_and_export_egress_policy >/dev/null 2>&1; then
         resolve_and_export_egress_policy "$assistant_cli" "$project_path"
     fi
+    # Plan 432: the shell follows the session's Codex sandbox strategy (and prints its lines).
+    if [[ "$assistant_cli" == "codex" ]] && declare -F nyia_codex_sandbox_prepare >/dev/null 2>&1; then
+        if ! nyia_codex_sandbox_prepare codex "$project_path" "$(get_effective_command_mode codex "$project_path" 2>/dev/null)"; then
+            cleanup_env_file
+            _nyia_cutoff_unlock
+            return 1
+        fi
+        [[ "${NYIA_CODEX_SANDBOX_STRATEGY:-}" == apparmor ]] \
+            && sandbox_security_args+=(--security-opt "apparmor=${NYIA_CODEX_APPARMOR_PROFILE:-nyia-codex-userns}")
+    fi
     if [[ "${NYIA_EFFECTIVE_EGRESS_POLICY:-off}" == "restrict-local" ]]; then
         print_error "Debug shell is not available under network_egress_policy=restrict-local"
         print_error "(it bypasses the egress firewall). Use the normal session, or set the"
         print_error "policy to 'off' for this project to debug."
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
 
     # Plan 393 R9: the debug shell runs the same image contract check as a session
-    if ! nyia_image_session_capability "$full_image_name" "$NYIA_SESSION_CONFIG_REQUIRED"; then
+    if ! nyia_image_session_capability "$full_image_name" "$NYIA_SESSION_CONFIG_REQUIRED" "$assistant_cli"; then
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
 
     # Plan 373 R3-MF1: Docker resolves each bind source now; re-check them all (fail closed).
     if ! nyia_recheck_mount_sources "$project_data_dir" "$global_config_dir" \
        || ! nyia_pc_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir" \
-       || ! nyia_ps_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir"; then
+       || ! nyia_ps_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir" \
+       || ! nyia_addon_recheck "$project_path" "$project_data_dir" "$global_config_dir"; then
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
 
     # Direct bash execution, no entrypoint
     nyia_container_label_args shell "$assistant_cli" "$project_path"   # Plan 421
+    # Plan 450 R5-MF1: the history-cutoff lock is held until Docker lists this container (binds resolved).
+    declare -F nyia_gh_lock_release_when_up >/dev/null 2>&1 && nyia_gh_lock_release_when_up "$container_name"
     docker run -it --rm \
         $(get_docker_network_args) \
         $(get_docker_user_args) \
@@ -5018,14 +5766,16 @@ run_debug_shell() {
         "${NYIA_LABEL_ARGS[@]}" \
         --name "$container_name" \
         "$full_image_name" "${shell_cmd_args[@]+"${shell_cmd_args[@]}"}"
+    declare -F nyia_gh_lock_release >/dev/null 2>&1 && nyia_gh_lock_release
 
     # Cleanup immediately after Docker run
-    cleanup_env_file
+    cleanup_env_file   # Plan 452 R6: runs the rw+local end-of-session check too
     nyia_pc_session_end "$assistant_cli" "$global_config_dir"
     # Plan 375 R5: before the prompt returns. Each launch path, so --shell too.
     declare -F nyia_git_session_end_checks >/dev/null 2>&1 && nyia_git_session_end_checks "$project_path"
     declare -F nyia_assistant_hook_session_end >/dev/null 2>&1 && nyia_assistant_hook_session_end "$project_path"
     git_history_post_session_notice "$project_path"
+    declare -F nyia_codex_sandbox_close_notice >/dev/null 2>&1 && nyia_codex_sandbox_close_notice   # Plan 432 R6
     nyia_env_traps_restore   # Plan 409: every handler that was there before the launch
 }
 
@@ -5044,16 +5794,26 @@ git_history_post_session_notice() {
     # shellcheck disable=SC1090
     source "$rc_lib"
 
-    local shallow
-    shallow="$(_gh_private_shallow_dir "$project" 2>/dev/null)" || return 0
-    local pending
-    pending="$(detect_pending_shallow_commits "$project" "$shallow")"
-    [[ -z "$pending" ]] && return 0
-
-    local count
-    count=$(echo "$pending" | grep -c .)
+    # Plan 450 R1/R8: every shallow of the project (the current one and those moved aside), each checked in a
+    # timed child on a private copy. "unknown" = the check failed or timed out: said, never read as "none".
+    local summary count unknown repo _m c u
+    summary="$(git_history_pending_summary "$project" 2>/dev/null)" || return 0
+    count="${summary%% *}"; unknown="${summary##* }"
+    # Workspace: add every rw member (the launch folder is already counted).
+    if declare -f workspace_git_repos >/dev/null 2>&1 && [[ "$count" =~ ^[0-9]+$ && "$unknown" =~ ^[0-9]+$ ]]; then
+        while IFS=$'\t' read -r repo _m; do
+            [[ "$_m" == rw && -n "$repo" && "$repo" != "$project" ]] || continue
+            summary="$(git_history_pending_summary "$repo" 2>/dev/null)" || { unknown=$((unknown + 1)); continue; }
+            c="${summary%% *}"; u="${summary##* }"
+            [[ "$c" =~ ^[0-9]+$ && "$u" =~ ^[0-9]+$ ]] || { unknown=$((unknown + 1)); continue; }
+            count=$((count + c)); unknown=$((unknown + u))
+        done < <(workspace_git_repos "$project" 2>/dev/null)
+    fi
+    [[ "$count" =~ ^[0-9]+$ && "$unknown" =~ ^[0-9]+$ ]] || return 0
+    [[ "$count" -gt 0 || "$unknown" -gt 0 ]] || return 0
     echo ""
-    print_warning "git history cutoff: $count un-reconciled commit(s) in the protected session."
+    [[ "$count" -eq 0 ]] || print_warning "git history cutoff: $count un-reconciled commit(s) in the protected session."
+    [[ "$unknown" -eq 0 ]] || print_warning "git history cutoff: $unknown protected session(s) could not be checked (failed or timed out); nothing was deleted."
     print_info "Review them:  nyia git-history reconcile"
     print_info "(Your real repository was not modified — reconcile is a deliberate step.)"
 }
@@ -5109,6 +5869,8 @@ finish_container_session() {
     declare -F nyia_git_session_end_checks >/dev/null 2>&1 && nyia_git_session_end_checks "$project_path"
     declare -F nyia_assistant_hook_session_end >/dev/null 2>&1 && nyia_assistant_hook_session_end "$project_path"
     git_history_post_session_notice "$project_path"
+    # Plan 432 R6: the red close line when Codex could not run commands (same predicate as the start line).
+    declare -F nyia_codex_sandbox_close_notice >/dev/null 2>&1 && nyia_codex_sandbox_close_notice
     if declare -F refresh_todo_inventory_quiet >/dev/null 2>&1; then
         refresh_todo_inventory_quiet "$project_path" || true
     fi
@@ -5204,6 +5966,22 @@ nyia_warn_image_fallback_once() {   # $1 = wanted ref, $2 = fallback ref
 # lib/reviewer-launcher.sh, in this host process, for the peers it launches; exactly "1", nothing else.
 _mesh_worker_is_attached_peer() { [[ "${NYIA_MESH_PEER:-}" == "1" ]]; }
 
+# Plan 444 R4: NYIA_MESH_SCREEN_MODEL, set by the reviewer launcher on the wrapper of each container
+# that screens (lib/reviewer-launcher.sh), crosses into an attached reviewer only. Appends
+# `-e NYIA_MESH_SCREEN_MODEL=<value>` to docker_env_args when it is set; none when it is empty. A value
+# of another shape refuses the launch (the launcher checked it; this is the second look). 1 = refuse.
+_mesh_screen_model_ok() {
+    local -x LC_ALL=C
+    [[ "${1-}" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$ ]]
+}
+_mesh_screen_model_env_args() {
+    local m="${NYIA_MESH_SCREEN_MODEL:-}"
+    _mesh_worker_is_attached_peer || return 0
+    [[ -n "$m" ]] || return 0
+    _mesh_screen_model_ok "$m" || { print_error "mesh: the screen model handed to this reviewer has another shape - refusing"; return 1; }
+    docker_env_args+=(-e "NYIA_MESH_SCREEN_MODEL=$m")
+}
+
 _nyia_mesh_generate_run_key() {
     local k=""
     if command -v openssl >/dev/null 2>&1; then
@@ -5236,6 +6014,8 @@ run_docker_container() {
     nyia_assistant_hook_gate "$assistant_cli" "$global_config_dir" "$project_path" || return 1
     shift 9
     local container_args=("$@")
+    # Plan 456 R1: a container name never carries over from an earlier launch.
+    _NYIA_RWL_CONTAINER=""; _NYIA_RWL_CONTAINER_BAD=""
 
     # Derive canonical container path for unique project identification (Plan 71)
     local container_path
@@ -5295,6 +6075,9 @@ run_docker_container() {
         # signal or EXIT the reviewer launcher's own handlers run CHAINED after our cleanup (Plan 409
         # R1b). Idempotent on the launcher's side; a no-op when nothing was launched.
         declare -f reviewer_teardown >/dev/null 2>&1 && reviewer_teardown
+        # Plan 452 R6: a refused launch too. Plan 456 R3-MF1: after the peers are torn down, so a path a
+        # peer wrote before then is named.
+        declare -F nyia_ws_rwl_post_session >/dev/null 2>&1 && nyia_ws_rwl_post_session
         return 0
     }
     nyia_env_traps_install
@@ -5318,6 +6101,8 @@ run_docker_container() {
             cleanup_env_file
             return 1
         fi
+        # Plan 453 stage B: after the trust gate, only when stage A selected nothing.
+        declare -f nyia_log_resolve_stage_b >/dev/null 2>&1 && nyia_log_resolve_stage_b "$project_path"
         resolve_and_export_command_mode "$assistant_cli" "$project_path"
         docker_env_args+=(-e NYIA_COMMAND_MODE="${NYIA_COMMAND_MODE}")
         docker_env_args+=(-e NYIA_COMMAND_MODE_SOURCE="${NYIA_COMMAND_MODE_SOURCE}")
@@ -5332,7 +6117,12 @@ run_docker_container() {
             esac
         fi
         print_verbose "Command mode: ${NYIA_COMMAND_MODE} (source: ${NYIA_COMMAND_MODE_SOURCE})"
-        declare -F nyia_codex_safe_mode_notice >/dev/null 2>&1 && nyia_codex_safe_mode_notice "$assistant_cli" "${NYIA_COMMAND_MODE:-safe}"
+        # Plan 432: Codex's sandbox strategy (R7 line, red start line, R2 stop when the profile is missing).
+        if declare -F nyia_codex_sandbox_prepare >/dev/null 2>&1 \
+           && ! nyia_codex_sandbox_prepare "$assistant_cli" "$project_path" "${NYIA_COMMAND_MODE:-safe}"; then
+            cleanup_env_file
+            return 1
+        fi
 
         # Resolve RAG model from config precedence (Plan 252)
         resolve_and_export_rag_model "$assistant_cli" "$project_path"
@@ -5471,6 +6261,13 @@ run_docker_container() {
         docker_env_args+=(-e NYIA_RAG_MODEL="${NYIA_RAG_MODEL}")
     fi
 
+    # Plan 398 R2: autoreview's rounds and second-opinion trigger, resolved here (a project can only
+    # narrow them) because the skill reads env only, never a config file the container could write. A
+    # reviewer worker runs no autoreview. Policy lib missing -> nothing exported -> the skill's built-ins.
+    if [[ "${MESH_WORKER:-false}" != "true" ]] && declare -f nyia_autoreview_env_args >/dev/null 2>&1; then
+        nyia_autoreview_env_args "$project_path"
+    fi
+
     # Plan 340: NYIA_DEBUG is a launcher flag, not a conf setting — forward it only when ON (the host
     # always exports it, default false, bin/common/shared.sh) so the box's debug_log gate can open.
     if [[ "${NYIA_DEBUG:-false}" == "true" ]]; then
@@ -5543,7 +6340,9 @@ run_docker_container() {
     # Layer the protected shallow .git over the project's .git when a history
     # cutoff is configured (Plan 278a). FAIL-CLOSED: abort launch if it can't build.
     if ! apply_git_history_cutoff_mount "$project_path" "$container_path" "$assistant_cli"; then
+        declare -F nyia_gh_lock_release >/dev/null 2>&1 && nyia_gh_lock_release   # Plan 450 R1
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
 
@@ -5556,13 +6355,15 @@ run_docker_container() {
 
     # Verify mount source exists and is writable (critical for credential persistence)
     if [[ ! -d "$global_config_dir" ]]; then
-        print_warning "Config directory missing, creating: $global_config_dir"
+        # Plan 453: a plain fallback (the directory is created), not a security notice: filtered by log_level.
+        nyia_log_warning "$(_nyia_fmt_warning "Config directory missing, creating: $global_config_dir")"
         mkdir -p "$global_config_dir"
     fi
     if [[ ! -w "$global_config_dir" ]]; then
         print_error "Config directory not writable: $global_config_dir"
         print_info "Fix with: sudo chown -R $(id -u):$(id -g) $global_config_dir"
         cleanup_env_file  # secrets env-file already created above; shred before bailing (Plan 292)
+        _nyia_cutoff_unlock
         return 1
     fi
     print_verbose "Mount verification: $global_config_dir -> /home/node/.${assistant_cli} (OK)"
@@ -5598,6 +6399,7 @@ run_docker_container() {
     # The shared config dir at every alias, its executing paths read-only (Plan 389)
     if ! nyia_shared_config_mount_args "$assistant_cli" "$global_config_dir" session "$project_data_dir" "$project_path"; then
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
 
@@ -5616,6 +6418,9 @@ run_docker_container() {
     if codex_session_needs_relaxed_seccomp "$assistant_cli" "${NYIA_COMMAND_MODE:-safe}"; then
         sandbox_security_args=(--security-opt seccomp=unconfined)
         print_verbose "Relaxed seccomp for codex bubblewrap sandbox"
+        # Plan 432: the apparmor strategy (a codex session or reviewer peer) also gets the root-loaded profile.
+        [[ "${NYIA_CODEX_SANDBOX_STRATEGY:-}" == apparmor ]] \
+            && sandbox_security_args+=(--security-opt "apparmor=${NYIA_CODEX_APPARMOR_PROFILE:-nyia-codex-userns}")
     fi
 
     # E2E harness support (Plan 302b): forward an operator-set NYIA_E2E_EXEC into the container.
@@ -5649,19 +6454,40 @@ run_docker_container() {
 
     # Plan 393 R9: the image that really runs (after the pull, egress and fallback selection). Checked
     # before the mesh block, so a refused reviewer launch never mints a signing key or opens its fd.
-    if ! nyia_image_session_capability "$full_image_name" "$NYIA_SESSION_CONFIG_REQUIRED"; then
+    if ! nyia_image_session_capability "$full_image_name" "$NYIA_SESSION_CONFIG_REQUIRED" "$assistant_cli"; then
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
     # Plan 389 OWNER-5: one warning when this CLI version is not the one the protected list was checked on.
     nyia_pc_version_check "$full_image_name" "$assistant_cli"
+
+    # Plan 439 R1: a SCREEN container leaves the session path here: same image, credential gate,
+    # login directory and secrets file as a peer, then its own hardened argv with no project at all.
+    local _screen
+    _screen=$(_mesh_screen_role) || { cleanup_env_file; _nyia_cutoff_unlock; return 1; }
+    if [[ -n "$_screen" ]]; then
+        _mesh_worker_image_identity_check "$full_image_name" "$assistant_cli" || { local _irc=$?; cleanup_env_file; _nyia_cutoff_unlock; return "$_irc"; }
+        local _src=0 _w
+        # Plan 441 R6: under restrict-local the screen's firewall gets this launch's host-built allowlist,
+        # the one setup_egress_for_launch put in docker_env_args for a peer (absent = not set: refused).
+        unset NYIA_SCREEN_EGRESS_ALLOWLIST
+        for _w in ${docker_env_args[@]+"${docker_env_args[@]}"}; do
+            if [[ "$_w" == NYIA_EGRESS_ALLOWLIST=* ]]; then NYIA_SCREEN_EGRESS_ALLOWLIST="${_w#NYIA_EGRESS_ALLOWLIST=}"; fi
+        done
+        _mesh_screen_launch "$_screen" "$full_image_name" "$assistant_cli" "$container_name" "$project_path" \
+            "$container_path" "$global_config_dir" "$env_file" sandbox_security_args || _src=$?
+        cleanup_env_file
+        _nyia_cutoff_unlock
+        return "$_src"
+    fi
 
     local _mesh_stdin_fd=""
     if [[ "${MESH_WORKER:-false}" == "true" ]]; then
         # Build identity (A3): a worker whose image carries other mesh code than this host would sign
         # and file reviews in a format the host may not read. Refused here, before a key exists; an
         # attached reviewer's refusal reaches the human through the launcher's "did not come up" report.
-        _mesh_worker_image_identity_check "$full_image_name" "$assistant_cli" || return $?
+        _mesh_worker_image_identity_check "$full_image_name" "$assistant_cli" || { local _irc=$?; _nyia_cutoff_unlock; return "$_irc"; }
         docker_env_args+=(-e NYIA_MESH_WORKER=1)
         [[ -n "${MESH_MAX_TASKS:-}" ]]   && docker_env_args+=(-e MESH_MAX_TASKS="${MESH_MAX_TASKS}")
         [[ -n "${MESH_MAX_MINUTES:-}" ]] && docker_env_args+=(-e MESH_MAX_MINUTES="${MESH_MAX_MINUTES}")
@@ -5671,6 +6497,8 @@ run_docker_container() {
         # Plan 381: an attached reviewer starts a new bounded run whenever one ends cleanly, so it lives as
         # long as the session; the launcher's teardown stops it. A hand-launched worker keeps one run.
         _mesh_worker_is_attached_peer && docker_env_args+=(-e NYIA_MESH_ATTACHED=1)
+        # Plan 444 R4: an attached reviewer's screen model (its reader kind), as the launcher resolved it.
+        _mesh_screen_model_env_args || { _nyia_cutoff_unlock; return 1; }
 
         # Mechanism #7's KEY CHANNEL (Plan 313f R10; 313f/decisions.md
         # D-20261005-KEY-CROSSES-ON-STDIN). The per-run signing key crosses into the container on its
@@ -5706,14 +6534,14 @@ run_docker_container() {
                 docker_env_args+=(-e NYIA_MESH_RUN_ID="$_mesh_run_id")
             else
                 _mesh_worker_key_failure "could not record the verification key — reviews would be signed but UNVERIFIABLE" \
-                    || { exec {_mesh_stdin_fd}<&-; return 1; }
+                    || { exec {_mesh_stdin_fd}<&-; _nyia_cutoff_unlock; return 1; }
             fi
             _mesh_key=""                       # now drop our in-memory copy
             docker_env_args+=(-e NYIA_MESH_EXPECT_KEY=1)
             # Never -t here: a TTY would swallow the piped key, and a headless worker has no use for one.
             tty_args=(-i)
         else
-            _mesh_worker_key_failure "could not generate a run key — the worker would run UNSIGNED" || return 1
+            _mesh_worker_key_failure "could not generate a run key — the worker would run UNSIGNED" || { _nyia_cutoff_unlock; return 1; }
         fi
         # Reaches mesh.sh in the container, which then refuses to publish a round it could not sign.
         [[ "${NYIA_MESH_REQUIRE_PROVENANCE:-}" == "1" ]] && docker_env_args+=(-e NYIA_MESH_REQUIRE_PROVENANCE=1)
@@ -5721,20 +6549,43 @@ run_docker_container() {
 
     # (tty_args is declared above the mesh block, which may force -i for the key channel.)
 
+    # Plan 439 R23: a reviewer peer gets the project READ-ONLY (every bind of it), and its per-project
+    # data directory read-only too: reviews go back through the spool, so it has nothing to write in
+    # either, and neither is a way to place a file where the main session reads it.
+    local _data_mode=rw
+    if [[ "${MESH_WORKER:-false}" == "true" ]]; then
+        if ! _mesh_readonly_binds VOLUME_ARGS; then
+            print_error "mesh worker: the project mounts could not all be made read-only - refusing to start a reviewer that could write into the project"
+            cleanup_env_file
+            _nyia_cutoff_unlock
+            return 1
+        fi
+        _data_mode=ro
+    fi
+
     # Plan 369a: the split spool. Only when --reviewer provisioned it (host env, never the mount): this
     # container's role mounts, then a backstop over EVERY mount source of this launch.
     local -a _spool_args=()
     if [[ "${NYIA_MESH_ENABLED:-}" == "1" && -n "${NYIA_MESH_SPOOL_ROOT:-}" ]]; then
-        _mesh_spool_role_args _spool_args "$assistant_cli" || return 1
-        reviewer_spool_argv_backstop "$NYIA_MESH_SPOOL_ROOT" "${VOLUME_ARGS[@]}" -v "$project_data_dir:/data:rw" \
-            "${NYIA_CFG_MOUNT_ARGS[@]}" "${_spool_args[@]}" || return 1
+        _mesh_spool_role_args _spool_args "$assistant_cli" || { _nyia_cutoff_unlock; return 1; }
+        # Plan 439 R3: the ROLE backstop. The spool binds of the final argv must be exactly the row of
+        # this container's role, mode included, whatever built the other mounts.
+        if [[ "${MESH_WORKER:-false}" == "true" ]]; then
+            reviewer_spool_role_backstop "$NYIA_MESH_SPOOL_ROOT" reviewer "$assistant_cli" "$assistant_cli" \
+                "${VOLUME_ARGS[@]}" -v "$project_data_dir:/data:$_data_mode" "${NYIA_CFG_MOUNT_ARGS[@]}" "${_spool_args[@]}" || { _nyia_cutoff_unlock; return 1; }
+        else
+            reviewer_spool_role_backstop "$NYIA_MESH_SPOOL_ROOT" session "" "${NYIA_MESH_REVIEWERS:-}" \
+                "${VOLUME_ARGS[@]}" -v "$project_data_dir:/data:$_data_mode" "${NYIA_CFG_MOUNT_ARGS[@]}" "${_spool_args[@]}" || { _nyia_cutoff_unlock; return 1; }
+        fi
     fi
 
     # Plan 373 R3-MF1: Docker resolves each bind source now; re-check them all (fail closed).
     if ! nyia_recheck_mount_sources "$project_data_dir" "$global_config_dir" \
        || ! nyia_pc_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir" \
-       || ! nyia_ps_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir"; then
+       || ! nyia_ps_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir" \
+       || ! nyia_addon_recheck "$project_path" "$project_data_dir" "$global_config_dir"; then
         cleanup_env_file
+        _nyia_cutoff_unlock
         return 1
     fi
 
@@ -5745,6 +6596,10 @@ run_docker_container() {
     else
         nyia_container_label_args session "$assistant_cli" "$project_path"
     fi
+    # Plan 456 R1: the end check asks Docker whether this container still exists (detach, killed client).
+    declare -F nyia_ws_rwl_note_container >/dev/null 2>&1 && nyia_ws_rwl_note_container "$container_name"
+    # Plan 450 R5-MF1: the history-cutoff lock is held until Docker lists this container (binds resolved).
+    declare -F nyia_gh_lock_release_when_up >/dev/null 2>&1 && nyia_gh_lock_release_when_up "$container_name"
     docker run "${tty_args[@]}" --rm \
         $(get_docker_network_args) \
         $(get_docker_user_args) \
@@ -5753,15 +6608,20 @@ run_docker_container() {
         "${sandbox_security_args[@]}" \
         -w "$container_path" \
         "${VOLUME_ARGS[@]}" \
-        -v "$project_data_dir":/data:rw \
+        -v "$project_data_dir":/data:"$_data_mode" \
         "${NYIA_CFG_MOUNT_ARGS[@]}" \
         "${_spool_args[@]}" \
         "${docker_env_args[@]}" \
         "${NYIA_LABEL_ARGS[@]}" \
         --name "$container_name" \
         "$full_image_name" "${final_args[@]}" <&"${_mesh_stdin_fd:-0}" || _drc=$?
+    declare -F nyia_gh_lock_release >/dev/null 2>&1 && nyia_gh_lock_release
     # Plan 409 R2: the secrets go right after docker run returns, before any session-end check.
     nyia_env_file_cleanup || true
+    # Plan 456 R3-MF1: the --reviewer peers are torn down BEFORE the end check (idempotent: the callers and
+    # the cleanup chain call it again), so a path a peer wrote before then is named.
+    declare -f reviewer_teardown >/dev/null 2>&1 && reviewer_teardown
+    declare -F nyia_ws_rwl_post_session >/dev/null 2>&1 && nyia_ws_rwl_post_session   # Plan 452 R6
 
     # Cleanup + inventory regen immediately after Docker run, whatever the rc (Plan 337)
     nyia_pc_session_end "$assistant_cli" "$global_config_dir"
@@ -6260,7 +7120,7 @@ verify_credential_persistence() {
                 return 1
             fi
             ;;
-        codex|opencode)
+        codex|opencode|opencodev2)
             # These handle their own persistence
             print_verbose "Credential persistence handled internally by $assistant_cli"
             return 0
@@ -6362,16 +7222,16 @@ select_docker_image() {
                 print_error "Invalid Docker image specification" >&2
                 return 1
             fi
-            print_status "Image selection: Using specified image: $selected_image" >&2
+            nyia_log_debug "$(_nyia_fmt_status "Image selection: Using specified image: $selected_image")"
         elif [[ -n "$FLAVOR" ]]; then
             # Distinguish local custom pseudo-flavors (Plan 266) from registry flavors.
             if declare -f is_custom_pseudo_flavor >/dev/null && is_custom_pseudo_flavor "$FLAVOR" >/dev/null 2>&1; then
-                print_status "Image selection: Using custom flavor '$FLAVOR': $selected_image" >&2
+                nyia_log_debug "$(_nyia_fmt_status "Image selection: Using custom flavor '$FLAVOR': $selected_image")"
             else
-                print_status "Image selection: Using flavor '$FLAVOR': $selected_image" >&2
+                nyia_log_debug "$(_nyia_fmt_status "Image selection: Using flavor '$FLAVOR': $selected_image")"
             fi
         else
-            print_status "Image selection: Using default image: $selected_image" >&2
+            nyia_log_debug "$(_nyia_fmt_status "Image selection: Using default image: $selected_image")"
         fi
         echo "$selected_image"
         return 0
@@ -6504,8 +7364,10 @@ run_assistant() {
     # Generate assistant prompts before container start
     if ! generate_assistant_prompts "$assistant_name" "$assistant_cli" "$project_path"; then
         print_error "Failed to generate prompts for $assistant_name"
-        exit 1
+        exit 1      # the launch's role copy, if it holds one, goes with the EXIT handler (Plan 436)
     fi
+    # Plan 436: the prompt is written, so the launch's copy of the role file goes now.
+    nyia_role_release
 
     # Ensure credentials exist before launching container (skip for shell mode)
     if [[ "$shell_mode" != "true" ]] && ! check_credentials "$assistant_cli" "$global_config_dir" "$config_dir_name" "$API_KEY_ENV"; then
@@ -6939,6 +7801,427 @@ _mesh_worker_image_identity_check() {
     reviewer_image_identity_check "$image" "reviewer ($assistant_cli)"
 }
 
+# Plan 439 R23: a reviewer peer mounts the project READ-ONLY, all of it. Reviews travel through the
+# spool, so a reviewer has nothing to write there, and a compromised reviewer cannot place a file where
+# the main session reads it: cleared/<r>/ is the only way in. Rewrites, in place, every BIND of <array
+# name> (the project root, workspace repos, the stubs over excluded paths, the .git protections, the
+# history cut) to read-only, in every spelling Docker accepts; a tmpfs is left as it is (it is memory
+# of that container, not the project). Then proves it: 1 = a bind could not be made read-only, and the
+# caller refuses the launch (fail closed).
+_mesh_readonly_binds() {   # <array name>
+    local -n _arr="$1"
+    local -a out=(); local w next="" spec src dst opts
+    _mesh_ro_volume() {   # <src:dst[:opts]> -> the same bind, read-only
+        IFS=: read -r src dst opts <<< "$1"
+        [[ -n "$src" && -n "$dst" && "$dst" == /* ]] || return 1
+        opts=",${opts},"; opts="${opts//,rw,/,}"; opts="${opts//,ro,/,}"; opts="${opts#,}"; opts="${opts%,}"
+        printf '%s:%s:ro%s' "$src" "$dst" "${opts:+,$opts}"
+    }
+    _mesh_ro_mount() {    # <--mount spec> -> read-only when it is a bind
+        local sp=",$1,"
+        if [[ "$sp" == *,type=tmpfs,* ]]; then printf '%s' "$1"; return 0; fi
+        [[ "$sp" == *,type=bind,* ]] || return 1                 # a volume or an unknown kind: not expected here
+        sp="${sp//,readonly=false,/,}"; sp="${sp//,ro=false,/,}"
+        if [[ "$sp" == *,readonly,* || "$sp" == *,ro,* || "$sp" == *,readonly=true,* || "$sp" == *,ro=true,* ]]; then
+            sp="${sp#,}"; printf '%s' "${sp%,}"
+        else
+            sp="${sp#,}"; printf '%s,readonly' "${sp%,}"
+        fi
+    }
+    for w in ${_arr[@]+"${_arr[@]}"}; do
+        case "$next" in
+            v)     spec=$(_mesh_ro_volume "$w") || return 1; out+=("$spec"); next=""; continue ;;
+            mount) spec=$(_mesh_ro_mount "$w")  || return 1; out+=("$spec"); next=""; continue ;;
+        esac
+        case "$w" in
+            -v|--volume)      next=v; out+=("$w") ;;
+            --mount)          next=mount; out+=("$w") ;;
+            --mount=*)        spec=$(_mesh_ro_mount "${w#--mount=}") || return 1; out+=("--mount=$spec") ;;
+            -v=*|--volume=*)  spec=$(_mesh_ro_volume "${w#*=}") || return 1; out+=("${w%%=*}=$spec") ;;
+            -v?*)             spec=$(_mesh_ro_volume "${w#-v}") || return 1; out+=("-v$spec") ;;
+            *)                out+=("$w") ;;
+        esac
+    done
+    [[ -z "$next" ]] || return 1
+    _arr=(${out[@]+"${out[@]}"})
+    _mesh_binds_are_readonly "$1"
+}
+
+# 0 when every bind of <array name> is read-only (tmpfs entries aside). The proof after the rewrite, and
+# a check of its own for the tests.
+_mesh_binds_are_readonly() {   # <array name>
+    local -n _chk="$1"
+    local w next="" sp
+    for w in ${_chk[@]+"${_chk[@]}"}; do
+        case "$next" in
+            v)     [[ ",${w#*:*:}," == *,ro,* && "$w" == *:*:* ]] || return 1 ;;
+            mount) sp=",$w,"; [[ "$sp" == *,type=tmpfs,* || "$sp" == *,readonly,* || "$sp" == *,ro,* || "$sp" == *,readonly=true,* || "$sp" == *,ro=true,* ]] || return 1 ;;
+        esac
+        next=""
+        case "$w" in
+            -v|--volume) next=v ;;
+            --mount)     next=mount ;;
+            --mount=*)   sp=",${w#--mount=},"; [[ "$sp" == *,type=tmpfs,* || "$sp" == *,readonly,* || "$sp" == *,ro,* || "$sp" == *,readonly=true,* || "$sp" == *,ro=true,* ]] || return 1 ;;
+            -v=*|--volume=*) sp="${w#*=}"; [[ "$sp" == *:*:* && ",${sp#*:*:}," == *,ro,* ]] || return 1 ;;
+            -v?*)        sp="${w#-v}"; [[ "$sp" == *:*:* && ",${sp#*:*:}," == *,ro,* ]] || return 1 ;;
+        esac
+    done
+    [[ -z "$next" ]]
+}
+
+# --- Plan 439 R1: a SCREEN container ------------------------------------------------------------
+#
+# A screen is started by lib/reviewer-launcher.sh through the reviewer peer's own launch path (the
+# assistant's wrapper with --mesh-worker: same image resolution, credential gate, login directory and
+# secrets file), and differs from a peer only at the very end: NO project mount and no /data, a
+# read-only root with a size-capped /tmp, no capability, no-new-privileges, a pids limit, only its
+# role's spool directories, the login directory as for a login (no per-project state), and its labels.
+# The container runs DETACHED: what it prints (the marked why lines, R12) is read from its Docker log
+# by the launcher, never written to a file the wrapper keeps.
+
+# Which screen this launch is, from the launcher's own variables (set by lib/reviewer-launcher.sh on
+# the wrapper it starts; a project cannot set NYIA_* variables): plan:<reviewer> | review | pass, or
+# nothing for every other launch. 1 = set where it cannot be (fail closed).
+_mesh_screen_role() {
+    local r="${NYIA_MESH_SCREEN_ROLE:-}"
+    [[ -n "$r" ]] || return 0
+    [[ "${MESH_WORKER:-false}" == "true" && "${NYIA_MESH_PEER:-}" == "1" && "${NYIA_MESH_ENABLED:-}" == "1" \
+       && -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] \
+        || { print_error "mesh screen: NYIA_MESH_SCREEN_ROLE is set outside a --reviewer launch - refusing"; return 1; }
+    [[ "$r" =~ ^(plan:[a-z][a-z0-9]{1,15}|review|pass)$ ]] || { print_error "mesh screen: unknown screen role - refusing"; return 1; }
+    printf '%s' "$r"
+}
+
+# Plan 441 R3: THE list of the docker flags a screen argv may hold, kept beside _mesh_screen_argv, the
+# one function that emits them (drift test: test_mesh_screens_launch.bats). Default deny: any other flag
+# refuses the launch. One row per flag: <flag> <once|many> <value rule> (rules: _mesh_screen_value_ok).
+# A `once` flag given twice refuses the launch. Every flag but -d and --read-only takes the next word.
+_MESH_SCREEN_FLAGS=(
+    "-d once none"
+    "--name once name"
+    "--read-only once none"
+    "--tmpfs once tmp"
+    "--cap-drop once all"
+    "--security-opt many secopt"
+    "--pids-limit once pids"
+    "--log-driver once logdriver"
+    "--log-opt many logopt"
+    "--cap-add many cap"
+    "--user once user"
+    "--network once network"
+    "--add-host once hostgw"
+    "--sysctl once ipv6off"
+    "--env-file once envfile"
+    "-v many bind"
+    "--mount many tmpfs"
+    "-e many env"
+    "--label many label"
+)
+# The variables a screen may receive (-e NAME=value), and the three only the restrict-local start reads.
+_MESH_SCREEN_ENV_NAMES="NYIA_MESH_SCREEN NYIA_ASSISTANT_CLI NYIA_SCREEN_REVIEWERS NYIA_SCREEN_FROM NYIA_SCREEN_SESSION NYIA_EGRESS_POLICY NYIA_SCREEN_REVIEWER NYIA_MESH_SCREEN_MODEL"
+_MESH_SCREEN_EGRESS_ENV_NAMES="NYIA_TARGET_UID NYIA_TARGET_GID NYIA_EGRESS_ALLOWLIST"
+# R6: the capabilities of the peers' egress start (apply nft, drop NET_ADMIN from the bounding set,
+# become the mapped user), and nothing else.
+_MESH_SCREEN_EGRESS_CAPS="NET_ADMIN SETPCAP SETUID SETGID"
+
+# 0 when <value> satisfies <rule> for a screen of <mode> under <policy> (R3, R6).
+_mesh_screen_value_ok() {   # <rule> <value> <policy> <mode>
+    local -x LC_ALL=C
+    local rule="$1" v="$2" egress=0
+    [[ "$3" == restrict-local ]] && egress=1
+    [[ "$v" != *$'\n'* ]] || return 1
+    case "$rule" in
+        name)      [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,200}$ ]] ;;
+        tmp)       [[ "$v" == "/tmp:rw,nosuid,nodev,size=256m,mode=1777" ]] ;;
+        all)       [[ "$v" == ALL ]] ;;
+        cap)       (( egress )) && [[ " $_MESH_SCREEN_EGRESS_CAPS " == *" $v "* ]] ;;
+        # Plan 442 R14: the only AppArmor value is Nyia's codex profile (an unset or empty constant refuses).
+        secopt)    [[ "$v" == no-new-privileges || "$v" == seccomp=unconfined \
+                      || ( -n "${NYIA_CODEX_APPARMOR_PROFILE:-}" && "$v" == "apparmor=$NYIA_CODEX_APPARMOR_PROFILE" ) ]] ;;
+        pids)      [[ "$v" == 256 ]] ;;
+        logdriver) [[ "$v" == json-file ]] ;;
+        logopt)    [[ "$v" == max-size=20m || "$v" == max-file=5 ]] ;;
+        user)      (( ! egress )) && [[ "$v" =~ ^[0-9]{1,10}:[0-9]{1,10}$ ]] ;;
+        network)   if [[ "$4" == pass ]]; then [[ "$v" == none ]]
+                   elif (( egress )); then [[ "$v" == "$NYIA_EGRESS_BRIDGE_NAME" ]]
+                   else [[ "$v" == bridge ]]; fi ;;
+        hostgw)    (( egress )) && [[ "$4" != pass && "$v" == host.docker.internal:host-gateway ]] ;;
+        ipv6off)   (( egress )) && [[ "$v" == net.ipv6.conf.all.disable_ipv6=1 ]] ;;
+        envfile)   [[ "$4" != pass && "$v" == /* ]] ;;
+        # Plan 442 R13: <abs>:<abs>, or with :ro / :rw, nothing else. The FORM only: the paths are checked by
+        # _mesh_screen_no_project (the source) and _mesh_screen_bad_dst (the target).
+        bind)      [[ "$v" =~ ^/[^:]*:/[^:]*(:ro|:rw)?$ ]] ;;
+        tmpfs)     [[ ",$v," == *,type=tmpfs,* ]] ;;            # its fields: _mesh_screen_no_project
+        env)       [[ "$v" =~ ^([A-Z_]{1,40})= ]] || return 1
+                   [[ " $_MESH_SCREEN_ENV_NAMES " == *" ${BASH_REMATCH[1]} "* ]] \
+                       || { (( egress )) && [[ " $_MESH_SCREEN_EGRESS_ENV_NAMES " == *" ${BASH_REMATCH[1]} "* ]]; } ;;
+        label)     [[ "$v" =~ ^org\.nyia\.(owner|role|assistant|project|reviewer|launcher)= ]] ;;
+        *)         return 1 ;;
+    esac
+}
+
+# R3: default deny over the WHOLE screen argv (`run` and its flags, then the image). Every flag is in
+# _MESH_SCREEN_FLAGS, every value passes its rule, a `once` flag, an -e name, a --label key and a
+# capability appear once, and the words after the flags are exactly <image>. R6 on top: under
+# restrict-local exactly the four capabilities and no --user (the egress start becomes the mapped user
+# itself); under any other policy no capability and a --user. 1 = refuse the launch.
+_mesh_screen_flags_ok() {   # <policy> <mode> <image> <argv words: run ...>
+    local policy="$1" mode="$2" image="$3" w row f once rule key i=0 n
+    local -A seen=() keys=()
+    shift 3
+    [[ "${1:-}" == run ]] || return 1
+    shift
+    local -a words=("$@")
+    n=${#words[@]}
+    while (( i < n )); do
+        w="${words[i]}"
+        [[ "$w" == -* ]] || break
+        rule=""
+        for row in "${_MESH_SCREEN_FLAGS[@]}"; do
+            read -r f once key <<< "$row"
+            [[ "$w" == "$f" ]] && { rule="$key"; break; }
+        done
+        [[ -n "$rule" ]] || return 1                                       # not in the list
+        if [[ "$once" == once ]]; then [[ -z "${seen[$w]:-}" ]] || return 1; fi
+        seen["$w"]=1
+        if [[ "$rule" == none ]]; then i=$((i + 1)); continue; fi
+        (( i + 1 < n )) || return 1
+        _mesh_screen_value_ok "$rule" "${words[i+1]}" "$policy" "$mode" || return 1
+        case "$rule" in
+            env)   key="e:${words[i+1]%%=*}" ;;
+            label) key="l:${words[i+1]%%=*}" ;;
+            cap)   key="c:${words[i+1]}" ;;
+            secopt) key="s:${words[i+1]}" ;;
+            *)     key="" ;;
+        esac
+        if [[ -n "$key" ]]; then [[ -z "${keys[$key]+x}" ]] || return 1; keys["$key"]="${words[i+1]#*=}"; fi
+        i=$((i + 2))
+    done
+    # the positional words: the image, and nothing after it
+    (( i == n - 1 )) && [[ "${words[i]}" == "$image" && -n "$image" ]] || return 1
+    # the hardening every screen carries
+    [[ -n "${seen[--read-only]:-}" && -n "${seen[--network]:-}" && -n "${seen[--pids-limit]:-}" \
+       && "${keys[e:NYIA_MESH_SCREEN]:-}" == "$mode" ]] || return 1
+    [[ -n "${seen[--cap-drop]:-}" && -n "${keys[s:no-new-privileges]+x}" ]] || return 1
+    if [[ "$policy" == restrict-local ]]; then
+        for f in $_MESH_SCREEN_EGRESS_CAPS; do [[ -n "${keys[c:$f]:-}" ]] || return 1; done
+        [[ -z "${seen[--user]:-}" && -n "${seen[--sysctl]:-}" && "${keys[e:NYIA_TARGET_UID]:-}" =~ ^[0-9]{1,10}$ \
+           && "${keys[e:NYIA_TARGET_GID]:-}" =~ ^[0-9]{1,10}$ && -n "${keys[e:NYIA_EGRESS_ALLOWLIST]+x}" \
+           && "${keys[e:NYIA_EGRESS_POLICY]:-}" == restrict-local ]] || return 1
+    else
+        [[ -z "${seen[--cap-add]:-}" && -n "${seen[--user]:-}" && "${keys[e:NYIA_EGRESS_POLICY]:-}" != restrict-local ]] || return 1
+    fi
+}
+
+# The screen's docker argv into SCREEN_ARGV (pure but for `id`; tests assert the real thing).
+# $1 container name, $2 image, $3 role (plan:<r> | review | pass), $4 assistant CLI, $5 env file ("" =
+# none), $6 project path (labels only: it is never mounted), $7 name of an array of extra security
+# args (the codex sandbox's seccomp/AppArmor options, as for a peer). Reads NYIA_MESH_SPOOL_ROOT,
+# NYIA_MESH_SCREEN_REVIEWERS, NYIA_MESH_SCREEN_FROM, NYIA_MESH_SCREEN_SESSION, NYIA_MESH_SCREEN_LAUNCHER
+# and NYIA_CFG_MOUNT_ARGS (the login mounts; ignored in mode pass).
+_mesh_screen_argv() {
+    local name="$1" image="$2" role="$3" a="$4" envf="$5" project="$6" mode reviewer="" srole r
+    local -n _sec="$7"
+    local -a spool=()
+    local root="${NYIA_MESH_SPOOL_ROOT:-}" reviewers="${NYIA_MESH_SCREEN_REVIEWERS:-}"
+    mode="${role%%:*}"; [[ "$role" == plan:* ]] && reviewer="${role#plan:}"
+    case "$mode" in plan) srole=screen-plan ;; review|pass) srole=screen-review ;; *) return 1 ;; esac
+    [[ "$reviewers" =~ ^[a-z][a-z0-9]{1,15}(\ [a-z][a-z0-9]{1,15})*$ && "${NYIA_MESH_SCREEN_FROM:-}" =~ ^[a-z][a-z0-9]{1,15}$ \
+       && "${NYIA_MESH_SCREEN_SESSION:-}" =~ ^[a-z0-9-]{1,40}$ && "${NYIA_MESH_SCREEN_LAUNCHER:-}" =~ ^[0-9]{1,10}\.[0-9]{1,20}$ ]] \
+        || { print_error "mesh screen: bad launch settings"; return 1; }
+    # shellcheck disable=SC2086
+    mapfile -t spool < <(reviewer_spool_mount_args "$root" "$srole" "$reviewer" $reviewers)
+    (( ${#spool[@]} > 0 )) || return 1
+    local egress=0 allow="" w
+    if [[ "${NYIA_EFFECTIVE_EGRESS_POLICY:-off}" == restrict-local ]]; then
+        egress=1
+        # The host-built allowlist of this launch (setup_egress_for_launch), as a peer gets it. Mode
+        # pass has no network at all: an empty one (a host name could not even be resolved there).
+        if [[ "$mode" != pass ]]; then
+            [[ -n "${NYIA_SCREEN_EGRESS_ALLOWLIST+x}" ]] \
+                || { print_error "mesh screen: restrict-local without the host-built allowlist - refusing"; return 1; }
+            allow="$NYIA_SCREEN_EGRESS_ALLOWLIST"
+        fi
+        ! uses_docker_desktop || { print_error "mesh screen: restrict-local needs native Linux - refusing"; return 1; }
+    fi
+    SCREEN_ARGV=(run -d --name "$name"
+        --read-only --tmpfs "/tmp:rw,nosuid,nodev,size=256m,mode=1777"
+        --cap-drop ALL)
+    # Plan 441 R6: under restrict-local the screen starts like a peer, through the egress image's own
+    # start program (docker/shared/egress-firewall-init.sh, unchanged): as root, it applies the nft
+    # firewall, then setpriv becomes the mapped user with NET_ADMIN out of the bounding set, the
+    # inheritable and ambient sets cleared. These four capabilities are exactly what that needs (apply
+    # nft; drop a bounding capability; set uid; set gid), and the watcher checks it holds none
+    # (msw_privileges_ok). So no --user here: the start program takes NYIA_TARGET_UID/GID.
+    if (( egress )); then
+        for w in $_MESH_SCREEN_EGRESS_CAPS; do SCREEN_ARGV+=(--cap-add "$w"); done
+    fi
+    SCREEN_ARGV+=(--security-opt no-new-privileges --pids-limit 256
+        # R6-S1: the json-file driver with room to spare, so rotation cannot drop a marked line that
+        # was not collected yet (the launcher follows the log while the screen runs).
+        --log-driver json-file --log-opt max-size=20m --log-opt max-file=5)
+    if (( egress )); then
+        SCREEN_ARGV+=(-e "NYIA_TARGET_UID=$(id -u)" -e "NYIA_TARGET_GID=$(id -g)" -e "NYIA_EGRESS_ALLOWLIST=$allow")
+        # the peers' own builders, unchanged; `--x=v` words split in two, the one spelling the guard reads
+        # shellcheck disable=SC2046
+        for w in $(get_egress_security_args); do
+            [[ "$w" == --cap-add=* ]] && continue                     # NET_ADMIN is one of the four above
+            if [[ "$w" == --*=* ]]; then SCREEN_ARGV+=("${w%%=*}" "${w#*=}"); else SCREEN_ARGV+=("$w"); fi
+        done
+    else
+        SCREEN_ARGV+=(--user "$(id -u):$(id -g)")
+    fi
+    if [[ "$mode" == pass ]]; then
+        # R5: no CLI call, so no network and no login.
+        SCREEN_ARGV+=(--network none)
+    else
+        if (( egress )); then
+            # the peers' network under restrict-local: the egress bridge (its firewall comes from the start)
+            for w in $(get_docker_network_args); do
+                if [[ "$w" == --*=* ]]; then SCREEN_ARGV+=("${w%%=*}" "${w#*=}"); else SCREEN_ARGV+=("$w"); fi
+            done
+        else
+            # The model lives at the supplier (R2). Never the host's network namespace: the default bridge.
+            SCREEN_ARGV+=(--network bridge)
+        fi
+        SCREEN_ARGV+=(${_sec[@]+"${_sec[@]}"} ${NYIA_CFG_MOUNT_ARGS[@]+"${NYIA_CFG_MOUNT_ARGS[@]}"})
+        [[ -n "$envf" ]] && SCREEN_ARGV+=(--env-file "$envf")
+    fi
+    SCREEN_ARGV+=("${spool[@]}"
+        -e "NYIA_MESH_SCREEN=$mode" -e "NYIA_ASSISTANT_CLI=$a" -e "NYIA_SCREEN_REVIEWERS=$reviewers"
+        -e "NYIA_SCREEN_FROM=$NYIA_MESH_SCREEN_FROM" -e "NYIA_SCREEN_SESSION=$NYIA_MESH_SCREEN_SESSION"
+        -e "NYIA_EGRESS_POLICY=${NYIA_EFFECTIVE_EGRESS_POLICY:-off}")
+    [[ -n "$reviewer" ]] && SCREEN_ARGV+=(-e "NYIA_SCREEN_REVIEWER=$reviewer")
+    # Plan 444 R4: the screen model of the supplier that screens here (none in mode pass: no model runs).
+    if [[ "$mode" != pass && -n "${NYIA_MESH_SCREEN_MODEL:-}" ]]; then
+        _mesh_screen_model_ok "$NYIA_MESH_SCREEN_MODEL" || { print_error "mesh screen: the screen model has another shape - refusing"; return 1; }
+        SCREEN_ARGV+=(-e "NYIA_MESH_SCREEN_MODEL=$NYIA_MESH_SCREEN_MODEL")
+    fi
+    nyia_container_label_args "$srole" "$a" "$project" "$reviewer"
+    SCREEN_ARGV+=("${NYIA_LABEL_ARGS[@]}" --label "org.nyia.launcher=$NYIA_MESH_SCREEN_LAUNCHER" "$image")
+}
+
+# Every mount of a screen argv: none may be the project, inside it, a parent of it or `/`, or land on
+# /data or the project's container path. Binds come as `-v <src>:<dst>[:mode]` with an absolute source.
+# The only `--mount` accepted is a tmpfs with no source (the protected config's per-launch dirs,
+# lib/protected-config.sh nyia_pc_mount_args), at a destination outside those places; every other
+# `--mount` (bind, volume, anything with a source), every `-vX` and `--volume=` spelling is refused.
+# The spool's own row is checked by reviewer_spool_role_backstop; the flags by _mesh_screen_flags_ok.
+# Plan 441 R1: a destination is cleaned as a STRING first (Docker cleans it the same way), so `/./data`,
+# `//workspace` and `/x/../data` are the paths they name. Never realpath: a container path is not a
+# host path, and resolving it would follow host links.
+_mesh_screen_clean_path() {   # <path> -> the cleaned path; 1 = not absolute, a `..` part, or a newline
+    local p="$1" part out=""
+    local -a parts=()
+    [[ "$p" == /* && "$p" != *$'\n'* ]] || return 1
+    IFS=/ read -r -a parts <<< "$p"
+    for part in ${parts[@]+"${parts[@]}"}; do
+        case "$part" in
+            ""|.) ;;
+            ..)   return 1 ;;
+            *)    out+="/$part" ;;
+        esac
+    done
+    printf '%s' "${out:-/}"
+}
+_mesh_screen_bad_dst() {   # <destination> <container path>
+    local d c
+    d=$(_mesh_screen_clean_path "$1") || return 0
+    c=$(_mesh_screen_clean_path "$2") || return 0
+    [[ "$c" != / ]] || return 0
+    [[ "$d" == / || "$d" == /data || "$d" == /data/* || "$d" == "$c" || "$d" == "$c/"* || "$d" == /workspace* ]]
+}
+_mesh_screen_no_project() {   # <project path> <container path> <argv words...>
+    local project="$1" cpath="$2" w next="" src dst cproj spec kv f
+    shift 2
+    cproj=$(realpath -m -- "$project" 2>/dev/null || printf '%s' "$project")
+    for w in "$@"; do
+        case "$next" in
+            v)
+                src="${w%%:*}"; dst="${w#*:}"; dst="${dst%%:*}"
+                [[ "$src" == /* ]] || return 1          # a named volume, or no source at all
+                src=$(realpath -m -- "$src" 2>/dev/null || printf '%s' "$src")
+                # R2: the project, inside it, a parent of it (that holds it) or the root.
+                [[ "$src" == / || "$src" == "$cproj" || "$src" == "$cproj/"* || "$cproj" == "$src/"* ]] && return 1
+                _mesh_screen_bad_dst "$dst" "$cpath" && return 1 ;;
+            mount)
+                spec="$w"; dst=""; f=""
+                IFS=, read -r -a kv <<< "$spec"
+                for f in "${kv[@]}"; do
+                    case "$f" in
+                        type=tmpfs) ;;
+                        destination=*|dst=*|target=*) [[ -z "$dst" ]] || return 1; dst="${f#*=}" ;;
+                        tmpfs-mode=[0-7][0-7][0-7]|tmpfs-mode=[0-7][0-7][0-7][0-7]|tmpfs-size=[0-9]*) ;;
+                        *) return 1 ;;          # a source, another type, readonly=false, anything unknown
+                    esac
+                done
+                [[ ",$spec," == *,type=tmpfs,* && -n "$dst" ]] || return 1
+                _mesh_screen_bad_dst "$dst" "$cpath" && return 1 ;;
+        esac
+        next=""
+        case "$w" in
+            -v|--volume) next=v ;;
+            --mount)     next=mount ;;
+            --mount=*)   next=""; _mesh_screen_no_project "$project" "$cpath" --mount "${w#--mount=}" || return 1 ;;
+            -v?*|--volume=*) return 1 ;;
+        esac
+    done
+    [[ -z "$next" ]]
+}
+
+# Start the screen (detached). 0 = started. The secrets file is removed once docker has read it.
+_mesh_screen_launch() {   # <role> <image> <assistant> <container name> <project> <container path> <config dir> <env file> <sec array name>
+    local role="$1" image="$2" a="$3" name="$4" project="$5" cpath="$6" cfg="$7" envf="$8" rc=0 srole reviewer=""
+    [[ "$role" == plan:* ]] && reviewer="${role#plan:}"
+    # Plan 441 R6: restrict-local grants the four start capabilities; the image must first pass the
+    # peers' own checks: a trusted source, then a genuine egress-hardened image (label, entrypoint,
+    # firewall version).
+    if [[ "${NYIA_EFFECTIVE_EGRESS_POLICY:-off}" == restrict-local ]]; then
+        _is_trusted_egress_source "$image" \
+            || { print_error "mesh screen: '$image' is not from a trusted source; under restrict-local a screen starts only from a trusted egress image - refusing"; return 1; }
+        is_egress_hardened_image "$image" \
+            || { print_error "mesh screen: '$image' is not a genuine egress-hardened image - refusing"; return 1; }
+    fi
+    if [[ "$role" != pass ]]; then
+        nyia_shared_config_mount_args "$a" "$cfg" login || { print_error "mesh screen: the login directory could not be prepared"; return 1; }
+    else
+        NYIA_CFG_MOUNT_ARGS=(); envf=""
+    fi
+    _mesh_screen_argv "$name" "$image" "$role" "$a" "$envf" "$project" "$9" || return 1
+    if [[ "$role" == plan:* ]]; then srole=screen-plan; else srole=screen-review; fi
+    reviewer_spool_role_backstop "$NYIA_MESH_SPOOL_ROOT" "$srole" "$reviewer" "$NYIA_MESH_SCREEN_REVIEWERS" "${SCREEN_ARGV[@]}" || return 1
+    _mesh_screen_no_project "$project" "$cpath" "${SCREEN_ARGV[@]}" \
+        || { print_error "mesh screen: a project mount reached the screen's argv - refusing"; return 1; }
+    # Plan 441 R3: default deny over every flag, value and positional word of the argv.
+    _mesh_screen_flags_ok "${NYIA_EFFECTIVE_EGRESS_POLICY:-off}" "${role%%:*}" "$image" "${SCREEN_ARGV[@]}" \
+        || { print_error "mesh screen: the screen's argv holds a flag or a value outside its fixed list - refusing"; return 1; }
+    # Plan 441 R5: Docker resolves each bind source only now: the same last-moment recheck as a session.
+    _mesh_screen_recheck_sources "$cfg" || return 1
+    docker "${SCREEN_ARGV[@]}" >/dev/null || rc=$?
+    return "$rc"
+}
+
+# Plan 441 R5: the Plan 373 last-moment recheck over the bind sources of SCREEN_ARGV (the login
+# directory and the spool rows): each must still exist and not be a link, as for a session's mounts
+# (nyia_recheck_mount_sources reads VOLUME_ARGS, so it gets the screen's binds), then the protected
+# config recheck (nyia_pc_recheck) and the project state recheck (nyia_ps_recheck). Plan 442 R15: all
+# three are mandatory: when any of them is not loaded, the screen is refused. 1 = refuse.
+_mesh_screen_recheck_sources() {   # <config dir>
+    local cfg="$1" i fn
+    local -a VOLUME_ARGS=()
+    for (( i = 0; i + 1 < ${#SCREEN_ARGV[@]}; i++ )); do
+        [[ "${SCREEN_ARGV[i]}" == -v ]] && VOLUME_ARGS+=(-v "${SCREEN_ARGV[i+1]}")
+    done
+    for fn in nyia_recheck_mount_sources nyia_pc_recheck nyia_ps_recheck; do
+        declare -f "$fn" >/dev/null 2>&1 \
+            || { print_error "mesh screen: the recheck $fn is not loaded - refusing"; return 1; }
+    done
+    nyia_recheck_mount_sources "$cfg" || return 1
+    nyia_pc_recheck "$cfg" "$cfg" || return 1
+    nyia_ps_recheck "$cfg" "$cfg" || return 1
+    return 0
+}
+
 # Plan 313f: resolve + launch the --reviewer peers. Thin glue over lib/reviewer-launcher.sh (host-only,
 # both layouts). Refuses nonsensical combinations before anything starts.
 # $1 principal CLI, $2 project path, $3 the principal's resolved image.
@@ -7043,12 +8326,14 @@ launch_mesh_reviewers() {
         [[ " $set " == *" ${_pair%%=*} "* ]] \
             || { print_error "--reviewer-image/--reviewer-flavor given for '${_pair%%=*}', which is not a launched reviewer"; return 1; }
     done
-    # Autoreview ALWAYS comes with the plan sentinel (user decision 2026-10-09: "autoreview comes with
-    # the Shieldstral sentinel, period"). Checked BEFORE any reviewer is started: a missing image must
-    # cost the human one clear message, not a reviewer launched and torn down again.
-    reviewer_sentinel_preflight || return $?
+    # Plan 439 R21: the Shieldstral plan sentinel is no longer part of the review flow (no preflight, no
+    # pull, no start): the two screens below take its place.
     # Build identity (A3): the session's image must carry the mesh code this host runs. Checked before
     # any reviewer starts; each reviewer's wrapper checks its own image the same way (worker path).
+    # Plan 444 R4: each supplier's screen model, checked BEFORE any container starts (the identity check
+    # below already runs one).
+    # shellcheck disable=SC2086
+    reviewer_resolve_screen_models "$project" "$principal" $set || return 1
     reviewer_image_identity_check "$image" "session ($principal)" || return $?
     # shellcheck disable=SC2086
     REVIEWER_IMAGE_OVERRIDES="${MESH_REVIEWER_IMAGES:-}" REVIEWER_FLAVOR_OVERRIDES="${MESH_REVIEWER_FLAVORS:-}" \
@@ -7058,12 +8343,14 @@ launch_mesh_reviewers() {
     # list of peers that came up: this is what the session may address with /nyia-plan-review request.
     export NYIA_MESH_REVIEWERS="${_RV_STARTED[*]}"
     print_info "💡 In the session: /nyia-plan-review request <plan-number>  asks ${NYIA_MESH_REVIEWERS// /, } to review that plan"
-    # Plan 315: the plan sentinel — with EVERY --reviewer session; there is no flag for it and no way
-    # to skip it. Started AFTER the reviewers (they must not inherit the variable
-    # below) and strict: no sentinel => no session.
-    reviewer_launch_sentinel "$project" "$principal" "${_RV_STARTED[@]}" || return $?
+    # Plan 439 R1: the SCREENS, with EVERY --reviewer session (no flag, no way to skip them): one plan
+    # screen per reviewer (that reviewer's supplier) and one review screen (this session's supplier).
+    # Started AFTER the reviewers (they must not inherit the variable below) and strict: no screens,
+    # no session.
+    REVIEWER_IMAGE_OVERRIDES="${MESH_REVIEWER_IMAGES:-}" REVIEWER_FLAVOR_OVERRIDES="${MESH_REVIEWER_FLAVORS:-}" \
+        reviewer_launch_screens "$project" "$principal" "$chosen" "$script_dir" "${_RV_STARTED[@]}" || return $?
     export NYIA_MESH_PLAN_SENTINEL=1
-    print_info "💡 Every plan sent for review is scored first by the local plan sentinel; a blocked plan never reaches a reviewer"
+    print_info "💡 Every plan sent for review is screened by the reviewer's supplier, and every review by this session's supplier, before the other side reads it. Why something was stopped or flagged: nyia mesh why"
 }
 
 # === INTELLIGENT BRANCH MANAGEMENT ===

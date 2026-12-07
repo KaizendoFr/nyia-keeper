@@ -30,6 +30,11 @@ if [[ -f "$cli_parser_dir/input-validation.sh" ]]; then
     source "$cli_parser_dir/input-validation.sh"
 fi
 
+# Plan 453: log levels. Same directory in the checkout and in the installed layout (siblings).
+if [[ -f "$cli_parser_dir/log-level.sh" ]]; then
+    source "$cli_parser_dir/log-level.sh"
+fi
+
 # === GLOBAL VARIABLES ===
 # These are set by parse_args() and used by calling scripts
 
@@ -76,12 +81,39 @@ export LIST_SKILLS="false"
 
 # Command approval mode (Plan 145)
 export NYIA_COMMAND_MODE_CLI=""
+# Plan 432: Codex's sandbox strategy (auto|bwrap|apparmor). --codex-sandbox for this launch; the launch
+# environment's NYIA_CODEX_SANDBOX is captured HERE, before the launcher sources the global assistant
+# .conf (which may assign the same name), so the resolver can tell the two tiers apart.
+export NYIA_CODEX_SANDBOX_CLI=""
+NYIA_CODEX_SANDBOX_ENV="${NYIA_CODEX_SANDBOX_ENV-${NYIA_CODEX_SANDBOX-}}"
 
 # Mount exclusions flags (simplified)
 export DISABLE_EXCLUSIONS="false"
 
 # Plan 356: --hide = hide_footprint=local for this launch (wins over config). Empty = use config.
 export NYIA_HIDE_FOOTPRINT_CLI=""
+
+# --force-old-image: start an image below the session-config contract for THIS launch. A CLI flag only:
+# deliberately NOT exported (no child, reviewer peer or later launch inherits it) and with no config key
+# (project config is container-writable, Plan 388). Read by nyia_image_session_capability.
+NYIA_FORCE_OLD_IMAGE_CLI=""
+
+# Plan 383 R10: --launch-id names this launch's audit file (session-end/<id>.status). Not exported: a
+# reviewer peer or a later launch must not reuse it. Validated here; reserved by nyia_launch_reserve.
+NYIA_LAUNCH_ID_CLI=""
+
+# Plan 436: --role <name>, the role of THIS session (wins over the project and global `role` config).
+# Not exported and reset on every parse: a reviewer peer or a later launch never inherits it. Only the
+# presence of a value is checked here: the launcher checks the name and looks the role file up where the
+# project is known, so a bad name can be answered with the role names (nyia_role_resolve).
+NYIA_ROLE_CLI=""
+
+# validate_launch_id_arg <id> — ^[A-Za-z0-9._-]{1,64}$ in the C locale (a UTF-8 collation lets
+# [A-Za-z] match accented letters).
+validate_launch_id_arg() {
+    local -x LC_ALL=C
+    [[ "${1:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+}
 
 # === FLAVOR VALIDATION ===
 # Validates flavor against lib/flavors.list
@@ -168,7 +200,7 @@ export SCRIPT_TYPE=""  # "dispatcher" or "assistant"
 get_global_arg_desc() {
     case "$1" in
         "--help,-h") echo "Show help information" ;;
-        "--verbose,-v") echo "Enable verbose output" ;;
+        "--verbose,-v") echo "Enable verbose output (log level debug)" ;;
         "--version") echo "Show installed version and exit" ;;
         "--path") echo "Work on different project directory" ;;
         *) echo "" ;;
@@ -186,6 +218,7 @@ get_assistant_arg_desc() {
         "--egress") echo "Build the egress-hardened variant (use with --build or --build-custom-image)" ;;
         "--image") echo "Select specific Docker image (tag or repo:tag)" ;;
         "--profile") echo "Use a named profile: a separate account that keeps your content (auth-only); personas get their own" ;;
+        "--role") echo "Role of this session: dev (default), devops, sysadmin, dba, general or your own role file (docs/ROLES.md)" ;;
         "--flavor") echo "Select assistant flavor/variant (e.g., node, python, rust)" ;;
         "--list-flavors") echo "List available flavors for this assistant" ;;
         "--no-cache") echo "Force Docker rebuild without cache (use with --build or --build-custom-image)" ;;
@@ -194,6 +227,7 @@ get_assistant_arg_desc() {
         "--base-branch") echo "Specify Git base branch to work from" ;;
         "--work-branch") echo "Reuse existing work branch for your work" ;;
         "--create") echo "Create work branch if it doesn't exist (use with --work-branch)" ;;
+        "--launch-id") echo "Name this launch's end-of-session audit file (docs/AUTOMATE_CONTRACT.md)" ;;
         "--build-custom-image") echo "Build custom Docker image with your overlays (power users)" ;;
         "--setup") echo "Interactive model/provider setup (OpenCode)" ;;
         "--login") echo "Authenticate using the assistant container" ;;
@@ -205,11 +239,13 @@ get_assistant_arg_desc() {
         "--set-api-key") echo "Helper to set OpenAI API key for team plan users" ;;
         "--disable-exclusions") echo "Disable mount exclusions for this session" ;;
         "--hide") echo "Keep Nyia's ignore rules out of the tracked .gitignore for this launch (hide_footprint=local)" ;;
+        "--force-old-image") echo "Start an image older than this Nyia needs, for this launch only (UNSAFE: names the missing guards)" ;;
         "--prompt,-p") echo "Explicit user prompt (deprecated flag, use interactive mode)" ;;
         "--agent") echo "Select agent persona for this session (e.g., reviewer, planner)" ;;
         "--list-agents") echo "List available agent personas for this assistant" ;;
         "--list-skills") echo "List available skills for this assistant" ;;
         "--command-mode") echo "Set command approval mode for this session (safe or full)" ;;
+        "--codex-sandbox") echo "Codex's own sandbox in safe mode: auto (default), bwrap or apparmor" ;;
         "--rag") echo "Enable RAG codebase search (requires Ollama + NYIA_RAG_MODEL in config)" ;;
         "--rag-verbose") echo "Enable verbose debug logging for RAG indexing" ;;
         *) echo "" ;;
@@ -218,7 +254,7 @@ get_assistant_arg_desc() {
 
 # Get all assistant arguments (for iteration)
 get_assistant_args() {
-    echo "--image --profile --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --agent --list-agents --list-skills --rag --rag-verbose"
+    echo "--image --profile --role --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --launch-id --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --force-old-image --agent --list-agents --list-skills --rag --rag-verbose"
 }
 
 # Get description for dispatcher arguments
@@ -231,6 +267,7 @@ get_dispatcher_arg_desc() {
         "restart") echo "Restart a plan sentinel container (other roles are refused)" ;;
         "exclusions") echo "Manage mount exclusions for security" ;;
         "workspace") echo "This project's multi-repository workspace (init, edit, status)" ;;
+        "addon") echo "Host add-ons: list, show and run team and own scripts on this machine" ;;
         "protected-config") echo "Which config files of an assistant are read-only in sessions, and where to edit them" ;;
         "mesh") echo "Cross-assistant review mesh (post, status, log)" ;;
         "profile") echo "Manage profiles: list, create (auth-only account, or --persona for its own content)" ;;
@@ -247,7 +284,7 @@ get_dispatcher_arg_desc() {
 
 # Get all dispatcher arguments (for iteration)
 get_dispatcher_args() {
-    echo "config list status ps restart exclusions workspace protected-config mesh profile plans todo git-history update rollback completions logo"
+    echo "config list status ps restart exclusions workspace addon protected-config mesh profile plans todo git-history update rollback completions logo"
 }
 
 # === HELP SYSTEM ===
@@ -409,6 +446,7 @@ Operations:
 Branch Strategy (default: work on current branch):
   -w, --work-branch <name> # Switch to specific work branch
   --create                 # Create work branch if it doesn't exist
+  --launch-id <id>         # Name this launch's audit file (session-end/<id>.status)
   --base-branch <name>     # Specify Git base branch
   Protected branches (main, master + config) trigger an interactive prompt.
   Set NYIA_AUTO_BRANCH=true in config for old timestamped branch behavior.
@@ -420,12 +458,19 @@ Agent Personas:
 Skills:
   --list-skills            # List available skills (project, shared, team, global)
 
+Session Role:
+  --role <name>            # Role of this session: dev (default), devops, sysadmin, dba, general,
+                           #   or your own role file (docs/ROLES.md). --status shows the role in use.
+                           #   For every launch of a project: nyia config project role=<name>
+
 Command Approval Mode:
   --command-mode <mode>    # Set mode: safe (default) or full
+  --codex-sandbox <s>      # Codex's sandbox in safe mode: auto (default), bwrap, apparmor
+                           # apparmor needs Nyia's AppArmor profile, loaded once with sudo
 
 Workspace Mode (Multi-Repository):
   Set up with: nyia workspace init | edit | status   (see: nyia workspace help)
-  Create .nyiakeeper/workspace.conf with: <path> <ro|rw> (one per line)
+  Create .nyiakeeper/workspace.conf with: <path> <ro|rw|rw+local> (one per line)
   RW repos: full git guards, branch sync; RO repos: read-only, no git needed
   Workspace is auto-detected; repos mounted at /workspace-repos/<name>-<hash>
   RAG disabled in workspace mode (multi-repo indexing not yet supported)
@@ -456,11 +501,11 @@ Mesh / auto-review:
                            #   Default: the reviewer's own default image; if you pass --image for the
                            #   session, the reviewer follows it (nyiakeeper/claude:X -> nyiakeeper/codex:X)
   --reviewer-strict        # Abort unless every --reviewer peer comes up (default: strict only when N=1)
-                           #   Every --reviewer session also starts the local plan sentinel
-                           #   (Shieldstral: no network, ~4 GB RAM, x86-64 with AVX2) so the session
-                           #   can gate a plan: /nyia-plan-review gate <N>. No sentinel, no session.
-                           #   Installed: ghcr.io/kaizendofr/nyiakeeper-sentinel:<your version>, pulled
-                           #   on first use (~2.3 GB). Override: NYIA_SENTINEL_IMAGE (never pulled).
+                           #   Every --reviewer session also starts two kinds of SCREEN (no project
+                           #   mount, one tool-less call of the CLI per document): each reviewer's
+                           #   supplier screens the plans sent to it, this session's supplier screens
+                           #   the reviews that come back. No screens, no session. A reason is never
+                           #   shown to an agent: nyia mesh why (host only).
   --mesh-worker            # Run headless as a cross-assistant mesh reviewer (Plan 313a)
   --mesh-max-tasks <n>     # Stop after n tasks (bounds one worker run)
   --mesh-max-minutes <n>   # Stop after n minutes (bounds one worker run; --reviewer passes it to peers)
@@ -474,6 +519,9 @@ EOF
 Configuration:
   --disable-exclusions     # Disable mount exclusions
   --hide                   # Hide Nyia's footprint: ignore rules in .git/info/exclude (this launch)
+  --force-old-image        # UNSAFE, this launch only: start an image older than this Nyia needs
+                           #   (session-config label too low). It prints the guards the image lacks,
+                           #   e.g. below 3 placeholder commits are NOT blocked. Never set by config.
   --image <tag>           # Use specific image
   --profile <name>        # Named profile: separate account (auth-only keeps your content)
   --check-requirements    # Check system requirements
@@ -490,8 +538,14 @@ EOF
 
 Global Options:
   --help, -h              # Show this help
-  --verbose, -v           # Verbose output
+  --verbose, -v           # Verbose output (log_level debug)
   --path <dir>           # Work on different project
+
+Log level (nyia config project log_level=<critical|warning|debug>; default critical):
+  -v and NYIA_DEBUG=true switch on debug output at once, including the diagnostics before the project trust
+  gate. A log_level in the project or global config applies after the trust gate; env NYIA_LOG_LEVEL beats it.
+  Errors and security notices print at every level. Example: a fallback warning appears at warning and debug,
+  an image-selection progress line only at debug, and a legacy message not yet moved to a level at all levels.
 
 Examples:
   # Basic usage:
@@ -547,7 +601,7 @@ parse_dispatcher_args() {
             exclusion)  COMMAND="exclusions";  shift; REMAINING_ARGS=("$@"); return 0 ;;   # singular aliases → canonical (334)
             plan)       COMMAND="plans";       shift; REMAINING_ARGS=("$@"); return 0 ;;
             completion) COMMAND="completions"; shift; REMAINING_ARGS=("$@"); return 0 ;;
-            config|list|status|ps|restart|clean|exclusions|workspace|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
+            config|list|status|ps|restart|clean|exclusions|workspace|addon|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
                 COMMAND="$1"
                 shift
                 REMAINING_ARGS=("$@")
@@ -625,6 +679,17 @@ parse_assistant_args() {
                     exit 1
                 fi
                 export NYIA_AUTH_PROFILE_CLI="$2"
+                shift 2
+                ;;
+            --role)
+                # Plan 436: the role of this session (one launch). The usual way is the project's own
+                # config: nyia config project role=<name>.
+                if [[ -z "${2:-}" || "$2" == -* ]]; then
+                    echo "Error: --role requires a role name" >&2
+                    echo "Usage: --role <name>   (dev, devops, sysadmin, dba, general, or your own role file)" >&2
+                    exit 1
+                fi
+                NYIA_ROLE_CLI="$2"
                 shift 2
                 ;;
             --flavor|-f)
@@ -780,6 +845,10 @@ parse_assistant_args() {
                 export NYIA_HIDE_FOOTPRINT_CLI="local"
                 shift
                 ;;
+            --force-old-image)
+                NYIA_FORCE_OLD_IMAGE_CLI="true"
+                shift
+                ;;
             --base-branch)
                 if [[ -n "$2" ]]; then
                     BASE_BRANCH="$2"
@@ -803,6 +872,14 @@ parse_assistant_args() {
             --create)
                 CREATE_BRANCH="true"
                 shift
+                ;;
+            --launch-id)
+                if ! validate_launch_id_arg "${2-}"; then
+                    echo "Error: --launch-id requires an id of 1 to 64 characters from A-Z a-z 0-9 . _ -" >&2
+                    exit 1
+                fi
+                NYIA_LAUNCH_ID_CLI="$2"
+                shift 2
                 ;;
             --build-custom-image)
                 BUILD_CUSTOM_IMAGE="true"
@@ -860,6 +937,21 @@ parse_assistant_args() {
                 export NYIA_COMMAND_MODE_CLI="$2"
                 shift 2
                 ;;
+            --codex-sandbox)
+                if [[ -z "${2:-}" || "$2" == -* ]]; then
+                    echo "Error: --codex-sandbox requires a value (auto, bwrap or apparmor)" >&2
+                    exit 1
+                fi
+                case "$2" in
+                    auto|bwrap|apparmor) ;;
+                    *)
+                        echo "Error: Invalid --codex-sandbox value. Valid values: auto, bwrap, apparmor" >&2
+                        exit 1
+                        ;;
+                esac
+                export NYIA_CODEX_SANDBOX_CLI="$2"
+                shift 2
+                ;;
             --rag)
                 export ENABLE_RAG="true"
                 shift
@@ -890,6 +982,8 @@ parse_assistant_args() {
                     echo "  --path <dir>         Work on different project directory" >&2
                     echo "  --verbose, -v        Enable verbose output" >&2
                     echo "  --command-mode <m>   Set command mode: safe (default) or full" >&2
+                    echo "  --codex-sandbox <s>  Codex's sandbox in safe mode: auto, bwrap, apparmor" >&2
+                    echo "  --role <name>        Role of this session: dev, devops, sysadmin, dba, general" >&2
                     echo "  --help, -h           Show help" >&2
                     
                     echo "" >&2
@@ -962,6 +1056,7 @@ parse_args() {
     shift
     
     SCRIPT_TYPE="$script_type"
+    local _pa_rc=0
     
     # Reset all variables to defaults
     export SHOW_HELP="false"
@@ -987,6 +1082,8 @@ parse_args() {
     export LIST_SKILLS="false"
     export DISABLE_EXCLUSIONS="false"
     export NYIA_HIDE_FOOTPRINT_CLI=""
+    NYIA_FORCE_OLD_IMAGE_CLI=""
+    NYIA_LAUNCH_ID_CLI=""
     export PROJECT_PATH=""
     _NYIA_PATH_ARG=""
     export FLAVOR=""
@@ -998,16 +1095,21 @@ parse_args() {
     
     case "$script_type" in
         "dispatcher")
-            parse_dispatcher_args "$@"
+            parse_dispatcher_args "$@" || _pa_rc=$?
             ;;
         "assistant")
-            parse_assistant_args "$@"
+            parse_assistant_args "$@" || _pa_rc=$?
             ;;
         *)
             echo "Error: Invalid script type: $script_type" >&2
             exit 1
             ;;
     esac
+    # Plan 453 Approach 2, stage A: ONCE, after the WHOLE command line was parsed by the grammar above (so a
+    # -v that is the value of an option, or that follows a prompt, never counts, and a trailing -v beats an
+    # invalid NYIA_LOG_LEVEL with no premature warning). Config tiers are stage B, after the trust gate.
+    nyia_log_stage_a
+    return "$_pa_rc"   # the parser's own status (a bad flag value returns 1): stage A never masks it
 }
 
 # === VALIDATION ===
@@ -1170,37 +1272,36 @@ show_help() {
 }
 
 print_verbose() {
-    if [[ "$VERBOSE" == "true" ]]; then
-        echo "🔧 $*" >&2
-    fi
+    nyia_log_debug "🔧 $*"
 }
 
 # === DEBUGGING ===
 debug_args() {
-    if [[ "$VERBOSE" == "true" ]]; then
-        echo "=== CLI Parser Debug ===" >&2
-        echo "SCRIPT_TYPE: $SCRIPT_TYPE" >&2
-        echo "SHOW_HELP: $SHOW_HELP" >&2
-        echo "SHOW_STATUS: $SHOW_STATUS" >&2
-        echo "BUILD_IMAGE: $BUILD_IMAGE" >&2
-        echo "DEV_MODE: $DEV_MODE" >&2
-        echo "NO_CACHE: $NO_CACHE" >&2
-        echo "LOGIN_ONLY: $LOGIN_ONLY" >&2
-        echo "DOCKER_IMAGE: $DOCKER_IMAGE" >&2
-        echo "LIST_IMAGES: $LIST_IMAGES" >&2
-        echo "PROJECT_PATH: $PROJECT_PATH" >&2
-        echo "COMMAND: $COMMAND" >&2
-        echo "ASSISTANT_NAME: $ASSISTANT_NAME" >&2
-        echo "USER_PROMPT: $USER_PROMPT" >&2
-        echo "NYIA_AGENT: $NYIA_AGENT" >&2
-        echo "LIST_AGENTS: $LIST_AGENTS" >&2
-        echo "LIST_SKILLS: $LIST_SKILLS" >&2
-        echo "NYIA_COMMAND_MODE_CLI: $NYIA_COMMAND_MODE_CLI" >&2
-        echo "ENABLE_RAG: $ENABLE_RAG" >&2
-        echo "NYIA_RAG_MODEL: ${NYIA_RAG_MODEL:-<from config>}" >&2
-        echo "REMAINING_ARGS: ${REMAINING_ARGS[*]}" >&2
-        echo "======================" >&2
-    fi
+    # Print-only gate: below debug nothing is built, so an unset variable below cannot matter (set -u safe).
+    [[ "$(_nyia_log_rank)" -ge 2 ]] || return 0
+    nyia_log_debug "=== CLI Parser Debug ==="
+    nyia_log_debug "SCRIPT_TYPE: $SCRIPT_TYPE"
+    nyia_log_debug "SHOW_HELP: $SHOW_HELP"
+    nyia_log_debug "SHOW_STATUS: $SHOW_STATUS"
+    nyia_log_debug "BUILD_IMAGE: $BUILD_IMAGE"
+    nyia_log_debug "DEV_MODE: $DEV_MODE"
+    nyia_log_debug "NO_CACHE: $NO_CACHE"
+    nyia_log_debug "LOGIN_ONLY: $LOGIN_ONLY"
+    nyia_log_debug "DOCKER_IMAGE: $DOCKER_IMAGE"
+    nyia_log_debug "LIST_IMAGES: $LIST_IMAGES"
+    nyia_log_debug "PROJECT_PATH: $PROJECT_PATH"
+    nyia_log_debug "COMMAND: $COMMAND"
+    nyia_log_debug "ASSISTANT_NAME: $ASSISTANT_NAME"
+    nyia_log_debug "USER_PROMPT: $USER_PROMPT"
+    nyia_log_debug "NYIA_AGENT: $NYIA_AGENT"
+    nyia_log_debug "LIST_AGENTS: $LIST_AGENTS"
+    nyia_log_debug "LIST_SKILLS: $LIST_SKILLS"
+    nyia_log_debug "NYIA_COMMAND_MODE_CLI: $NYIA_COMMAND_MODE_CLI"
+    nyia_log_debug "NYIA_CODEX_SANDBOX_CLI: $NYIA_CODEX_SANDBOX_CLI"
+    nyia_log_debug "ENABLE_RAG: $ENABLE_RAG"
+    nyia_log_debug "NYIA_RAG_MODEL: ${NYIA_RAG_MODEL:-<from config>}"
+    nyia_log_debug "REMAINING_ARGS: ${REMAINING_ARGS[*]}"
+    nyia_log_debug "======================"
 }
 
 # === MAIN ENTRY POINT ===

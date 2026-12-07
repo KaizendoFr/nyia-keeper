@@ -78,7 +78,10 @@ In **auth-only** mode the user content is *not* the profile's own dir — it is 
 
 **Always on, in every profile and every mode** — profiles can never switch these off:
 
-- Nyia Keeper's protected system prompt and base prompt sections.
+- Nyia Keeper's protected system prompt sections (system constraints, output style, the Nyia core)
+  and the session's role. The old "base prompt" is now the Nyia core plus one role. A persona does not
+  choose the role: it comes from `--role` or the `role` config key, and it is `dev` by default (see
+  [Roles](ROLES.md)).
 - The assistant's built-in (base) skills — including the developer-workflow ones. A
   persona *adds* content; it cannot remove the base skills.
 - Team-shared content (skills, agents, prompts from your team directory).

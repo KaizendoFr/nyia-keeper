@@ -7,6 +7,9 @@
 
 set -e
 
+# Plan 453 R19: an inherited level never counts (the effective level is launcher-local, never exported).
+unset NYIA_LOG_LEVEL_EFFECTIVE
+
 # Source centralized CLI parser and common functions
 script_dir="$(dirname "$(realpath "$0")")"
 source "$script_dir/../lib/cli-parser.sh"
@@ -203,6 +206,10 @@ main() {
     if declare -f nyia_member_refuse_direct >/dev/null 2>&1; then
         nyia_member_refuse_direct "$PROJECT_PATH" || exit 1
     fi
+    # Plan 452 R6: an rw+local member whose last workspace session did not finish its end check.
+    if declare -f nyia_ws_rwl_pending_check >/dev/null 2>&1; then
+        nyia_ws_rwl_pending_check "$PROJECT_PATH" || exit 1
+    fi
 
     # Workspace init and edit moved to `nyia workspace` (Plan 407); the parser refuses the old flags.
 
@@ -280,9 +287,7 @@ main() {
                 # Plan 409: the silenced scan may have moved a planted creds/env entry aside; say so once.
                 declare -F nyia_stub_flush_notices >/dev/null 2>&1 && nyia_stub_flush_notices
 
-                if [[ "$VERBOSE" == "true" ]]; then
-                    print_info "Auto-initialized exclusions system: .nyiakeeper/exclusions.conf"
-                fi
+                nyia_log_debug "$(_nyia_fmt_info "Auto-initialized exclusions system: .nyiakeeper/exclusions.conf")"
             else
                 print_error "Failed to load exclusions library: $exclusions_lib"
                 exit 1
@@ -390,6 +395,11 @@ main() {
         exit $?
     fi
     
+    # Plan 436: the role of this session, resolved once and before anything touches Docker. A bad --role
+    # stops here (exit 1, with the role names this project can use); an unapproved project role file is
+    # asked about now. The verified copy is kept until the prompt is composed (run_assistant).
+    nyia_role_launch_prepare "$PROJECT_PATH" || exit 1
+
     # Run requirements check before execution (unless skipped)
     if [[ "$SKIP_CHECKS" != "true" ]]; then
         if ! check_requirements_fast "$PROJECT_PATH" "$WORKSPACE_MODE"; then
@@ -420,6 +430,13 @@ main() {
     # Plan 337: the HOST regenerates the plan inventory (todo.md) before the session — `nyia` never runs inside
     # the container, so skills only read it. Best-effort, one hint line at most, never blocks the launch.
     type refresh_todo_inventory_quiet &>/dev/null && { refresh_todo_inventory_quiet "$PROJECT_PATH" --hint || true; }
+
+    # Plan 383 R10: reserve this launch's audit file (session-end/<id>.status) just before the container,
+    # after every pre-launch exit, so a build or a refused launch leaves no state=running file. A taken or
+    # unwritable caller-given --launch-id refuses the launch. A reviewer peer is part of its principal's launch.
+    if [[ "${MESH_WORKER:-false}" != "true" ]]; then
+        nyia_launch_reserve "$PROJECT_PATH" ${WORKSPACE_REPOS[@]+"${WORKSPACE_REPOS[@]}"} || exit 1
+    fi
 
     # Execute assistant using abstracted functions
     # Note: DEV_MODE removed as dead code (--dev requires --build, never reaches RUN)
@@ -507,6 +524,12 @@ show_assistant_status() {
         echo "    Create at: .nyiakeeper/$assistant_name/overlay/Dockerfile"
     fi
     
+    # Plan 436 R16: the role a launch from here would use, and where its file comes from. Read-only:
+    # nothing is asked, recorded or revoked.
+    echo ""
+    echo "=== Session Role ==="
+    nyia_role_status_lines "$PROJECT_PATH"
+
     # Show prompt customization status
     echo ""
     echo "=== Prompt Customization ==="

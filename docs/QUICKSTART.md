@@ -106,7 +106,8 @@ prefixed **`nyia-`** — type `/nyia-` to list them. Any other slash command is 
 | **nyia-plan-autoreview** | `/nyia-plan-autoreview` | Review rounds with an attached reviewer and no human until the plan is ready to implement (needs `--reviewer`) |
 | **nyia-implement-plan** | `/nyia-implement-plan` | Execute one plan with pre-flight checks, per-step verification, regression detection |
 | **nyia-run-plans** | `/nyia-run-plans` | Execute several Ready plans in safe parallel batches |
-| **nyia-code-review** | `/nyia-code-review` | Pragmatic, security-first review of the code written for a plan |
+| **nyia-code-review** | `/nyia-code-review` | Pragmatic, security-first review of the code written for a plan: your self-check plus a reviewer on another model or persona |
+| **nyia-flow** | `/nyia-flow` | One command from a Draft plan to reviewed code: autoreview, implement, two-agent code review and fix loop, or a clear stop (needs `--reviewer`; never pushes) |
 | **nyia-plan-status** | `/nyia-plan-status` | "Where are we?" — a filterable table of plans by status / roadmap label |
 | **nyia-show-decisions** | `/nyia-show-decisions` | The decision trail of a plan — what was decided, by whom, why |
 | **nyia-share** | `/nyia-share` | Promote / demote plans between private and team-shared |

@@ -9,7 +9,7 @@
 #
 # Sourced by scripts/runtime-install.sh (the dist setup.sh). Unit-tested in tests/bats/test_setup_skill_seeding.bats.
 
-NYIA_SEED_ASSISTANTS="claude codex opencode vibe"
+NYIA_SEED_ASSISTANTS="claude codex opencode opencodev2 vibe"
 
 # _seed_same_tree <a> <b> — 0 iff both dirs have identical content (the marker file is ignored).
 _seed_same_tree() {

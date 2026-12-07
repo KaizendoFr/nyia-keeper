@@ -46,7 +46,13 @@ _NYIA_MESH_PROVENANCE_SH_LOADED=1
 # so the human document silently held nothing after the gap while printing "each round signed".
 # One `rm` by any peer, and no failure anywhere.
 #
-# A gap is therefore a HARD failure, not a stopping condition — as are a stray file, a `.mac` with no
+# Plan 439 (R15, R24): a GAP is no longer a failure. Round numbers are now CLAIMED before the review
+# screen judges the review, so a review that is blocked, fails or is abandoned keeps its number and
+# leaves a gap for good. The sequential walk's bug stays fixed: every round that exists is listed (never
+# a silent truncation), and each absent number is NAMED on stderr (and as an ABSENT row by `nyia mesh
+# verify`). What made a gap an attack is gone with R23: no reviewer can write or delete in the project;
+# only the session's own publisher writes rounds/, and it never replaces one.
+# Still a HARD failure: a stray file, a `.mac` with no
 # `.md` beside it (the two renames are not atomic, so this is also what a crash mid-publish leaves),
 # and a round number past the ceiling (the writer caps at MESH_ROUND_CEILING; a verifier that walks
 # further just does the attacker's work — 150 planted files cost ~780ms of spawns before this).
@@ -77,10 +83,10 @@ _mesh_enumerate_rounds() {   # <rounds-dir>
     done
     for (( i=1; i<=max; i++ )); do
         [[ -n "${seen[$i]:-}" ]] \
-            || { _mesh_err "mesh rounds: round $i is MISSING while round $max exists - the set has a gap, refusing"; bad=1; }
+            || _mesh_err "mesh rounds: round $i is absent (a review that was blocked, failed or abandoned keeps its number; or a deleted round)"
     done
     (( bad == 0 )) || return 1
-    for (( i=1; i<=max; i++ )); do printf '%s %s\n' "$i" "$rounds/round-${i}.md"; done
+    for (( i=1; i<=max; i++ )); do [[ -n "${seen[$i]:-}" ]] && printf '%s %s\n' "$i" "$rounds/round-${i}.md"; done
     return 0
 }
 
@@ -123,6 +129,41 @@ mesh_verified_rounds() {   # <reviews-dir>
     return 0
 }
 
+# Plan 441 R9: what happened to a CLAIMED round number that has no round in the project. The claim
+# round-claims/<plan dir>/<n> holds the task id that took the number (a reviewer writes it; no session
+# mounts round-claims/); the review screen's record verdicts-review/<task>.json is written by that screen
+# only. The record must name this plan directory and this round, so a claim pointing at another round's
+# cleared task proves nothing. Prints BLOCKED, ABANDONED or DELETED, then a tab, then the task id.
+_mesh_verify_claim_word() {   # <spool root> <plan dir> <n>
+    local root="$1" pd="$2" n="$3" f tid="" rec line
+    f="$root/round-claims/$pd/$n"
+    if [[ -f "$f" && ! -L "$f" && ! -p "$f" ]]; then
+        IFS= read -r tid < <(timeout 2 head -c 256 -- "$f" 2>/dev/null) || true
+    fi
+    [[ "$tid" =~ $MESH_ID_RE ]] || { printf 'ABANDONED\t-'; return 0; }
+    rec="$root/verdicts-review/$tid.json"
+    line=""
+    if [[ -f "$rec" && ! -L "$rec" && ! -p "$rec" ]]; then
+        line=$(timeout 2 head -c 4096 -- "$rec" 2>/dev/null | jq -r --arg id "$tid" --arg pd "$pd" --argjson n "$((10#$n))" \
+            'select(type=="object" and .id==$id and .plan_dir==$pd and .round==$n) | "\(.state) \(.verdict)"' 2>/dev/null)
+    fi
+    case "$line" in
+        "blocked block") printf 'BLOCKED\t%s' "$tid" ;;
+        "cleared allow"|"cleared suspicious"|"cleared unscreened") printf 'DELETED\t%s' "$tid" ;;
+        *) printf 'ABANDONED\t%s' "$tid" ;;
+    esac
+}
+
+# The spool of the project behind <base> (host only: the spool library is not in any image), or nothing.
+_mesh_verify_spool_root() {   # <base>
+    local project root
+    project="${1%/}"; project="${project%/.nyiakeeper}"
+    declare -f reviewer_spool_root >/dev/null 2>&1 || _mesh_load_spool_module >/dev/null 2>&1 || return 1
+    root=$(reviewer_spool_root "$project" 2>/dev/null) || return 1
+    [[ -d "$root" && ! -L "$root" ]] || return 1
+    printf '%s' "$root"
+}
+
 # `nyia mesh verify [<plan-selector>]` — let the HUMAN check what a reviewer actually signed.
 #
 # Without this the signatures were unfalsifiable in practice: only the container that produced a MAC
@@ -143,9 +184,47 @@ mesh_cmd_verify() {   # <base> <plan-selector|"">
         reviews="$base/$MESH_PAYLOAD_SUBDIR"
     fi
     rounds="$reviews/rounds"
-    if [[ ! -d "$rounds" ]]; then
+    # Plan 441 R9: the claims of this plan in the spool (per-plan layout; host only). The highest claimed
+    # number comes from them, so a deleted LAST round is seen too.
+    local claims_dir="" pd="" _vroot="" _c _cb _maxclaim=0 deleted=0 absent=0 _vword _vtid _vdetail
+    if [[ "$(basename "$ref")" == "plan.md" ]]; then
+        pd="$(basename "$(dirname "$ref")")"
+        if [[ "$pd" =~ $MESH_PLAN_DIR_RE && "$pd" != *..* ]] && _vroot=$(_mesh_verify_spool_root "$base"); then
+            claims_dir="$_vroot/round-claims/$pd"
+            [[ -d "$claims_dir" && ! -L "$claims_dir" ]] || claims_dir=""
+        fi
+    fi
+    if [[ -n "$claims_dir" ]]; then
+        for _c in "$claims_dir"/*; do
+            _cb="${_c##*/}"
+            if [[ "$_cb" =~ ^[0-9]{1,3}$ ]] && (( 10#$_cb > _maxclaim )); then _maxclaim=$((10#$_cb)); fi
+        done
+        (( _maxclaim > 0 )) || claims_dir=""
+    fi
+    if [[ ! -d "$rounds" && -z "$claims_dir" ]]; then
         printf 'no signed rounds for %s (nothing to verify)\n' "$sel"; return 0
     fi
+    # One row for a number with no round in the project.
+    _mesh_verify_gap() {   # <n>
+        if [[ -z "$claims_dir" ]]; then
+            absent=$((absent + 1))
+            printf '%-10s %-9s %s\n' "round-$1" "ABSENT" "no round with this number (a blocked, failed or abandoned review keeps its number)"
+            return 0
+        fi
+        if [[ ! -e "$claims_dir/$1" && ! -L "$claims_dir/$1" ]]; then
+            absent=$((absent + 1))
+            printf '%-10s %-9s %s\n' "round-$1" "ABSENT" "no round and no claim with this number in the spool"
+            return 0
+        fi
+        IFS=$'\t' read -r _vword _vtid < <(_mesh_verify_claim_word "$_vroot" "$pd" "$1")
+        case "$_vword" in
+            BLOCKED) _vdetail="the review screen blocked this review (task $_vtid); the number stays used" ;;
+            DELETED) _vdetail="the review screen CLEARED this review (task $_vtid), but its round file is not in the project: deleted, or never published"
+                     deleted=$((deleted + 1)) ;;
+            *)       _vword=ABANDONED; _vdetail="claimed (task ${_vtid:--}), but the review screen has no verdict for this round: it failed or was abandoned" ;;
+        esac
+        printf '%-10s %-9s %s\n' "round-$1" "$_vword" "$_vdetail"
+    }
 
     # Try every key this host recorded, newest run first: the artifact names the reviewer, but not
     # which run produced it, and a plan may have been reviewed across several runs.
@@ -155,14 +234,20 @@ mesh_cmd_verify() {   # <base> <plan-selector|"">
     # with three semantics (a glob here, sequential walks there), so after a deleted round the HUMAN
     # saw rounds 2-3 as OK while the orchestrator's verified set was EMPTY — the two disagreeing about
     # what exists is exactly what R1-V1 cl.5 / R7 cl.a forbid.
-    local _vlisting _vn
-    if ! _vlisting=$(_mesh_enumerate_rounds "$rounds"); then
-        printf '%-10s %-9s %s\n' "-" "BROKEN" "the round set is structurally broken (gap, stray file, or orphaned .mac)"
+    local _vlisting="" _vn
+    if [[ -d "$rounds" ]] && ! _vlisting=$(_mesh_enumerate_rounds "$rounds"); then
+        printf '%-10s %-9s %s\n' "-" "BROKEN" "the round set is structurally broken (stray file, orphaned .mac, or a number past the ceiling)"
         printf '\nRefusing to report per-round results for a set that is not complete.\n'
         return 1
     fi
+    local _vprev=0 _vgap
     while read -r _vn r; do
         [[ -n "$r" && -f "$r" ]] || continue
+        # Plan 439: a number between two rounds that has no round is shown, never skipped silently.
+        for (( _vgap=_vprev+1; _vgap<_vn; _vgap++ )); do
+            _mesh_verify_gap "$_vgap"
+        done
+        _vprev=$_vn
         total=$((total + 1))
         local verified="" macf="${r}.mac" round_stale=""
         if [[ ! -f "$macf" ]]; then
@@ -194,13 +279,25 @@ mesh_cmd_verify() {   # <base> <plan-selector|"">
             bad=$((bad + 1))
         fi
     done <<< "$_vlisting"
+    # numbers past the last round that only the claims know of (a deleted LAST round)
+    for (( _vgap=_vprev+1; _vgap<=_maxclaim; _vgap++ )); do
+        _mesh_verify_gap "$_vgap"
+    done
     printf '\n%s round(s): %s verified, %s failed, %s unsigned\n' "$total" "$ok" "$bad" "$unver"
+    if (( absent > 0 )) && [[ -z "$claims_dir" ]]; then
+        printf 'There is no claim data in the spool for this plan (older rounds, or reviews from another machine):\nan ABSENT number cannot be told blocked, abandoned or deleted.\n'
+    fi
+    if (( deleted > 0 )); then
+        printf '%s round(s) DELETED: the review screen cleared them, but their files are not in the project.\n' "$deleted"
+        printf 'A cleared review was removed from the project (or never published): verify fails.\n'
+    fi
     (( stale == 0 )) || printf '%s verified round(s) are STALE: authentic, but written about an earlier version of the plan.\nThe plan as it is now has NOT been reviewed by them.\n' "$stale"
     if (( bad > 0 )); then
         printf 'A FAILED round means the bytes on disk are not the bytes that were signed, OR the key\n'
         printf 'that signed it is not on this host (keys live only for the session that created them).\n'
         return 1
     fi
+    (( deleted == 0 )) || return 1
     (( unver == 0 )) || printf 'Unsigned rounds carry no provenance — do not read them as attributed.\n'
     return 0
 }

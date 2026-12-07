@@ -6,6 +6,9 @@ set -e
 
 script_dir="$(dirname "$(realpath "$0")")"
 
+# Plan 453 R19: an inherited level never counts (the effective level is launcher-local, never exported).
+unset NYIA_LOG_LEVEL_EFFECTIVE
+
 # Source common functions
 source "$script_dir/common-functions.sh" 2>/dev/null || {
     echo "Error: Could not load common functions library"
@@ -121,6 +124,7 @@ show_config_list() {
     fi
     
     echo ""
+    declare -f nyia_config_list_log_level >/dev/null 2>&1 && nyia_config_list_log_level
     echo "Platform Information:"
     echo "  OS: $(uname -s)"
     echo "  Platform detected: $(uname -s)"
@@ -277,8 +281,8 @@ done
 if [[ -n "$PROJECT_PATH" ]]; then
     # These commands honor --path (each resolves ${PROJECT_PATH:-$(pwd)}); same list as bin/nyia.
     case "${1:-help}" in
-        exclusions|exclusion|plans|plan|todo|git-history|git-shallow|mesh|workspace) ;;
-        *) print_warning "--path option ignored for '${1:-help}' command (used by: exclusions, plans, todo, git-history, mesh, workspace)" ;;
+        exclusions|exclusion|plans|plan|todo|git-history|git-shallow|mesh|workspace|addon) ;;
+        *) print_warning "--path option ignored for '${1:-help}' command (used by: exclusions, plans, todo, git-history, mesh, workspace, addon)" ;;
     esac
 fi
 # <<< global --path (Plan 407)
@@ -300,6 +304,8 @@ case "${1:-help}" in
             [[ -f "$_vf" ]] && { _ver="$(tr -d '[:space:]' < "$_vf" 2>/dev/null)"; [[ -n "$_ver" ]] && break; }
         done
         echo "Nyia Keeper version: ${_ver:-unknown}"
+        # Plan 383 R3: the outside-driver contract version (docs/AUTOMATE_CONTRACT.md); the only discovery path.
+        echo "automate-contract: 0"
         exit 0
         ;;
     config)
@@ -478,6 +484,16 @@ case "${1:-help}" in
         handle_workspace_command "$@"
         exit $?
         ;;
+    addon)
+        # Host add-ons (Plan 458): list, show, run. Handler lives in the shipped lib, shared with bin/nyia.
+        shift
+        script_dir_real="$(dirname "$(realpath "$0")")"
+        _adc_lib="$script_dir_real/../lib/addon-commands.sh"
+        [[ -f "$_adc_lib" ]] || _adc_lib="$script_dir_real/../lib/nyiakeeper/addon-commands.sh"
+        if [[ -f "$_adc_lib" ]]; then source "$_adc_lib"; else echo "Error: addon-commands library not found" >&2; exit 1; fi
+        handle_addon_command "$@"
+        exit $?
+        ;;
     protected-config)
         # Plan 389: which config paths of an assistant are read-only in sessions, and their host copy.
         shift
@@ -505,9 +521,10 @@ case "${1:-help}" in
             post)   mesh_cmd_post_retired ;;
             status) mesh_cmd_spool_status "$_mesh_project" ;;
             log)    mesh_cmd_spool_log "$_mesh_project" "${1:-}" ;;
+            why)    mesh_cmd_why "$_mesh_project" "$@" ;;
             verify) mesh_cmd_verify "$_mesh_base" "${1:-}" ;;
             gate)        mesh_cmd_gate "$_mesh_base" "$_mesh_project" "${1:-}" ;;
-            gate-verify) mesh_cmd_gate_verify "$_mesh_base" "$_mesh_project" "${1:-}" ;;
+            gate-verify) mesh_cmd_gate_verify "$_mesh_base" "$_mesh_project" "$@" ;;
             help|--help|-h) mesh_help ;;
             *) echo "Error: unknown mesh command: $_mesh_sub" >&2; mesh_help; exit 1 ;;
         esac

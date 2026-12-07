@@ -112,6 +112,41 @@ If the persona you select from `~/.vibe/agents/` has `[prompt]` and no `instruct
 
 ---
 
+## Models of the shipped personas and subagents (Plan 454)
+
+The goal is cost: work that needs no heavy reasoning runs on a cheaper model. Every shipped Claude persona file has a
+`model:` line. The line is only a default: a skill or a call that names a model overrides it.
+
+| Persona | `model:` | Floor ("Allowed models") |
+|---|---|---|
+| Security Reviewer | `fable` | fable, then opus |
+| Architect Reviewer | `opus` | opus or fable, never sonnet |
+| Test QA Reviewer | `sonnet` | sonnet, then opus |
+| Code Reviewer, The Scout, The Source Reader, The Prioritizer, The Verifier | `sonnet` | none |
+| CEO Strategy, CTO Engineering, CPO Product, Customer Success, Finance Accounting, Legal Compliance, Operations, People Ops HR, VP Marketing Growth, VP Sales | `sonnet` | none |
+| The Explainer | `haiku` | none |
+
+Rules: `haiku` for lookups, rendering and formatting; `sonnet` for reading, gathering, tests, self-check, plan
+implementation and most reviews; `opus` or `fable` only for security, architecture and final arbitration. A floor
+always wins over the tier rule, and a reviewer never runs on the session's own model. The block "Subagent models" in
+the system prompt tells the assistant the same, and a test fails when a security, architecture or tests persona
+lists a lower model. Nyia does not intercept spawn calls: the floors are rules in files plus that test.
+Leave `CLAUDE_CODE_SUBAGENT_MODEL` unset: whether it overrides a model named in a call is NOT verified, and it could
+defeat a floor.
+
+Per assistant (what is verified):
+
+| Assistant | Persona `model:` field | Subagent model per call | Source |
+|---|---|---|---|
+| Claude | yes, set in every shipped file | `model` of the Agent tool: `haiku`, `sonnet`, `opus`, `fable` | files and skills observed; the env var not run |
+| Codex | none (the personas are text in the system prompt) | `spawn_agent` `model`, when offered (not run) | `-m, --model` seen in codex 0.171.0 `--help`; `spawn_agent` UNVERIFIED |
+| OpenCode | the field exists: opencode 1.19.6 reads `model: provider/model` from an agent file (probe, `opencode debug agent`). Shipped files carry none: the id is provider-specific and would break a user on another provider | none: `task` has no model choice | field VERIFIED (parse); effect not run |
+| Vibe | the shipped toml files carry none; UNVERIFIED | no subagent tool | UNVERIFIED |
+
+The OpenCode copies carry no model line by decision (a provider-specific id); the Vibe field is not verified, so its copies carry none either. Claude is the only assistant where the persona files steer the cost.
+
+---
+
 ## Container Boundary
 
 Nyia runs on the host; assistants run inside Docker containers. The agent selection mechanism works as follows:

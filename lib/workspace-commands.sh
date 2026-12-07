@@ -53,6 +53,10 @@ Usage:
 Options:
   --path <dir>   The project (default: the current directory)
 
+Repository lines: <path> <ro|rw|rw+local>
+  rw+local   (consolidated=true only) an rw member you also open alone as a
+             local project: no marker, its own exclusions.conf also hides here
+
 Examples:
   nyia workspace init
   nyia workspace edit
@@ -101,7 +105,7 @@ _ws_cmd_status() {
     echo "repositories:"
     for (( i = 0; i < ${#_WS_P_REPOS[@]}; i++ )); do
         nyia_escape_text "${_WS_P_REPOS[i]}"
-        echo "  ${_WS_P_MODES[i]} $REPLY"
+        echo "  $(_nyia_ws_mode_label "$i") $REPLY"
     done
     echo "consolidated: $_WS_P_CONSOLIDATED"
     rc=0; _nyia_ws_approval_status "$project" "$_WS_R_DIGEST" || rc=$?

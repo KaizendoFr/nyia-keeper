@@ -18,6 +18,11 @@ declare -f nyia_safe_read_project_conf >/dev/null 2>&1 \
 # fail closed to the fixed marker (never the raw text).
 declare -f nyia_show_config_text >/dev/null 2>&1 \
     || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
+# Plan 453: log levels (validate_log_level, nyia_log_critical, _nyia_log_env_level). Same directory in the
+# checkout and in the installed layout. Missing -> the invalid-value warning still prints (raw stderr).
+declare -f validate_log_level >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/log-level.sh" 2>/dev/null || true
+declare -f nyia_log_critical >/dev/null 2>&1 || nyia_log_critical() { printf '%s\n' "${1-}" >&2; }
 # Plan 388: a widening value from a project file needs the host's approval (lib/project-trust.sh). The
 # arrays are declared here too: parse_config_file indexes _NYIA_PT_TEXT by a path, which an undeclared
 # (indexed) array would evaluate as arithmetic.
@@ -30,6 +35,7 @@ declare -f _project_value_allowed >/dev/null 2>&1 || _project_value_allowed() {
         NYIA_COMMAND_MODE) [[ "$2" != full ]] ;;
         NYIA_NETWORK_EGRESS_POLICY) [[ "$2" == restrict-local ]] ;;
         NYIA_GIT_HISTORY_CUTOFF) return 1 ;;
+        NYIA_ADDONS_ENABLED) [[ "$2" != true ]] ;;
         *) return 0 ;;
     esac
 }
@@ -55,8 +61,15 @@ readonly NYIA_USER_CONFIG_KEYS=(
     "NYIA_AUTH_PROFILE"
     "NYIA_HIDE_FOOTPRINT"
     "NYIA_OUTPUT_EMOJI"
+    "NYIA_ADDONS_ENABLED"
+    "NYIA_LOG_LEVEL"
     "NYIA_LANGUAGE"
     "NYIA_DOCS_LANGUAGE"
+    "NYIA_AUTOREVIEW_MAX_ROUNDS"
+    "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER"
+    "NYIA_CODEX_SANDBOX"
+    "NYIA_ROLE"
+    "NYIA_SCREEN_MODEL"
 )
 
 # === VALID VALUES ===
@@ -81,10 +94,22 @@ readonly NYIA_DEFAULT_AUTH_PROFILE="default"
 # Plan 394: Unicode emojis in chat replies. ASCII emoticons are always allowed.
 readonly NYIA_VALID_OUTPUT_EMOJIS=("off" "on")
 readonly NYIA_DEFAULT_OUTPUT_EMOJI="off"
+readonly NYIA_DEFAULT_ADDONS_ENABLED="false"   # Plan 458 R15: add-ons are off until enabled
+# Plan 453: how much the host launcher prints. critical < warning < debug, each includes the ones before it.
+readonly NYIA_VALID_LOG_LEVELS=("critical" "warning" "debug")
+readonly NYIA_DEFAULT_LOG_LEVEL="critical"
 # Plan 406: reply language and the language of Nyia's own project files. docs_language has no default:
 # unset, it follows the effective language. The value only SELECTS a row of this closed table; the prompt
 # gets the row's fixed English name, never the value (project config is untrusted, Plan 394 R6).
 readonly NYIA_DEFAULT_LANGUAGE="en"
+# Plan 398: autoreview's regular rounds (2..8) and the round after which a second opinion runs (0 = off, or
+# 2..8; unset = the last regular round). A preference, not a security control: 8 is a sanity bound.
+readonly NYIA_DEFAULT_AUTOREVIEW_MAX_ROUNDS="3"
+# Plan 436: the role of a session (the one role slot of the composed prompt). The value only NAMES a role
+# file; the launcher looks it up (project, global, built-in) and checks the file itself. NEUTRAL in the
+# Plan 388 model: a project may set it with no record, because a project role FILE needs its own approval
+# (lib/project-trust.sh nyia_pt_gate_role) and the built-in and global files are the host's.
+readonly NYIA_DEFAULT_ROLE="dev"
 readonly NYIA_LANGUAGE_TABLE=(
     "en|English" "fr|French" "de|German" "es|Spanish" "it|Italian" "pt|Portuguese"
     "pt-BR|Brazilian Portuguese" "nl|Dutch" "pl|Polish" "sv|Swedish" "da|Danish" "nb|Norwegian"
@@ -149,8 +174,15 @@ _map_config_key_name() {
         auth_profile) echo "NYIA_AUTH_PROFILE" ;;
         hide_footprint) echo "NYIA_HIDE_FOOTPRINT" ;;
         output_emoji) echo "NYIA_OUTPUT_EMOJI" ;;
+        addons_enabled) echo "NYIA_ADDONS_ENABLED" ;;
+        log_level) echo "NYIA_LOG_LEVEL" ;;
         language) echo "NYIA_LANGUAGE" ;;
         docs_language) echo "NYIA_DOCS_LANGUAGE" ;;
+        autoreview_max_rounds) echo "NYIA_AUTOREVIEW_MAX_ROUNDS" ;;
+        autoreview_second_opinion_after) echo "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER" ;;
+        codex_sandbox) echo "NYIA_CODEX_SANDBOX" ;;
+        role) echo "NYIA_ROLE" ;;
+        screen_model) echo "NYIA_SCREEN_MODEL" ;;
         NYIA_COMMAND_MODE)  echo "NYIA_COMMAND_MODE" ;;
         NYIA_RAG_MODEL)     echo "NYIA_RAG_MODEL" ;;
         NYIA_TEAM_DIR)      echo "NYIA_TEAM_DIR" ;;
@@ -163,8 +195,15 @@ _map_config_key_name() {
         NYIA_AUTH_PROFILE) echo "NYIA_AUTH_PROFILE" ;;
         NYIA_HIDE_FOOTPRINT) echo "NYIA_HIDE_FOOTPRINT" ;;
         NYIA_OUTPUT_EMOJI) echo "NYIA_OUTPUT_EMOJI" ;;
+        NYIA_ADDONS_ENABLED) echo "NYIA_ADDONS_ENABLED" ;;
+        NYIA_LOG_LEVEL) echo "NYIA_LOG_LEVEL" ;;
         NYIA_LANGUAGE) echo "NYIA_LANGUAGE" ;;
         NYIA_DOCS_LANGUAGE) echo "NYIA_DOCS_LANGUAGE" ;;
+        NYIA_AUTOREVIEW_MAX_ROUNDS) echo "NYIA_AUTOREVIEW_MAX_ROUNDS" ;;
+        NYIA_AUTOREVIEW_SECOND_OPINION_AFTER) echo "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER" ;;
+        NYIA_CODEX_SANDBOX) echo "NYIA_CODEX_SANDBOX" ;;
+        NYIA_ROLE) echo "NYIA_ROLE" ;;
+        NYIA_SCREEN_MODEL) echo "NYIA_SCREEN_MODEL" ;;
         *)             echo "" ;;
     esac
 }
@@ -286,6 +325,15 @@ validate_config_value() {
                     ;;
             esac
             ;;
+        NYIA_ADDONS_ENABLED)
+            case "$value" in
+                true|false) ;;
+                *)
+                    echo "Error: Invalid addons_enabled value '$(nyia_show_config_text "$value")'. Valid values: true, false" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
         NYIA_OUTPUT_EMOJI)
             case "$value" in
                 off|on) ;;
@@ -295,11 +343,54 @@ validate_config_value() {
                     ;;
             esac
             ;;
+        NYIA_LOG_LEVEL)
+            # Plan 453 R5/R18: the writer REFUSES a bad value (a typo is caught at write time). Fixed text:
+            # the rejected value is never echoed.
+            if ! validate_log_level "$value"; then
+                echo "Error: Invalid log_level value. Valid values: critical, warning, debug" >&2
+                return 1
+            fi
+            ;;
         NYIA_LANGUAGE|NYIA_DOCS_LANGUAGE)
             # The write path stores the canonical spelling (nyia_language_canonical), not the input.
             if ! nyia_language_canonical "$value" >/dev/null; then
                 echo "Error: Invalid $(nyia_show_config_text "$key") value. Use a language code such as en, fr, de, es, it, pt, pt-BR, nl, ja, zh-Hans." >&2
                 echo "Run 'nyia config --help' for the list." >&2
+                return 1
+            fi
+            ;;
+        NYIA_AUTOREVIEW_MAX_ROUNDS)
+            # Empty = unset (back to the default).
+            if [[ -n "$value" ]] && ! nyia_autoreview_value_ok rounds "$value"; then
+                echo "Error: Invalid autoreview_max_rounds value '$(nyia_show_config_text "$value")'. Valid values: 2 to 8" >&2
+                return 1
+            fi
+            ;;
+        NYIA_AUTOREVIEW_SECOND_OPINION_AFTER)
+            if [[ -n "$value" ]] && ! nyia_autoreview_value_ok after "$value"; then
+                echo "Error: Invalid autoreview_second_opinion_after value '$(nyia_show_config_text "$value")'. Valid values: 0 (off) or 2 to 8" >&2
+                return 1
+            fi
+            ;;
+        NYIA_CODEX_SANDBOX)
+            # Plan 432. Global scope only (the write path refuses a project scope).
+            if ! nyia_codex_sandbox_value_ok "$value"; then
+                echo "Error: Invalid codex_sandbox value '$(nyia_show_config_text "$value")'. Valid values: auto, bwrap, apparmor" >&2
+                return 1
+            fi
+            ;;
+        NYIA_SCREEN_MODEL)
+            # Plan 444 R4. Global scope only, per assistant (the write path refuses the rest). Empty = unset.
+            if [[ -n "$value" ]] && ! nyia_screen_model_value_ok "$value"; then
+                echo "Error: Invalid screen_model value. Use a model id or alias (letters, digits, . _ : -, a letter or digit first, 64 characters at most), or default (no model argument). An empty value removes the setting." >&2
+                return 1
+            fi
+            ;;
+        NYIA_ROLE)
+            # Plan 436 R8, R15. Empty = unset (the next tier, then dev). Only the name's shape is checked
+            # here: the role file is looked up and checked at launch.
+            if [[ -n "$value" ]] && ! nyia_role_value_ok "$value"; then
+                echo "Error: Invalid role name. Use lower-case letters, digits and '-' (a letter first, 32 characters at most), such as dev, devops, sysadmin, dba, general." >&2
                 return 1
             fi
             ;;
@@ -656,6 +747,9 @@ build_assistant_mode_args() {
         opencode)
             echo "Info: full mode requested but OpenCode has no permissive override flag; using assistant defaults" >&2
             ;;
+        opencodev2)   # Plan 448 R7: approve what is not explicitly denied (mirrors base-entrypoint.sh)
+            echo "--auto"
+            ;;
         vibe)
             echo "Info: full mode requested but Vibe auto-approve profile not available; using assistant defaults" >&2
             ;;
@@ -665,21 +759,320 @@ build_assistant_mode_args() {
     esac
 }
 
-# nyia_codex_safe_mode_notice <assistant> <mode> [sysctl file] — Plan 400. Measured on Ubuntu 24.04:
-# with this sysctl at 1, Codex's sandbox cannot start, so its plain commands fail. WHY only a message:
-# Nyia never asks for a host config change, and turning the sandbox off also removes Codex's prompts.
-nyia_codex_safe_mode_notice() {
-    local assistant="$1" mode="$2" sysctl_file="${3:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}" value=""
-    [[ "$assistant" == "codex" && "$mode" != "full" && -r "$sysctl_file" ]] || return 0
-    IFS= read -r value < "$sysctl_file" || true
-    [[ "$value" == "1" ]] || return 0
-    cat >&2 <<'NOTICE'
-Nyia Keeper: Codex's safe mode cannot run plain commands on this host.
-  They fail with: bwrap: Failed to make / slave: Permission denied
-  Cause: kernel.apparmor_restrict_unprivileged_userns=1 blocks Codex's own sandbox.
-  A command that asks for more rights still prompts you, and runs outside the sandbox if you accept.
-  To run commands with no prompts: --command-mode full. The Nyia container stays around the session.
-NOTICE
+# === CODEX SANDBOX STRATEGY (Plan 432) ===
+# On hosts with kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 24.04 and later) Codex's own
+# sandbox (bubblewrap) cannot start inside Docker, so in safe mode Codex runs NO command. Two strategies:
+#   bwrap    = today: seccomp=unconfined, Docker's default AppArmor profile (works on open hosts only);
+#   apparmor = also --security-opt apparmor=nyia-codex-userns, a root-loaded profile (docker-default plus
+#              userns and mounts in the sandbox's own namespace): Codex's sandbox works again.
+#   auto     = apparmor when the host restricts AND the profile is loaded (loading it = the user's opt-in
+#              with sudo), else bwrap.
+# The host decides, Docker applies: only `docker run` arguments change. Full mode is untouched (R4).
+# Tiers (D-432 env precedence): --codex-sandbox > NYIA_CODEX_SANDBOX in the launch environment >
+# global codex.conf > global nyia.conf > auto. A PROJECT file value is ignored with one notice: a
+# repository must not loosen Codex's inner layer (R3).
+readonly NYIA_CODEX_APPARMOR_PROFILE="nyia-codex-userns"
+readonly NYIA_DEFAULT_CODEX_SANDBOX="auto"
+readonly NYIA_USERNS_SYSCTL_NAME="kernel.apparmor_restrict_unprivileged_userns"
+
+nyia_codex_sandbox_value_ok() { case "${1-}" in auto|bwrap|apparmor) return 0 ;; esac; return 1; }
+
+# nyia_host_restricts_userns [sysctl file] — prints restricted | open | unknown.
+# Missing file = open (an older kernel or no AppArmor). Exactly "0\n" = open, exactly "1\n" = restricted;
+# anything else (unreadable, empty, garbage, "1" without its newline) = unknown, which the warnings treat
+# as restricted and `auto` treats as "not proven": bwrap (R1).
+nyia_host_restricts_userns() {
+    local -x LC_ALL=C
+    local f="${1:-${_NYIA_USERNS_SYSCTL_FILE:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}}" v=""
+    if [[ ! -e "$f" && ! -L "$f" ]]; then echo open; return 0; fi
+    { IFS= read -r -d '' -n 8 v < "$f"; } 2>/dev/null || true
+    case "$v" in
+        $'0\n') echo open ;;
+        $'1\n') echo restricted ;;
+        *)      echo unknown ;;
+    esac
+}
+
+# nyia_codex_profile_state [apparmorfs profiles dir] — prints loaded | absent | unknown, without root.
+# Measured (step 2): the kernel's profile list is root-only, but policy/profiles/<name>.<n>/name is
+# readable by any user. unknown = no readable AppArmor interface (no AppArmor on this host, macOS,
+# Docker Desktop): Docker is never asked, so "Docker unavailable" can never read as "absent".
+nyia_codex_profile_state() {
+    local d="${1:-${_NYIA_APPARMOR_POLICY_DIR:-/sys/kernel/security/apparmor/policy/profiles}}" f n
+    [[ -d "$d" && -r "$d" && -x "$d" ]] || { echo unknown; return 0; }
+    for f in "$d/$NYIA_CODEX_APPARMOR_PROFILE".*/name; do
+        [[ -f "$f" && -r "$f" ]] || continue
+        n=""; { IFS= read -r n < "$f"; } 2>/dev/null || true
+        [[ "$n" == "$NYIA_CODEX_APPARMOR_PROFILE" ]] && { echo loaded; return 0; }
+    done
+    echo absent
+}
+
+# nyia_codex_profile_path — the shipped profile file: dev checkout (lib/../docker) or install
+# (~/.local/lib/nyiakeeper/../../docker). Prints the expected install path when neither exists.
+nyia_codex_profile_path() {
+    local lib c
+    lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || lib=""
+    for c in "$lib/../docker/codex/apparmor/$NYIA_CODEX_APPARMOR_PROFILE" \
+             "$lib/../../docker/codex/apparmor/$NYIA_CODEX_APPARMOR_PROFILE"; do
+        [[ -n "$lib" && -f "$c" ]] && { realpath "$c" 2>/dev/null || echo "$c"; return 0; }
+    done
+    echo "$HOME/.local/docker/codex/apparmor/$NYIA_CODEX_APPARMOR_PROFILE"
+}
+
+# The exact line the user runs once. Nyia never runs sudo (Out of Scope).
+nyia_codex_profile_load_cmd() { printf 'sudo apparmor_parser -r %q\n' "$(nyia_codex_profile_path)"; }
+
+# resolve_codex_sandbox_strategy <project> <host state> <profile state>
+# Prints "<effective>\t<requested>\t<source>". Notices (project value ignored, invalid value) on stderr.
+resolve_codex_sandbox_strategy() {
+    local project_path="${1:-}" host="${2:-unknown}" prof="${3:-unknown}"
+    local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
+    local req="" src="" val f label
+    if [[ -n "${NYIA_CODEX_SANDBOX_CLI:-}" ]]; then
+        req="$NYIA_CODEX_SANDBOX_CLI"; src="cli-override"
+    elif [[ -n "${NYIA_CODEX_SANDBOX_ENV:-}" ]]; then
+        req="$NYIA_CODEX_SANDBOX_ENV"; src="env"
+    fi
+    # R3: a project file never sets it. Say so once, without echoing the (untrusted) value.
+    if [[ -n "$project_path" ]]; then
+        for label in "project+codex:$project_path/.nyiakeeper/codex.conf" \
+                     "project-private:$project_path/.nyiakeeper/private/config/nyia.conf" \
+                     "project-global:$project_path/.nyiakeeper/nyia.conf" \
+                     "project-shared:$project_path/.nyiakeeper/shared/config/nyia.conf"; do
+            f="${label#*:}"
+            [[ -n "${_NYIA_PT_TEXT[$f]+x}" || -f "$f" ]] || continue
+            if val=$(parse_config_file "$f" NYIA_CODEX_SANDBOX 2>/dev/null) && [[ -n "$val" ]]; then
+                echo "Nyia Keeper: codex_sandbox in $(nyia_show_config_text "${label%%:*}") config is ignored: only the command line, the environment and the global config choose Codex's sandbox." >&2
+                break
+            fi
+        done
+    fi
+    if [[ -z "$req" ]] && val=$(_source_config_key "$config_home/codex.conf" NYIA_CODEX_SANDBOX); then
+        req="$val"; src="global+codex"
+    fi
+    if [[ -z "$req" ]] && val=$(_source_config_key "$config_home/nyia.conf" NYIA_CODEX_SANDBOX); then
+        req="$val"; src="global"
+    fi
+    if [[ -z "$req" ]]; then
+        req="$NYIA_DEFAULT_CODEX_SANDBOX"; src="default"
+    elif ! nyia_codex_sandbox_value_ok "$req"; then
+        echo "Warning: invalid codex_sandbox '$(nyia_show_config_text "$req")' from $(nyia_show_config_text "$src"); using auto. Valid values: auto, bwrap, apparmor" >&2
+        req="$NYIA_DEFAULT_CODEX_SANDBOX"; src="default(fallback)"
+    fi
+    local eff="$req"
+    if [[ "$req" == auto ]]; then
+        eff=bwrap
+        [[ "$host" == restricted && "$prof" == loaded ]] && eff=apparmor
+    fi
+    printf '%s\t%s\t%s\n' "$eff" "$req" "$src"
+}
+
+# nyia_codex_commands_blocked <assistant> <mode> <strategy> <host state> — the ONE predicate behind the
+# red start line, the red close line and the reviewer attach line (they never disagree).
+nyia_codex_commands_blocked() {
+    [[ "${1-}" == codex && "${2-}" != full && "${3-}" == bwrap && "${4-}" != open ]]
+}
+
+# _nyia_red_lines <line>... — red (ANSI 31) on a terminal, else the same text with a WARNING: prefix.
+_nyia_red_lines() {
+    local l first=1
+    for l in "$@"; do
+        if [[ -t 2 ]]; then
+            printf '\033[31m%s\033[0m\n' "$l" >&2
+        elif (( first )); then
+            printf 'WARNING: %s\n' "$l" >&2
+        else
+            printf '%s\n' "$l" >&2
+        fi
+        first=0
+    done
+}
+
+_nyia_codex_blocked_fix_lines() {
+    printf '%s\n' "  Fix 1 (keeps Codex's sandbox): load Nyia's AppArmor profile once, then relaunch:  $(nyia_codex_profile_load_cmd)" \
+                  "  Fix 2 (no Codex sandbox; the Nyia container stays around the session):  --command-mode full"
+}
+
+# nyia_codex_sandbox_prepare <assistant> <project> <mode> — at launch, before `docker run`.
+# Sets NYIA_CODEX_SANDBOX_STRATEGY (bwrap|apparmor; empty = not applicable) and NYIA_CODEX_SANDBOX_BLOCKED
+# (1 = codex runs no command this session). Prints the R7 line and, when blocked, the red start line.
+# Returns 1 (launch stops) when apparmor is asked for explicitly and the profile is not loaded (R2).
+# A reviewer peer always applies (its `codex exec --sandbox read-only` uses bwrap, whatever the mode).
+nyia_codex_sandbox_prepare() {
+    local assistant="${1-}" project="${2-}" mode="${3:-safe}" host prof eff req src note="" peer=0 sysf
+    NYIA_CODEX_SANDBOX_STRATEGY=""; NYIA_CODEX_SANDBOX_BLOCKED=0
+    [[ "$assistant" == codex ]] || return 0
+    [[ "${NYIA_MESH_PEER:-}" == 1 || "${MESH_WORKER:-}" == true ]] && peer=1
+    [[ "$mode" != full || "$peer" == 1 ]] || return 0
+    sysf="${_NYIA_USERNS_SYSCTL_FILE:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
+    host=$(nyia_host_restricts_userns "$sysf")
+    [[ "$host" == unknown ]] && echo "Nyia Keeper: cannot read $(nyia_show_config_text "$sysf") as 0 or 1; treating the host as restricting user namespaces." >&2
+    prof=$(nyia_codex_profile_state)
+    IFS=$'\t' read -r eff req src < <(resolve_codex_sandbox_strategy "$project" "$host" "$prof")
+    if [[ "$eff" == apparmor && "$prof" == absent ]]; then
+        echo "Nyia Keeper: codex_sandbox=apparmor (source: $(nyia_show_config_text "$src")), but the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is not loaded. Nothing was launched." >&2
+        echo "  Load it once (needs root), then relaunch:  $(nyia_codex_profile_load_cmd)" >&2
+        echo "  Or use --codex-sandbox auto (Codex's sandbox then needs an open host)." >&2
+        return 1
+    fi
+    [[ "$eff" == apparmor && "$prof" == unknown ]] \
+        && echo "Nyia Keeper: cannot check whether the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is loaded (no readable AppArmor interface here); Docker refuses to start the container if it is not." >&2
+    [[ "$req" == auto && "$eff" == apparmor ]] && note=", auto: host restricts user namespaces"
+    echo "Codex sandbox: $eff (source: $(nyia_show_config_text "$src")$note)" >&2
+    NYIA_CODEX_SANDBOX_STRATEGY="$eff"
+    if nyia_codex_commands_blocked codex "$( (( peer )) && echo safe || echo "$mode")" "$eff" "$host"; then
+        NYIA_CODEX_SANDBOX_BLOCKED=1
+        (( peer )) && return 0      # a reviewer: R9's attach line and review cause, not the session lines
+        local -a fix; mapfile -t fix < <(_nyia_codex_blocked_fix_lines)
+        _nyia_red_lines "Nyia Keeper: Codex cannot run commands on this host in safe mode: the host blocks Codex's sandbox ($NYIA_USERNS_SYSCTL_NAME=$( [[ "$host" == restricted ]] && echo 1 || echo unreadable))." "${fix[@]}"
+    fi
+    return 0
+}
+
+# nyia_codex_reviewer_commands_blocked <project> — R9 attach line: would a codex REVIEWER peer launched now
+# run no command? Resolved as the peer resolves it (assistant codex, reviewer = safe context), whoever the
+# principal is. Quiet: the peer prints its own notices in its log.
+nyia_codex_reviewer_commands_blocked() {
+    local host prof eff req src
+    host=$(nyia_host_restricts_userns)
+    prof=$(nyia_codex_profile_state)
+    IFS=$'\t' read -r eff req src < <(resolve_codex_sandbox_strategy "${1-}" "$host" "$prof" 2>/dev/null)
+    nyia_codex_commands_blocked codex safe "${eff:-bwrap}" "$host"
+}
+
+# nyia_codex_sandbox_security_args <strategy> — the extra `docker run` arguments of a strategy.
+nyia_codex_sandbox_security_args() {
+    [[ "${1-}" == apparmor ]] && printf '%s\n' --security-opt "apparmor=$NYIA_CODEX_APPARMOR_PROFILE"
+    return 0
+}
+
+# nyia_codex_sandbox_close_notice — R6: after the container exits, before the prompt returns.
+nyia_codex_sandbox_close_notice() {
+    [[ "${NYIA_CODEX_SANDBOX_BLOCKED:-0}" == 1 ]] || return 0
+    [[ "${NYIA_MESH_PEER:-}" == 1 || "${MESH_WORKER:-}" == true ]] && return 0
+    local -a fix; mapfile -t fix < <(_nyia_codex_blocked_fix_lines)
+    _nyia_red_lines "Nyia Keeper: Codex could not run commands in this session: the host blocks Codex's sandbox in safe mode." "${fix[@]}"
+}
+
+# === CODEX PREREQUISITE IN THE REQUIREMENTS CHECK (Plan 442 R5-R7) ===
+# One ordered rule list, read before anything touches Docker. It uses only the predicates above and the
+# resolver that every codex container of the launch uses (session, reviewer peer, screens), so it cannot
+# disagree with the launch. It only reports earlier what a later guard refuses; it replaces none of them.
+
+# nyia_codex_requirement_inputs <project> — "<host>\t<profile>\t<effective>\t<requested>\t<source>",
+# resolved in THIS process with the launch's own inputs (flag, environment, global configs, auto).
+nyia_codex_requirement_inputs() {
+    local host prof eff req src
+    host=$(nyia_host_restricts_userns "${_NYIA_USERNS_SYSCTL_FILE:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}")
+    prof=$(nyia_codex_profile_state)
+    IFS=$'\t' read -r eff req src < <(resolve_codex_sandbox_strategy "${1-}" "$host" "$prof" 2>/dev/null)
+    printf '%s\t%s\t%s\t%s\t%s\n' "$host" "$prof" "${eff:-bwrap}" "${req:-auto}" "${src:-default}"
+}
+
+# _nyia_codex_req_way <assistant> <mode> <reviewers> — rules 2 and 3. Prints S (a codex screen: a
+# --reviewer launch whose main assistant or one reviewer is codex, any mode) or P (a plain codex session,
+# no reviewer, mode not full). Returns 1 when the launch needs codex's sandbox in neither way.
+_nyia_codex_req_way() {
+    local a="${1-}" mode="${2-}" w named=0
+    local -a words=(); read -r -a words <<< "${3-}"
+    for w in "${words[@]}"; do [[ "$w" == codex ]] && named=1; done
+    if (( ${#words[@]} > 0 )); then
+        [[ "$a" == codex || "$named" == 1 ]] || return 1
+        echo S; return 0
+    fi
+    [[ "$a" == codex && "$mode" != full ]] || return 1
+    echo P
+}
+
+# _nyia_codex_src_words <source label> — the fixed words for where the setting came from.
+_nyia_codex_src_words() {
+    case "${1-}" in
+        cli-override) echo "--codex-sandbox" ;;
+        env)          echo "NYIA_CODEX_SANDBOX in the environment" ;;
+        global+codex) echo "codex_sandbox in the global codex.conf" ;;
+        global)       echo "codex_sandbox in the global nyia.conf" ;;
+        default*)     echo "the default" ;;
+        *)            nyia_show_config_text "${1-}"; echo ;;
+    esac
+}
+
+# nyia_codex_requirement_check <assistant> <project> <command mode> <reviewers> [detail]
+# Prints its lines (problems on stderr; the OK line on stdout, only with "detail"). Returns 0 ok or
+# nothing to check, 1 fail, 2 warning. The ORDERED rules of R5: the first that matches decides.
+nyia_codex_requirement_check() {
+    local a="${1-}" project="${2-}" mode="${3-}" detail="${5-}" way host prof eff req src
+    [[ "${NYIA_MESH_PEER:-}" == 1 || "${MESH_WORKER:-}" == true ]] && return 0           # rule 1
+    way=$(_nyia_codex_req_way "$a" "$mode" "${4-}") || return 0                          # rules 2, 3
+    IFS=$'\t' read -r host prof eff req src < <(nyia_codex_requirement_inputs "$project")
+    if [[ "$req" == apparmor && "$prof" == absent ]]; then                               # rule 4
+        _nyia_codex_req_fail_profile "$src" "$host"; return 1
+    fi
+    if [[ "$req" == apparmor && "$prof" == unknown ]]; then                              # rule 5
+        _nyia_codex_req_warn_unknown_profile "$src"; return 2
+    fi
+    if [[ "$host" == open || "$eff" == apparmor ]]; then                                 # rules 6, 7
+        [[ "$detail" == detail ]] && _nyia_codex_req_ok "$eff"
+        return 0
+    fi
+    if [[ "$host" == unknown ]]; then _nyia_codex_req_warn_host "$way"; return 2; fi     # rule 8
+    if [[ "$way" == S ]]; then _nyia_codex_req_fail_blocked "$req" "$prof" "$src"; return 1; fi   # rule 9
+    echo "Codex prerequisite: warning. Codex will run no command in this session on this host (the host blocks its sandbox); the fixes are printed in red when the session starts." >&2
+    return 2
+}
+
+_nyia_codex_req_ok() {   # <effective strategy>
+    if [[ "${1-}" == apparmor ]]; then
+        echo "Codex prerequisite: OK (codex sandbox strategy apparmor: the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is loaded)."
+    else
+        echo "Codex prerequisite: OK (codex sandbox strategy bwrap: this host does not restrict user namespaces)."
+    fi
+}
+
+_nyia_codex_req_check_by_hand() {
+    printf '%s\n' "  Check by hand: run  sudo aa-status  and look for $NYIA_CODEX_APPARMOR_PROFILE. If it is not listed, load it once (needs root):  $(nyia_codex_profile_load_cmd)"
+}
+
+# Rule 4: apparmor asked for, profile absent. Says nothing about a blocked sandbox (false on an open host);
+# offers --codex-sandbox auto only on an open host (elsewhere auto chooses bwrap).
+_nyia_codex_req_fail_profile() {   # <source> <host state>
+    {
+        echo "Codex prerequisite: FAIL. codex_sandbox=apparmor (set by: $(_nyia_codex_src_words "${1-}")), but the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is not loaded, so Docker would refuse the codex container."
+        echo "  Load it once (needs root), then relaunch:  $(nyia_codex_profile_load_cmd)"
+        [[ "${2-}" == open ]] && echo "  Or use --codex-sandbox auto: this host does not restrict user namespaces, so Codex's sandbox needs no profile here."
+    } >&2
+}
+
+_nyia_codex_req_warn_unknown_profile() {   # <source>
+    {
+        echo "Codex prerequisite: warning. codex_sandbox=apparmor (set by: $(_nyia_codex_src_words "${1-}")), but Nyia cannot check on this host whether the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is loaded; Docker refuses the codex container if it is not."
+        _nyia_codex_req_check_by_hand
+    } >&2
+}
+
+_nyia_codex_req_warn_host() {   # <way S|P>
+    local what="if Codex's sandbox is blocked here, a codex screen is refused when it starts."
+    [[ "${1-}" == P ]] && what="if Codex's sandbox is blocked here, codex runs no command in this session."
+    echo "Codex prerequisite: warning. Nyia cannot read $NYIA_USERNS_SYSCTL_NAME as 0 or 1; $what" >&2
+}
+
+# Rule 9, way S: a restricted host and the effective strategy bwrap. One complete fix per case.
+_nyia_codex_req_fail_blocked() {   # <requested> <profile state> <source>
+    local set="codex_sandbox=bwrap (set by: $(_nyia_codex_src_words "${3-}"))"
+    {
+        echo "Codex prerequisite: FAIL. This host blocks the sandbox that Codex needs ($NYIA_USERNS_SYSCTL_NAME=1). A codex screen proves that sandbox when it starts, so this launch would be refused later."
+        case "${1-}:${2-}" in
+            bwrap:loaded) echo "  Fix: change $set to auto or apparmor (the profile is already loaded)." ;;
+            bwrap:absent) echo "  Fix: change $set to auto or apparmor, AND load Nyia's AppArmor profile once (needs root):  $(nyia_codex_profile_load_cmd)" ;;
+            bwrap:*)      echo "  Fix: change $set to apparmor."; _nyia_codex_req_check_by_hand ;;
+            *:absent)     echo "  Fix: load Nyia's AppArmor profile once (needs root), then relaunch:  $(nyia_codex_profile_load_cmd)"
+                          echo "  To keep it after a reboot, copy the file to /etc/apparmor.d/:  sudo cp $(printf '%q' "$(nyia_codex_profile_path)") /etc/apparmor.d/" ;;
+            *)            echo "  Nyia cannot read the list of loaded AppArmor profiles on this host, so codex_sandbox=auto cannot choose the profile."
+                          _nyia_codex_req_check_by_hand
+                          echo "  Then launch with --codex-sandbox apparmor." ;;
+        esac
+        echo "  What the profile changes on your host: docs/CONFIGURATION.md, section \"Codex on hosts that restrict user namespaces\"."
+    } >&2
 }
 
 # === CONFIG FILE WRITE HELPERS ===
@@ -854,10 +1247,29 @@ read_effective_config_value() {
             local val="${result%%	*}"
             local src="${result#*	}"
             _nyia_config_view_line "$val" "$src"
+            if [[ -n "$(nyia_global_hide_footprint_value)" ]]; then
+                echo "  (a hide_footprint value in the global config is ignored: set it per project)"
+            fi
+            ;;
+        NYIA_ADDONS_ENABLED)
+            local result
+            result=$(_resolve_whatsup_config "NYIA_ADDONS_ENABLED" "$NYIA_DEFAULT_ADDONS_ENABLED" "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            _nyia_config_view_line "$val" "$src"
             ;;
         NYIA_OUTPUT_EMOJI)
             local result
             result=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            _nyia_config_view_line "$val" "$src"
+            ;;
+        NYIA_LOG_LEVEL)
+            # Plan 453: the shared resolver the launcher uses (stage B), so a project file the launcher
+            # rejects is skipped here too. The value is never echoed raw (an invalid one is a fixed text).
+            local result
+            result=$(_resolve_log_level_config "$project_path")
             local val="${result%%	*}"
             local src="${result#*	}"
             _nyia_config_view_line "$val" "$src"
@@ -882,6 +1294,24 @@ read_effective_config_value() {
             local src="${result#*	}"
             _nyia_config_view_line "$val" "$src"
             ;;
+        NYIA_AUTOREVIEW_MAX_ROUNDS|NYIA_AUTOREVIEW_SECOND_OPINION_AFTER)
+            # The launch values (narrow-only resolver); its warnings belong to the launch, not to view.
+            local -a ar
+            IFS=$'\t' read -r -a ar <<< "$(nyia_resolve_autoreview "$project_path" 2>/dev/null)"
+            if [[ "$key" == NYIA_AUTOREVIEW_MAX_ROUNDS ]]; then
+                _nyia_config_view_line "${ar[0]}" "${ar[2]}"
+            elif [[ "${ar[1]}" == 0 ]]; then
+                _nyia_config_view_line "0 (off)" "${ar[3]}"
+            else
+                _nyia_config_view_line "${ar[1]}" "${ar[3]}"
+            fi
+            ;;
+        NYIA_CODEX_SANDBOX)
+            # Plan 432: the REQUESTED value; `auto` is decided per launch (host sysctl + loaded profile).
+            local -a cs
+            IFS=$'\t' read -r -a cs <<< "$(NYIA_CODEX_SANDBOX_CLI="" resolve_codex_sandbox_strategy "$project_path" unknown unknown 2>/dev/null)"
+            _nyia_config_view_line "${cs[1]:-auto}" "${cs[2]:-default}"
+            ;;
         NYIA_AUTH_PROFILE)
             # GLOBAL-only (no project_path) — a committed project conf must not redirect creds.
             local result
@@ -889,6 +1319,39 @@ read_effective_config_value() {
             local val="${result%%	*}"
             local src="${result#*	}"
             _nyia_config_view_line "$val" "$src"
+            ;;
+        NYIA_SCREEN_MODEL)
+            # Plan 444 R4: per assistant, global only. Without an assistant there is no single value.
+            if [[ -z "$assistant_name" ]]; then
+                echo "(per assistant: nyia config view claude, nyia config view codex)"
+            else
+                local result val src
+                result=$(nyia_resolve_screen_model "$assistant_name")
+                val="${result%%	*}"; src="${result#*	}"
+                if [[ -z "$val" ]]; then
+                    _nyia_config_view_line "(the built-in small model)" "default"
+                elif nyia_screen_model_value_ok "$val"; then
+                    _nyia_config_view_line "$val" "$src"
+                else
+                    echo "(invalid value) (source: $(nyia_show_config_text "$src"); a --reviewer launch stops on it)"
+                fi
+            fi
+            ;;
+        NYIA_ROLE)
+            # Plan 436: the CONFIGURED role. A launch's --role and the place its role file came from are
+            # per launch: `nyia-<assistant> --status` shows them.
+            local result
+            result=$(nyia_resolve_role_config "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            if [[ -z "$val" ]]; then
+                _nyia_config_view_line "$NYIA_DEFAULT_ROLE" "default"
+            elif nyia_role_value_ok "$val"; then
+                _nyia_config_view_line "$val" "$src"
+            else
+                # Never echo an invalid value: it can come from a planted project file.
+                echo "(invalid value) (source: $(nyia_show_config_text "$src"); not a role name, $NYIA_DEFAULT_ROLE is used)"
+            fi
             ;;
         *)
             echo "Error: Unknown key '$(nyia_show_config_text "$key")'" >&2
@@ -919,9 +1382,19 @@ resolve_config_value_raw() {
             r=$(_resolve_whatsup_config "NYIA_HIDE_FOOTPRINT" "$NYIA_DEFAULT_HIDE_FOOTPRINT" "$project_path")
             echo "${r%%	*}"
             ;;
+        NYIA_ADDONS_ENABLED)
+            local r
+            r=$(_resolve_whatsup_config "NYIA_ADDONS_ENABLED" "$NYIA_DEFAULT_ADDONS_ENABLED" "$project_path")
+            echo "${r%%	*}"
+            ;;
         NYIA_OUTPUT_EMOJI)
             local r
             r=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
+            echo "${r%%	*}"
+            ;;
+        NYIA_LOG_LEVEL)
+            local r
+            r=$(_resolve_log_level_config "$project_path")
             echo "${r%%	*}"
             ;;
         NYIA_LANGUAGE|NYIA_DOCS_LANGUAGE)
@@ -945,6 +1418,76 @@ resolve_config_value_raw() {
             return 1
             ;;
     esac
+}
+
+# === SCREEN MODEL (Plan 444 R4) ===
+#
+# The model of the first call of a mesh screen of one supplier: `screen_model` in the GLOBAL
+# <assistant>.conf only (nyia config global <assistant> screen_model=<value>). Values: a model id or
+# alias, `default` (no model argument: the account's default model), or empty (unset: the screen
+# engine's built-in small model). A project file never sets it: the launch says once that it is
+# ignored, without the value. Read by a --reviewer launch only (lib/reviewer-launcher.sh), handed to
+# each container that screens with that supplier as NYIA_MESH_SCREEN_MODEL. The shape is the screen
+# engine's MESH_SCREEN_MODEL_RE (lib/mesh-sentinel.sh), kept equal by a test.
+readonly NYIA_SCREEN_MODEL_ASSISTANTS="claude codex"
+
+# nyia_screen_model_value_ok <value> — an id or alias of the engine's shape, or `default`. LC_ALL=C: under
+# a UTF-8 collating locale [A-Za-z] also matches accented letters.
+nyia_screen_model_value_ok() {
+    local -x LC_ALL=C
+    [[ "${1-}" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$ ]]
+}
+
+# nyia_resolve_screen_model <assistant> — "<value>\t<source>" from the global <assistant>.conf only:
+# source global+<assistant>, or "" with source default when unset. The value is RAW: the caller checks
+# it (a --reviewer launch stops on another shape).
+nyia_resolve_screen_model() {
+    local a="${1-}" config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}" val
+    if [[ "$a" =~ ^[a-z][a-z0-9]{1,15}$ ]] && val=$(_source_config_key "$config_home/$a.conf" NYIA_SCREEN_MODEL); then
+        printf '%s\t%s\n' "$val" "global+$a"
+        return 0
+    fi
+    printf '\t%s\n' default
+}
+
+# nyia_screen_model_project_notice <project> <assistant...> — ONE notice on stderr when a project file
+# names screen_model (a project+<assistant> file of the launch, the private, the project or the shared
+# nyia.conf). The value is never printed. 0 always.
+nyia_screen_model_project_notice() {
+    local project="${1-}" a f val
+    shift || true
+    [[ -n "$project" ]] || return 0
+    local -a files=()
+    for a in "$@"; do files+=("$project/.nyiakeeper/$a.conf"); done
+    files+=("$project/.nyiakeeper/private/config/nyia.conf" "$project/.nyiakeeper/nyia.conf" \
+            "$project/.nyiakeeper/shared/config/nyia.conf")
+    for f in "${files[@]}"; do
+        [[ -n "${_NYIA_PT_TEXT[$f]+x}" || -f "$f" ]] || continue
+        if val=$(parse_config_file "$f" NYIA_SCREEN_MODEL 2>/dev/null) && [[ -n "$val" ]]; then
+            echo "Nyia Keeper: screen_model in a project file ($(nyia_show_config_text "${f#"$project"/}")) is ignored: only the global config of each assistant chooses the model of its screens." >&2
+            return 0
+        fi
+    done
+    return 0
+}
+
+# === ROLE (Plan 436) ===
+
+# nyia_role_value_ok <name> — the role name rule (R8): ^[a-z][a-z0-9-]{0,31}$ on bytes. LC_ALL=C: under a
+# UTF-8 collating locale [a-z] also matches accented letters. The launcher holds the same rule
+# (bin/common-functions.sh nyia_role_name_ok): this library also loads without the launcher; one test runs
+# a shared sample table through both.
+nyia_role_value_ok() {
+    local -x LC_ALL=C
+    [[ "${1-}" =~ ^[a-z][a-z0-9-]{0,31}$ ]]
+}
+
+# nyia_resolve_role_config [project_path] — print "name<TAB>source" of the CONFIGURED role: the project's
+# .nyiakeeper/nyia.conf (untrusted: safe parsed, read no-follow), then the global nyia.conf; "" with the
+# source "default" when neither names one. The name is RAW: the caller checks it (nyia_role_value_ok).
+# --role, the lookup of the role file and its checks belong to the launcher (nyia_role_resolve).
+nyia_resolve_role_config() {
+    _resolve_whatsup_config "NYIA_ROLE" "" "${1:-}"
 }
 
 # Simple resolver for NYIA_TEAM_DIR (global-only — team dir is a user preference, not per-project)
@@ -1022,6 +1565,14 @@ _resolve_workspace_sync_config() {
     printf '%s\t%s\n' "$sync" "$source_label"
 }
 
+# nyia_global_hide_footprint_value — the (ignored) hide_footprint value in the GLOBAL nyia.conf, or nothing.
+# Plan 452 R10: the key is per project only, so this is read for the warning and `nyia config view` alone.
+nyia_global_hide_footprint_value() {
+    local f="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}/nyia.conf"
+    [[ -f "$f" ]] || return 0
+    _source_config_key "$f" "NYIA_HIDE_FOOTPRINT" 2>/dev/null || true
+}
+
 # Unified resolver for whatsup config keys (Plan 258)
 # Precedence: project .nyiakeeper/nyia.conf (safe parsed) > global config > default.
 # Used by /nyia-kickoff and /nyia-checkpoint hooks and by `nyia config view`.
@@ -1054,8 +1605,9 @@ _resolve_whatsup_config() {
         fi
     fi
 
-    # Level 2: Global config (user-controlled — source OK)
-    if [[ -z "$value" ]]; then
+    # Level 2: Global config (user-controlled — source OK). Plan 452 R10: hide_footprint is per project
+    # only; a value in the global file is ignored here (the launch says so once: nyia_warn_global_hide_footprint).
+    if [[ -z "$value" && "$key" != "NYIA_HIDE_FOOTPRINT" ]]; then
         local f="$config_home/nyia.conf"
         if [[ -f "$f" ]]; then
             local val
@@ -1116,6 +1668,185 @@ _resolve_language_config() {
         fi
     fi
     printf '%s\t%s\n' "$value" "$source_label"
+}
+
+# === LOG LEVEL (Plan 453) ===
+
+# _nyia_log_project_file_ok <file> <project> — 0 when the trust gate accepts this project file. The launcher's
+# gate (nyia_pt_gate_settings) left its verdict in _NYIA_PT_STATE: "refused" = skip. With no gate in this
+# process (`nyia config list`) the SAME verdict is computed now, never asked: a file whose read is refused
+# (a link, a second hard link, oversized) or whose widening values are not approved is skipped, so the
+# list and the launcher agree on which tier applies.
+_nyia_log_project_file_ok() {
+    local f="$1" project="$2" state="${_NYIA_PT_STATE[$1]:-}" rel text name w
+    local -a as=()
+    if [[ -z "$state" ]]; then
+        declare -f _nyia_pt_read >/dev/null 2>&1 || return 1       # no trust library: fail closed (skip)
+        _nyia_pt_read "$f" || return 1
+        text="$REPLY"
+        rel="${f#"$project"/}"
+        name="$(_nyia_pt_name cfg "$rel")" || return 1
+        read -ra as <<< "$NYIA_PT_ASSISTANTS"
+        w="$(nyia_pt_settings_w "$project" "$rel" "$text" "${as[@]}")"
+        _nyia_pt_verify "$project" "$name" "$text" "$w"
+        state="$REPLY"
+    fi
+    [[ "$state" != "refused" && "$state" != "unapproved" ]]
+}
+
+# _resolve_log_level_config [project_path] — print "value<TAB>source". Tiers, highest first: NYIA_DEBUG=true
+# or a non-empty NYIA_LOG_LEVEL (the launcher's stage A, via _nyia_log_env_level: an invalid env value is
+# FINAL and reads critical), then project-private, project-global, global, default critical. The project
+# SHARED file is NEVER read (R4): it is committed, and a teammate or a repo could lower the level and bury
+# your warnings. A project file the trust gate rejected (read refused, or state refused) is skipped, and the
+# next lower tier applies. Both project files go through the safe parser (the bytes the gate verified when
+# it ran). An invalid winning tier is final: critical, source "<tier> (invalid value)", never the value.
+_resolve_log_level_config() {
+    local project_path="${1:-}" r f label val
+    local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
+    r="$(_nyia_log_env_level)"
+    if [[ -n "$r" ]]; then
+        printf '%s\n' "$r"
+        return 0
+    fi
+    if [[ -n "$project_path" ]]; then
+        for label in project-private project-global; do
+            case "$label" in
+                project-private) f="$project_path/.nyiakeeper/private/config/nyia.conf" ;;
+                project-global)  f="$project_path/.nyiakeeper/nyia.conf" ;;
+            esac
+            [[ -n "${_NYIA_PT_TEXT[$f]+x}" || -f "$f" ]] || continue
+            _nyia_log_project_file_ok "$f" "$project_path" || continue
+            val="$(parse_config_file "$f" NYIA_LOG_LEVEL 2>/dev/null)" || continue
+            [[ -n "$val" ]] || continue
+            if validate_log_level "$val"; then
+                printf '%s\t%s\n' "$val" "$label"
+            else
+                printf 'critical\t%s (invalid value)\n' "$label"
+            fi
+            return 0
+        done
+    fi
+    if [[ -f "$config_home/nyia.conf" ]]; then
+        val="$(_source_config_key "$config_home/nyia.conf" NYIA_LOG_LEVEL 2>/dev/null)" || val=""
+        if [[ -n "$val" ]]; then
+            if validate_log_level "$val"; then
+                printf '%s\t%s\n' "$val" global
+            else
+                printf 'critical\tglobal (invalid value)\n'
+            fi
+            return 0
+        fi
+    fi
+    printf '%s\t%s\n' "$NYIA_DEFAULT_LOG_LEVEL" default
+}
+
+# nyia_log_resolve_stage_b <project_path> — stage B of the launcher's resolution (Plan 453 Approach 2).
+# Runs AFTER the project trust gate and only when stage A selected nothing (NYIA_LOG_LEVEL_EFFECTIVE is
+# unset): walks the config tiers once, sets the UNEXPORTED NYIA_LOG_LEVEL_EFFECTIVE, and prints the ONE
+# invalid-value warning when the winning tier is invalid. Never changes a decision, only what is printed.
+nyia_log_resolve_stage_b() {
+    [[ -z "${NYIA_LOG_LEVEL_EFFECTIVE+x}" ]] || return 0
+    local r
+    r="$(_resolve_log_level_config "${1:-}")"
+    NYIA_LOG_LEVEL_EFFECTIVE="${r%%	*}"
+    if [[ "$r" == *"(invalid value)" ]]; then
+        nyia_log_critical "$_NYIA_LOG_INVALID_TEXT"
+    fi
+    return 0
+}
+
+# === AUTOREVIEW BOUNDS (Plan 398) ===
+# The skill reads only the env the host exports at launch (R2): a container can write the project files,
+# so it never reads a config file itself. Project config can only NARROW (R3): fewer rounds, an earlier
+# opinion. Turning the opinion off is a global-only choice: arbitration (R4 b) needs the opinion, and
+# enabling it again from a project would be a relaxation. Launch never fails on a bad value: it warns.
+
+# nyia_autoreview_value_ok <rounds|after> <value> — 0 when VALUE is one allowed digit. A glob over a
+# spelled-out set under LC_ALL=C: no ranges (they collate under UTF-8), no arithmetic on input (08, 1e3,
+# -1, $(id) and huge numbers are simply not in the set).
+nyia_autoreview_value_ok() {
+    local -x LC_ALL=C
+    case "$1:${2-}" in
+        rounds:[2345678]|after:[02345678]) return 0 ;;
+    esac
+    return 1
+}
+
+# _nyia_ar_files <key> <project_path> — print "global<TAB>project" raw values ("" = unset). The global file
+# is the user's own (sourced, as everywhere); the project file goes through the safe parser.
+_nyia_ar_files() {
+    local key="$1" p="${2:-}" g="" v=""
+    local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
+    g="$(_source_config_key "$config_home/nyia.conf" "$key" 2>/dev/null)" || g=""
+    if [[ -n "$p" ]]; then
+        v="$(parse_config_file "$p/.nyiakeeper/nyia.conf" "$key" 2>/dev/null)" || v=""
+    fi
+    printf '%s\t%s\n' "$g" "$v"
+}
+
+# _nyia_ar_warn <text> — one launch warning. Fixed text only: a value from a project file never reaches
+# the terminal (it could carry escape sequences).
+_nyia_ar_warn() { echo "Warning: autoreview: $1" >&2; }
+
+# _nyia_ar_rounds <global> <project> — print "N<TAB>source".
+_nyia_ar_rounds() {
+    local g="$1" p="$2" n="$NYIA_DEFAULT_AUTOREVIEW_MAX_ROUNDS" s="default"
+    if [[ -n "$g" ]]; then
+        if nyia_autoreview_value_ok rounds "$g"; then n="$g"; s="global"
+        else _nyia_ar_warn "autoreview_max_rounds in the global config is not 2 to 8; using $n"; fi
+    fi
+    if [[ -n "$p" ]]; then
+        if ! nyia_autoreview_value_ok rounds "$p"; then
+            _nyia_ar_warn "autoreview_max_rounds in the project config is not 2 to 8; ignored"
+        elif (( p < n )); then n="$p"; s="project-global"
+        elif (( p > n )); then
+            _nyia_ar_warn "autoreview_max_rounds in the project config is higher than $n; a project can only lower it"
+        fi
+    fi
+    printf '%s\t%s\n' "$n" "$s"
+}
+
+# _nyia_ar_after <N> <global> <project> — print "after<TAB>source" (0 = off).
+_nyia_ar_after() {
+    local n="$1" g="$2" p="$3" a="$1" s="max rounds"
+    if [[ -n "$g" ]]; then
+        if nyia_autoreview_value_ok after "$g"; then a="$g"; s="global"
+        else _nyia_ar_warn "autoreview_second_opinion_after in the global config is not 0 or 2 to 8; ignored"; fi
+    fi
+    if [[ -n "$p" ]]; then
+        if ! nyia_autoreview_value_ok after "$p"; then
+            _nyia_ar_warn "autoreview_second_opinion_after in the project config is not 0 or 2 to 8; ignored"
+        elif [[ "$p" == 0 ]]; then _nyia_ar_warn "a project cannot turn the second opinion off (global only); ignored"
+        elif [[ "$a" == 0 ]]; then _nyia_ar_warn "the second opinion is off globally; the project value is ignored"
+        elif (( p < a )); then a="$p"; s="project-global"
+        elif (( p > a )); then _nyia_ar_warn "autoreview_second_opinion_after in the project config is later than $a; a project can only ask earlier"
+        fi
+    fi
+    if [[ "$a" != 0 ]] && (( a > n )); then a="$n"; s="max rounds"; fi
+    printf '%s\t%s\n' "$a" "$s"
+}
+
+# nyia_resolve_autoreview [project_path] — print "N<TAB>after<TAB>N-source<TAB>after-source". Both values
+# are always valid (2..8, and 0 or 2..N): the launch exports them as they are.
+nyia_resolve_autoreview() {
+    local p="${1:-}" fr fa r a
+    fr="$(_nyia_ar_files NYIA_AUTOREVIEW_MAX_ROUNDS "$p")"
+    fa="$(_nyia_ar_files NYIA_AUTOREVIEW_SECOND_OPINION_AFTER "$p")"
+    r="$(_nyia_ar_rounds "${fr%%	*}" "${fr#*	}")"
+    a="$(_nyia_ar_after "${r%%	*}" "${fa%%	*}" "${fa#*	}")"
+    printf '%s\t%s\t%s\t%s\n' "${r%%	*}" "${a%%	*}" "${r#*	}" "${a#*	}"
+}
+
+# nyia_autoreview_env_args <project_path> — append both values to the caller's docker_env_args (dynamic
+# scope; call it directly, never through `run`). The shape is checked again before the argv: a resolver
+# bug must not put anything else on the docker command line.
+nyia_autoreview_env_args() {
+    local -x LC_ALL=C
+    local r; r="$(nyia_resolve_autoreview "${1:-}")"
+    local n="${r%%	*}" rest="${r#*	}"; local a="${rest%%	*}"
+    nyia_autoreview_value_ok rounds "$n" && nyia_autoreview_value_ok after "$a" || return 0
+    docker_env_args+=(-e "NYIA_AUTOREVIEW_MAX_ROUNDS=$n" -e "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER=$a")
 }
 
 # Resolver for NYIA_RAG_MODEL (same 9-level pattern as command_mode)

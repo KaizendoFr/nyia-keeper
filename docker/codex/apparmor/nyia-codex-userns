@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
+# Copyright (c) 2024 Nyia Keeper Contributors
+#
+# Nyia Keeper AppArmor profile "nyia-codex-userns" (Plan 432).
+#
+# What it is for: on hosts with kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 24.04 and later),
+# Codex's own sandbox (bubblewrap) cannot start inside a Docker container. This profile lets the codex
+# container create a user namespace, so Codex's sandbox works again in Nyia's safe mode.
+#
+# Load it once, as root (Nyia never runs sudo for you):
+#   sudo apparmor_parser -r <this file>
+# Nyia uses it when it is loaded (codex_sandbox=auto) or when you ask for it (codex_sandbox=apparmor).
+#
+# Template: Docker's "docker-default" profile, from github.com/moby/profiles apparmor/template.go,
+#   module apparmor/v0.1.0 (tag object 3e9214f3bb8713584c176825a76dbbfcba84f8b6), as vendored by
+#   moby/moby tag docker-v29.1.3 (Apache-2.0). Measured with Docker 29.1.3, AppArmor 4.0.1,
+#   kernel 6.14, Ubuntu 24.04, codex-cli 0.166.0.
+#
+# Changes from docker-default (and nothing else):
+#   + userns,       the container may create a user namespace (the point of this profile).
+#   + mount,        replaces docker-default's "deny mount,": bubblewrap builds its view in its OWN
+#   + pivot_root,   mount namespace. Measured: with "deny mount," bwrap stops at
+#                   "Failed to make / slave: Permission denied". The container itself still cannot
+#                   mount: Docker drops CAP_SYS_ADMIN, so a mount outside a new user namespace fails
+#                   (measured: "mount: /mnt: permission denied", also as uid 0 in the container).
+#   + abi <abi/4.0>,  pins the AppArmor 4 feature ABI, so "userns," is a mediated rule (granted here).
+#                   It also makes mqueue and io_uring mediated, and this profile does NOT grant them.
+#                   Needs an AppArmor parser >= 4.0 (Ubuntu 24.04+, the hosts that have the sysctl).
+#                   docker-default has no abi line: dockerd compiles it against the parser's fallback
+#                   feature ABI (measured on the host above: the kernel's raw_sha256 of the loaded
+#                   docker-default equals the template compiled WITHOUT an abi line; parser warning
+#                   "missing feature abi, falling back to default policy feature abi"). That fallback
+#                   does not mediate userns: under docker-default "unshare -U true" succeeds there; its
+#                   "deny mount," is what stops bubblewrap.
+#   peer names: {{.Name}} = nyia-codex-userns, {{.DaemonProfile}} = unconfined (Docker's default).
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile nyia-codex-userns flags=(attach_disconnected,mediate_deleted) {
+  include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+  # Host (privileged) processes may send signals to container processes (also dockerd, unconfined).
+  signal (receive) peer=unconfined,
+  # runc may send signals to container processes (for "docker stop").
+  signal (receive) peer=runc,
+  # crun may send signals to container processes (for "docker stop" when used with crun OCI runtime).
+  signal (receive) peer=crun,
+  # Container processes may send signals amongst themselves.
+  signal (send,receive) peer=nyia-codex-userns,
+
+  # Plan 432 addition: create user namespaces (Codex's bubblewrap sandbox).
+  userns,
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  # Plan 432 change: docker-default has "deny mount," here. bubblewrap mounts in its own namespace.
+  mount,
+  pivot_root,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # suppress ptrace denials when using 'docker ps' or using 'ps' inside a container
+  ptrace (trace,read,tracedby,readby) peer=nyia-codex-userns,
+}

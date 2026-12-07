@@ -69,14 +69,102 @@ build_protected_shallow_git() {
     # after the `rm` made `git clone` fill a host dir (VERIFIED). The launcher now passes a dir in
     # the host-private run dir (round 3); the clone is still built and verified in a temp dir and
     # copied in with the pinned no-follow writers, which refuse a link at any component.
-    rm -rf -- "$dest"
+    # Plan 450 R1: an existing shallow is never deleted (it may hold commits the assistant made and
+    # nobody imported, or a container may still be writing into it): it is renamed to a sibling.
+    _ghc_move_aside "$dest" >/dev/null || { echo "build_protected_shallow_git: cannot move the old shallow aside; refusing" >&2; return 1; }
     local tmp rc=0
     tmp="$(mktemp -d)" || { echo "build_protected_shallow_git: no temp dir" >&2; return 1; }
+    # The cutoff the shallow is built for is recorded: the launch reuses a shallow only for the same one.
     _ghc_clone_isolated "$abs_repo" "$shallow_arg" "$branch" "$tmp/clone" \
         && { [[ -z "$tag_sha" ]] || _ghc_verify_tag_commit "$abs_repo" "$branch" "$tag_sha" "$tmp/clone"; } \
+        && printf '%s\t%s\n' "$cutoff" "$tag_sha" > "$tmp/clone/.nyia-cutoff" \
         && _ghc_place_shallow "$tmp" "$dest" || rc=1
     rm -rf -- "$tmp"
     return "$rc"
+}
+
+# _ghc_move_aside <dir> [kind [base]] — Plan 450 R1: rename <dir> to a unique sibling "<base>.<kind>-<time>-<rand>"
+# (base defaults to <dir>; kind = moved, or discarded for an explicit discard, named from the base so the
+# scan glob "<base>.moved-*" never matches it) and print the new path. WHY a rename: Nyia never
+# deletes a shallow, so a container still running on it keeps writing into the moved dir and its later
+# commits stay importable; no lock or running-container check is needed. mktemp -d makes the name unique
+# (two moves in one second cannot collide); the rename then lands on that empty dir. Nothing there = 0.
+_ghc_move_aside() {
+    local dir="${1%/}" kind="${2:-moved}" base="${3:-${1%/}}" aside
+    [[ -e "$dir" || -L "$dir" ]] || return 0
+    aside="$(mktemp -d "$base.$kind-$(date +%Y%m%d-%H%M%S)-XXXXXX")" || return 1
+    if ! mv -T -- "$dir" "$aside"; then
+        rmdir -- "$aside" 2>/dev/null
+        return 1
+    fi
+    printf '%s\n' "$aside"
+}
+
+# _ghc_read_meta <dest> — the "<cutoff><TAB><tag sha>" line the build wrote, or nothing.
+_ghc_read_meta() {
+    local f="$1/.nyia-cutoff" line=""
+    [[ -f "$f" && ! -L "$f" ]] || return 0
+    IFS= read -r line < "$f" 2>/dev/null || true
+    printf '%s\n' "$line"
+}
+
+# === PER-SHALLOW LAUNCH LOCK (Plan 450 R1, R5-MF1) ===
+# One flock per shallow, held from the pending check until the container is up (the bind is
+# established), so a second launch or a rebuild cannot rename the shallow the first one chose.
+# WHY a helper process holds it: the launcher's own fds would be inherited by `docker run` and keep
+# the lock for the whole session. The helper runs flock(1), writes its token and polls; it ends when
+# the token file is emptied (release) or the launcher is gone. No flock(1) = no lock, said once (nothing
+# is deleted anyway; the lock only keeps two launches from choosing the same shallow).
+NYIA_GH_LOCK_CTLS=()
+NYIA_GH_LOCK_PIDS=()
+
+# nyia_gh_lock_acquire <dest> — wait at most NYIA_GH_LOCK_WAIT (30) seconds. 1 = busy: refuse.
+nyia_gh_lock_acquire() {
+    local dest="${1%/}" ctl pid i waits
+    waits=$(( ${NYIA_GH_LOCK_WAIT:-30} * 10 ))
+    command -v flock >/dev/null 2>&1 || { echo "git history cutoff: flock(1) not found; launches are not serialized" >&2; return 0; }
+    ctl="$(mktemp "$dest.lk-ctl-XXXXXX")" || return 1
+    flock -w "${NYIA_GH_LOCK_WAIT:-30}" "$dest.lk" bash -c \
+        'echo held > "$1"; while [[ -s "$1" ]] && kill -0 "$2" 2>/dev/null; do sleep 0.2; done' _ "$ctl" "$$" &
+    pid=$!
+    for (( i = 0; i < waits + 20; i++ )); do
+        [[ -s "$ctl" ]] && { NYIA_GH_LOCK_CTLS+=("$ctl"); NYIA_GH_LOCK_PIDS+=("$pid"); return 0; }
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true   # || true: the launcher may run under set -e
+    rm -f -- "$ctl"
+    return 1
+}
+
+# nyia_gh_lock_release — drop every lock this shell holds (idempotent).
+nyia_gh_lock_release() {
+    local i
+    for i in "${!NYIA_GH_LOCK_CTLS[@]}"; do
+        : > "${NYIA_GH_LOCK_CTLS[i]}" 2>/dev/null || true
+        wait "${NYIA_GH_LOCK_PIDS[i]}" 2>/dev/null || true
+        rm -f -- "${NYIA_GH_LOCK_CTLS[i]}"
+    done
+    NYIA_GH_LOCK_CTLS=(); NYIA_GH_LOCK_PIDS=()
+}
+
+# nyia_gh_lock_release_when_up <container> — start right before `docker run`: releases the locks as soon as
+# Docker lists the container (its binds are resolved), or after 60 s. Runs apart from the launch.
+# Known limit: the 60 s is a cap, not a guarantee: a container that Docker has not listed by then (a very
+# slow start) no longer holds the lock, so a second launch could pick another shallow before the first
+# bind is resolved. Nothing is exposed or deleted by that (a shallow is only ever moved aside).
+nyia_gh_lock_release_when_up() {
+    [[ ${#NYIA_GH_LOCK_CTLS[@]} -gt 0 ]] || return 0
+    local ctl i
+    local -a ctls=("${NYIA_GH_LOCK_CTLS[@]}")
+    (
+        for (( i = 0; i < 300; i++ )); do
+            [[ -n "$(docker ps -q --filter "name=^$1\$" 2>/dev/null)" ]] && break
+            sleep 0.2
+        done
+        # -e: a launch that already released (and removed the control file) must not get an empty one back.
+        for ctl in "${ctls[@]}"; do [[ -e "$ctl" ]] && : > "$ctl"; done
+    ) >/dev/null 2>&1 </dev/null &
 }
 
 # _ghc_valid_date <v> — a calendar-shaped date git reads correctly (LC_ALL=C: byte classes).
@@ -146,6 +234,7 @@ _ghc_place_shallow() {
         return 0
     fi
     echo "build_protected_shallow_git: could not place the shallow at $dest safely; refusing." >&2
+    # Only the half-written NEW copy goes (the old shallow was moved aside before the build, Plan 450 R1).
     rm -rf -- "$dest"
     return 1
 }
@@ -179,6 +268,26 @@ verify_protected_shallow_git() {
     return 0
 }
 
+# _ghc_reuse_shallow <repo> <cutoff> <dest> [tag_sha] — Plan 450 R1. 0 = keep the shallow at <dest> (it
+# holds assistant commits nobody imported and was built for this same cutoff); 1 = build a fresh one,
+# the build moves the old one aside. WHY the check reads a private copy (_ghr_scan): the shallow is
+# written by the box. Not isolated or unreadable = not reused (it is moved aside, still kept).
+_ghc_reuse_shallow() {
+    local repo="$1" cutoff="$2" dest="$3" tag="${4:-}" pend rc=0 n="some"
+    [[ -d "$dest/.git" && ! -L "$dest" && ! -L "$dest/.git" ]] || return 1
+    declare -f _ghr_scan >/dev/null 2>&1 \
+        || source "$(dirname "${BASH_SOURCE[0]}")/git-history-reconcile.sh" 2>/dev/null || return 1
+    pend="$(_ghr_scan "$repo" "$dest")" || rc=$?
+    [[ "$rc" -eq 0 && -z "$pend" ]] && return 1     # nothing pending: refresh from the host
+    [[ "$rc" -ne 0 ]] || n="$(printf '%s\n' "$pend" | grep -c .)"
+    if [[ "$rc" -eq 0 && "$(_ghc_read_meta "$dest")" == "$cutoff"$'\t'"$tag" ]]; then
+        echo "git history cutoff: keeping the protected session that holds $n un-reconciled commit(s) (same cutoff); the box does not see newer host commits. Review: nyia git-history reconcile" >&2
+        return 0
+    fi
+    echo "git history cutoff: the protected session holding $n un-reconciled commit(s) was not reused (cutoff changed or not verifiable); it is moved aside, never deleted. Review: nyia git-history reconcile" >&2
+    return 1
+}
+
 # _ghc_copy_index_safely <src> <dst> — binary-safe copy through the no-follow writer.
 # Never fails the launch (the index copy was always best effort).
 _ghc_copy_index_safely() {
@@ -205,7 +314,11 @@ prepare_git_history_cutoff_mount() {
 
     [[ -z "$cutoff" ]] && return 0  # feature off — full history, today's behavior
 
-    if ! build_protected_shallow_git "$project_path" "$cutoff" "$dest" "$tag_sha"; then
+    # Plan 450 R1 (Q1 = reuse): over un-reconciled commits and the same cutoff the shallow stays.
+    local reused=1
+    if _ghc_reuse_shallow "$project_path" "$cutoff" "$dest" "$tag_sha"; then
+        reused=0
+    elif ! build_protected_shallow_git "$project_path" "$cutoff" "$dest" "$tag_sha"; then
         return 1  # fail-closed: caller must refuse to launch with the full .git
     fi
 
@@ -213,7 +326,9 @@ prepare_git_history_cutoff_mount() {
     # Plan 373 R0: best effort, but never through a symlink at either end: a planted
     # source link would copy a host file into the container-visible shallow, and a
     # destination link would overwrite a host file.
-    if [[ -f "$project_path/.git/index" ]]; then
+    # A REUSED shallow keeps its own index: its HEAD is the assistant's pending commit, and the real
+    # index (the pre-commit state) over it would show that commit as staged reverted (Plan 450 R1/Q1).
+    if [[ "$reused" -eq 1 && -f "$project_path/.git/index" ]]; then
         _ghc_copy_index_safely "$project_path/.git/index" "$dest/.git/index"
     fi
 

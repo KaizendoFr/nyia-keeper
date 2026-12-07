@@ -60,13 +60,17 @@ nav:
   - Features:
       - Branch Management: BRANCH_MANAGEMENT.md
       - Profiles (accounts & personas): PROFILES.md
+      - Roles (dev, ops, DBA, general): ROLES.md
       - Workspace Mode: WORKSPACE.md
       - Team Sharing: TEAM_SHARING.md
+      - Add-ons (host scripts): ADDONS.md
+      - Share a workspace with your team: SHARE_WORKSPACE.md
       - Output style and accessibility: OUTPUT_STYLE.md
+      - Talk-to-me rules (copy them): TALK_TO_ME_RULES.md
       - Mount Exclusions: MOUNT_EXCLUSIONS.md
       - Flavors & Overlays: USER_GUIDE_FLAVORS_OVERLAYS.md
       - Git History Cutoff: GIT_HISTORY_CUTOFF.md
-      - Autoreview (Nyia Mesh): MESH.md
+      - Autoreview: AUTOREVIEW.md
       - Network Egress:
           - Overview: NETWORK_EGRESS.md
           - Test Sidecar Access: SIDECAR_ACCESS.md
@@ -90,4 +94,6 @@ exclude_docs: |
   RELEASE_OPS.md
   IMAGE_NAMING.md
   flavor-system.md
+  AUTOMATE_CONTRACT.md
+  MESH.md
   requirements.txt

@@ -10,6 +10,9 @@
 # narrowing or neutral value is used as today, with no record. The gate reads each file ONCE and the
 # consumer uses those same bytes (R5b): settings through _NYIA_PT_TEXT (parse_config_file), the
 # exclusions through a host-private snapshot, the overlay through a host-private copy.
+# Plan 436: a project role file (.nyiakeeper/roles/<name>.md) becomes the role text of the next session's
+# prompt, so it is gated the same way, over its whole bytes (nyia_pt_gate_role). Unlike the values above
+# an unapproved one never stops a launch: the next role file in the lookup order is used.
 #
 # The classification (R1, decisions.md D-20261103-388-inventory):
 #   WIDENING  NYIA_COMMAND_MODE=full over a safe baseline (levels 2-5); NYIA_NETWORK_EGRESS_POLICY=off
@@ -38,7 +41,7 @@ declare -gA _NYIA_PT_TAGSHA   # "<project>|<tag>" -> the commit that tag named w
 declare -gA _NYIA_PT_NOTICED  # path -> 1 once its notice was printed
 
 # The assistants a cross-assistant file is checked for when no launch names them (`nyia config project`).
-NYIA_PT_ASSISTANTS="claude codex opencode vibe"
+NYIA_PT_ASSISTANTS="claude codex opencode opencodev2 vibe"
 
 # === SEAMS (tests override them) ===
 _nyia_pt_tty() { [[ -t 0 && -t 2 ]]; }
@@ -196,6 +199,10 @@ nyia_pt_baseline() {
         NYIA_GIT_HISTORY_CUTOFF)
             v="$(_nyia_pt_global_value NYIA_GIT_HISTORY_CUTOFF)"
             ;;
+        NYIA_ADDONS_ENABLED)
+            v="$(_nyia_pt_global_value NYIA_ADDONS_ENABLED)"
+            [[ "$v" == true ]] || v=false
+            ;;
         *) v="" ;;
     esac
     printf '%s' "$v"
@@ -252,6 +259,10 @@ nyia_pt_entry() {
                 *) printf '!' ;;                               # an invalid value acts as off
             esac
             ;;
+        NYIA_ADDONS_ENABLED)   # Plan 458 R15: host scripts become usable in this project
+            base="$(nyia_pt_baseline NYIA_ADDONS_ENABLED)"
+            [[ "$v" == true && "$base" != true ]] && printf 'NYIA_ADDONS_ENABLED=true'
+            ;;
         NYIA_GIT_HISTORY_CUTOFF)
             base="$(nyia_pt_baseline NYIA_GIT_HISTORY_CUTOFF)"
             [[ -n "$base" && "$v" != "$base" ]] || return 0   # unset baseline: anything narrows; equal: neutral
@@ -269,12 +280,112 @@ nyia_pt_entry() {
     return 0
 }
 
+# === THE LAST APPROVED CUTOFF (Plan 450 R9, owner decision Q5 = A) ===
+# WHY: a session can delete or edit a project's nyia.conf, so the cutoff a project HAD is not in any file the
+# box can write. The host keeps the last EFFECTIVE cutoff (project or global: whichever the launch used) as a
+# trust record beside the others, in the host-private run dir. Removing it, or moving the date earlier,
+# is widening: the next launch asks, before any mount. Any other change is recorded without a question.
+
+# _nyia_pt_cutoff_canon <repo> <value> — prints the value as the record keeps it: a date as it is, a tag as
+# "tag:<name>@<commit sha>" (the commit the host resolved ONCE). 1 = neither a valid date nor a resolvable tag.
+_nyia_pt_cutoff_canon() {
+    local sha
+    if _nyia_pt_is_date "$2"; then printf '%s' "$2"; return 0; fi
+    _nyia_pt_date_shaped "$2" && return 1                  # out of range: git would keep all history
+    sha="$(nyia_pt_tag_sha "$1" "$2")" || return 1
+    printf 'tag:%s@%s' "$2" "$sha"
+}
+
+# _nyia_pt_cutoff_weaker <last> <now> <valid> — 0 (= ask) unless <now> is PROVABLY not weaker than <last>
+# ("" = none). Provable = nothing was recorded, or both are valid dates and <now> is the same or later.
+# Anything else (date to tag, tag to date, tag to tag, an invalid value, a removal) cannot be compared.
+_nyia_pt_cutoff_weaker() {
+    [[ -n "$1" ]] || return 1
+    [[ "$3" == 1 && -n "$2" ]] || return 0
+    _nyia_pt_is_date "$1" && _nyia_pt_is_date "$2" && ! [[ "$2" < "$1" ]] && return 1
+    return 0
+}
+
+# _nyia_pt_cutoff_last <project> <name> — REPLY = the recorded cutoff ("" = none recorded). 1 = no record
+# (never launched with one): nothing to compare with. 2 = a record file is there but does not verify
+# (unreadable, altered): the caller asks, it never overwrites it silently.
+_nyia_pt_cutoff_last() {
+    local aw rc=0
+    REPLY=""
+    _nyia_pt_side_read "$1" "$2.w" || {
+        local pp; pp="$(_nyia_trust_path_peek "$1" "$2.w")" 2>/dev/null || return 1
+        [[ -e "$pp" || -L "$pp" ]] && return 2
+        return 1
+    }
+    aw="$REPLY"
+    _nyia_pt_payload "cutoff" "$aw" | nyia_trust_record_check "$1" "$2" || rc=$?
+    (( rc == 0 )) || return 2
+    case "$aw" in set:*) REPLY="${aw#set:}" ;; *) REPLY="" ;; esac
+}
+
+# nyia_pt_gate_cutoff <repo> <effective cutoff> — 0 = go on (and the record now holds <cutoff>), 1 = refuse.
+nyia_pt_gate_cutoff() {
+    local repo="$1" now="$2" name last="" canon="" valid=1 rec="none" lrc=0
+    name="$(_nyia_pt_name cutoff "$repo")" || { _nyia_pt_say "cannot name the git history cutoff record of $(nyia_show_config_text "$repo"); refusing to launch."; return 1; }
+    if [[ -n "$now" ]]; then
+        # Resolve a tag HERE, not in the $(...) below: the cache it fills must live in this shell, so the
+        # launch's later tag check sees the sha that was recorded (resolved once per launch).
+        _nyia_pt_is_date "$now" || nyia_pt_tag_sha "$repo" "$now" >/dev/null 2>&1 || true
+        canon="$(_nyia_pt_cutoff_canon "$repo" "$now")" && rec="set:$canon" || valid=0
+    fi
+    _nyia_pt_cutoff_last "$repo" "$name" || lrc=$?
+    # A parallel launch of the same project (a --reviewer launch starts the session, its screens and its
+    # reviewer together) writes the value, then its MAC: read between the two, a sound record looks altered.
+    # MEASURED in test_codex_requirement_check. Read again a few times before calling it altered.
+    local tries=0
+    while (( lrc == 2 && tries < 10 )); do
+        sleep 0.2; tries=$((tries + 1)); lrc=0
+        _nyia_pt_cutoff_last "$repo" "$name" || lrc=$?
+    done
+    case "$lrc" in
+        0)
+            last="$REPLY"
+            [[ "$valid" -ne 1 || "$last" != "$canon" ]] || return 0
+            if _nyia_pt_cutoff_weaker "$last" "$canon" "$valid" && ! _nyia_pt_cutoff_confirm "$repo" "$last" "$now"; then
+                return 1
+            fi
+            ;;
+        2)
+            _nyia_pt_say "the record of the git history cutoff of $(nyia_show_config_text "$repo") does not verify (altered or unreadable)."
+            _nyia_pt_cutoff_confirm "$repo" "(unknown)" "$now" || return 1
+            ;;
+    esac
+    # An invalid value is not recorded (the launch refuses it later, at the tag/date check).
+    [[ "$valid" -eq 1 ]] || return 0
+    # Not recorded yet (or an ok change): remember it. A write that fails must not block a launch that
+    # weakens nothing, but it is said once.
+    _nyia_pt_approve "$repo" "$name" cutoff "$rec" 2>/dev/null \
+        || _nyia_pt_say "could not record the git history cutoff of $(nyia_show_config_text "$repo")"
+    return 0
+}
+
+# _nyia_pt_cutoff_confirm <repo> <last> <now> — the question (or the refusal when nobody can answer).
+_nyia_pt_cutoff_confirm() {
+    local shown now="$3"
+    shown="$(nyia_show_config_text "$1")"
+    [[ -n "$now" ]] || now="(no cutoff)"
+    _nyia_pt_say "the git history cutoff of $shown was $(nyia_show_config_text "$2") at your last launch and is now $(nyia_show_config_text "$now")."
+    echo "  A container session can write the project config, so a weaker or removed cutoff needs your approval." >&2
+    if _nyia_pt_can_ask; then
+        _nyia_pt_ask "Launch with the weaker cutoff (more history visible to the box)?" && return 0
+        _nyia_pt_say "not launching. Restore the cutoff, or answer y to accept the new one."
+        return 1
+    fi
+    _nyia_pt_say "refusing to launch: no terminal to ask. Restore the cutoff, or launch in a terminal and approve the change."
+    return 1
+}
+
 # === SETTINGS FILES (nyia.conf, <assistant>.conf, private/ and shared/config/nyia.conf) ===
 
 # _nyia_pt_settings_keys <rel> — the keys a resolver reads from that file (the others are neutral there).
 _nyia_pt_settings_keys() {
     case "$1" in
-        .nyiakeeper/nyia.conf) echo "NYIA_COMMAND_MODE NYIA_NETWORK_EGRESS_POLICY NYIA_GIT_HISTORY_CUTOFF" ;;
+        .nyiakeeper/nyia.conf) echo "NYIA_COMMAND_MODE NYIA_NETWORK_EGRESS_POLICY NYIA_GIT_HISTORY_CUTOFF NYIA_ADDONS_ENABLED" ;;
         *) echo "NYIA_COMMAND_MODE" ;;
     esac
 }
@@ -752,6 +863,80 @@ nyia_pt_gate_overlay() {
     tmp="$(mktemp)" || return 1
     printf '%s' "$text" > "$tmp" || { rm -f -- "$tmp"; return 1; }
     REPLY="$tmp"
+}
+
+# === PROJECT ROLE FILES (Plan 436 R10-R12) ===
+
+# _nyia_pt_role_name <role> — the record name of the project role file .nyiakeeper/roles/<role>.md.
+_nyia_pt_role_name() { _nyia_pt_name role ".nyiakeeper/roles/$1.md"; }
+
+# nyia_pt_role_has_record <project> <role> — 0 when this host holds a record for that project role file.
+# Looks at the record's own path only: the role file is not opened and nothing is created.
+nyia_pt_role_has_record() {
+    local name path
+    name="$(_nyia_pt_role_name "$2")" || return 1
+    path="$(_nyia_trust_path_peek "$1" "$name")" || return 1
+    [[ -f "$path" && ! -L "$path" ]]
+}
+
+# _nyia_pt_role_show_change <project> <record name> <copy> — what the user is asked to approve: the lines
+# that changed since the last approved copy when that copy still matches its record, else the whole file.
+_nyia_pt_role_show_change() {
+    local project="$1" name="$2" file="$3" old_path old=""
+    if old_path="$(_nyia_trust_path_peek "$project" "$name.copy")" && old="$(mktemp)" \
+        && nyia_safe_read_file "$old_path" > "$old" 2>/dev/null \
+        && nyia_trust_record_check "$project" "$name" < "$old" 2>/dev/null; then
+        echo "  Changes since your last approval:" >&2
+        _nyia_pt_show "$(diff -- "$old" "$file" | grep '^[<>]' | sed 's/^</removed:/; s/^>/added:  /')"
+    else
+        echo "  The whole file:" >&2
+        _nyia_pt_show "$(cat -- "$file")"
+    fi
+    [[ -z "$old" ]] || rm -f -- "$old"
+}
+
+# nyia_pt_gate_role <project> <role> <copy> [launch|check] — the gate for the project role file
+# .nyiakeeper/roles/<role>.md. A session can write that file, and it would become the role of the NEXT
+# session: it is used only when this host approved its exact bytes (the record, plus a host-private copy
+# of the approved bytes for the next diff).
+# <copy> = the host-private copy the launcher made in its ONE read of the file (nyia_role_read). The
+# record, the diff and the composer all use those bytes; the source is never opened here. "" = the file is
+# gone: its record is revoked, so a later restore of the old bytes is asked again (as _nyia_pt_revoke).
+# Unapproved (new or changed): at a terminal, the change is shown and "Use this project role?" is asked;
+# "no" or no terminal = not used, with one notice. NEVER fatal, unlike the overlay gate: 1 = not usable at
+# the project level, and the caller goes on to the global, then the built-in role of that name.
+# check (--status): no question, no notice, no write.
+nyia_pt_gate_role() {
+    local project="$1" role="$2" file="${3:-}" mode="${4:-launch}"
+    local rel=".nyiakeeper/roles/$2.md" name rc=0 shown
+    name="$(_nyia_pt_role_name "$role")" || return 1
+    if [[ -z "$file" ]]; then
+        [[ "$mode" == check ]] || _nyia_pt_revoke "$project" "$name"
+        return 1
+    fi
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    nyia_trust_record_check "$project" "$name" < "$file" || rc=$?
+    _nyia_pt_hook "role-after-check:$role"
+    (( rc == 0 )) && return 0
+    [[ "$mode" == check ]] && return 1
+    shown="$(nyia_show_config_text "$rel")"
+    if ! _nyia_pt_can_ask; then
+        _nyia_pt_notice "$project/$rel" "not using the project role file $shown: not approved on this host (launch in a terminal to approve it)"
+        return 1
+    fi
+    _nyia_pt_say "the project role file $shown is not approved on this host. A container session can write it, and it sets the role of your next sessions in this project."
+    _nyia_pt_role_show_change "$project" "$name" "$file"
+    _NYIA_PT_NOTICED[$project/$rel]=1
+    if ! _nyia_pt_ask "Use this project role?"; then
+        _nyia_pt_say "not using it."
+        return 1
+    fi
+    # Copy first (temp + rename), then the record: a crash between leaves a mismatch, never an approval.
+    if _nyia_pt_side_write "$project" "$name.copy" < "$file" && nyia_trust_record_put "$project" "$name" < "$file"; then
+        return 0
+    fi
+    _nyia_pt_say "could not record the approval; not using the project role file."
+    return 1
 }
 
 # nyia_pt_overlay_hint <dockerfile> — the one hint line when a failed overlay build has a local COPY/ADD

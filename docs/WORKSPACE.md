@@ -72,7 +72,7 @@ The `.nyiakeeper/workspace.conf` file uses a simple line-based format. Each line
 # Directives (optional, key=value format)
 sync_branches=true
 
-# Repository entries: <path> <ro|rw>
+# Repository entries: <path> <ro|rw|rw+local>
 ~/projects/repo1                  rw    # Read-write — full git guards
 ~/projects/api-specs              ro    # Read-only — no git needed
 /absolute/path/to/docs            ro    # Non-git dir OK for ro
@@ -86,6 +86,7 @@ sync_branches=true
 | Mode | Mount | Git Required? | Branch Sync? | Use For |
 |------|-------|---------------|--------------|---------|
 | `rw` | Read-write | Yes (must be git repo) | When enabled | Repos you edit |
+| `rw+local` | Read-write | Yes (must be git repo) | When enabled | A repo you edit here AND open alone as a local project ([details](#a-repo-that-is-also-a-local-project)) |
 | `ro` | Read-only | No | No | Reference material, docs, specs |
 
 ### Directives
@@ -105,6 +106,7 @@ Directives can appear anywhere in the file (before, after, or between repo entri
 - Mode is case-insensitive (`RO`, `ro`, `Ro` all work)
 - Inline comments are NOT supported — use comment-only lines instead
 - Old-format lines (path only, no `ro`/`rw`) produce a clear error
+- Another mode (a typo such as `rw+locl`, or `ro+local`) refuses the launch
 
 ### Requirements
 - Each path must be a valid directory
@@ -154,13 +156,13 @@ consolidated=true
 | Plans | the root's | the member's |
 | Files in an rw member | `.nyiakeeper-workspace-member` only | control files |
 | Member mount | `/workspace-repos/<id>` | `/workspace-repos/<name>-<hash>` |
-| Direct launch in an rw member | refused | allowed |
+| Direct launch in an rw member | refused (allowed for `rw+local`) | allowed |
 
 - **Id**: the directory name, lowercased, other characters as hyphens, 1 to 40 characters. An invalid id or two members with one id refuse the launch.
 - **Nesting**: a member inside the root, the root inside a member, or a member inside a member refuses.
 - **Marker**: `.nyiakeeper-workspace-member`, written at first launch in each rw member and excluded through `.git/info/exclude`. To leave: remove the member from the root's `workspace.conf` and delete the marker.
 - **Hidden**: if present in a member, rw or ro, these are covered by a read-only placeholder, and the launch prints one line per member: `.nyiakeeper`, `.claude`, `.codex`, `.opencode`, `.vibe`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `OPENCODE.md`, `VIBE.md`, `GEMINI.md`. A team's `CLAUDE.md` is therefore not read in the session. A symlink at one of these paths refuses the launch.
-- **Exclusions**: `<root>/.nyiakeeper/projects/<id>/exclusions.conf`, created at first launch, a placeholder in the box. A `!` line refuses the launch: a member's list can only hide more for now. A member's old `.nyiakeeper/exclusions.conf` no longer applies, and each launch says so. Nothing is moved or deleted.
+- **Exclusions**: `<root>/.nyiakeeper/projects/<id>/exclusions.conf`, created at first launch, a placeholder in the box. A `!` line refuses the launch: a member's list can only hide more for now. A member's old `.nyiakeeper/exclusions.conf` no longer applies, and each launch says so (an `rw+local` member's own list does apply: see below). Nothing is moved or deleted.
 - **Notes**: `<root>/.nyiakeeper/projects/<id>/context.md`.
 - **Sharing**: the root's `.gitignore` shares `projects/*/exclusions.conf` and `projects/*/context.md`.
 - **Git history cutoff**: the root's setting applies to members.
@@ -171,6 +173,82 @@ Direct launch in an rw member:
 ```
 Nyia refuses to start: this project is a member of a consolidated workspace. Its Nyia state lives in the parent project. Open the parent, or remove this project from the parent's workspace.conf and delete .nyiakeeper-workspace-member.
 ```
+
+### A Repo That Is Also a Local Project
+
+In a consolidated workspace a plain `rw` member is refused as a local project (the marker). Mode
+`rw+local` lets one repo be both: a member of this workspace, and a project you open alone (with or
+without `--hide`). It is set per member, in the root's `workspace.conf`, on the host:
+
+```
+consolidated=true
+/home/me/code/nyia-automate rw+local
+/home/me/code/api-spec ro
+```
+
+Only you set it: `workspace.conf` is read-only in the box, and a changed file asks for your approval again
+at the next launch. In a workspace that is not consolidated, `rw+local` is plain `rw` (its members are local
+projects already).
+
+What each launch uses:
+
+| | Workspace launch (the root) | Local launch (the repo alone) |
+|---|---|---|
+| Nyia state | `<root>/.nyiakeeper/projects/<id>/` | the repo's own `.nyiakeeper/` |
+| Exclusions | the root's `projects/<id>/exclusions.conf` AND the repo's own `.nyiakeeper/exclusions.conf` | the repo's own |
+| The repo's `.nyiakeeper/` | hidden, read-only | used |
+
+No state is moved or merged.
+
+- **No marker**: an `rw+local` member gets no `.nyiakeeper-workspace-member`.
+- **Exclusions union**: the repo's own list hides too in the workspace box, through the same approval
+  check as at a local launch. It can only hide more: an approved `!` line refuses the workspace launch, an
+  unapproved one is not used, and a removed approved line stays hidden until you approve the change. Each
+  launch prints one warning line per member whose own list adds patterns, with the count:
+  ```
+  Warning: workspace member nyia-automate (rw+local): its own exclusions.conf adds 3 pattern(s) to what this session hides.
+  ```
+  `--verbose` lists each pattern and its file.
+- **Pre-created folder**: when the repo has no `.nyiakeeper/`, the launch creates an EMPTY one on the
+  host, so the box sees it read-only and cannot create one for your next local launch. No ignore rule is
+  written: git does not show an empty folder. A link or a file at `.nyiakeeper` refuses the launch. The
+  launch records the folder's device and inode (and, for a folder it created, that it is still empty) and
+  checks them again right before `docker run`: a replaced folder stops the launch.
+- **Other paths a session can create**: `.claude/`, `.codex/`, `.opencode/`, `.vibe/`, `.mcp.json`,
+  `CLAUDE.md` and the other prompt files are hidden when they exist, but one that is absent at launch can
+  be created by the workspace session, and your next local launch reads it (like any file a local session
+  of that repo writes). After the session (also after Ctrl-C or a kill signal the launcher can catch), one
+  warning line per member names those that appeared:
+  ```
+  Warning: /home/me/code/nyia-automate (rw+local member): CLAUDE.md appeared during this workspace session. A workspace session could have written them: check them before a local launch of this repo.
+  ```
+  The list is kept on the host, outside the box, until that check has warned you on a terminal. While it
+  is kept (the workspace session still runs, its launcher was killed, or the warning went to a log or a
+  closed terminal), each local launch of the repo looks at it: when one of those paths now exists, the
+  launch stops once and names it; the launch after it goes on. Nyia never deletes them. Not covered (an
+  accepted case): a file planted while a local session of the same repo is already running, and read by
+  that session.
+  Also kept: when the session's container still exists after the launcher's terminal went away (you
+  detached with `ctrl-p ctrl-q`, the docker client was killed, or the terminal was closed), or Docker cannot
+  say, the check does not run then and the list stays for the next launch. With `--reviewer`, the check runs
+  after the reviewer peers are stopped, and a peer keeps no list of its own. A file the session rewrites
+  after the one-time stop is not reported again for that repo: check it again yourself if the workspace
+  session still runs. A failed rewrite of the list keeps the list whole, so the stop can come once more.
+- **Old marker**: a member switched from `rw` to `rw+local` that still has the marker stops the launch.
+  The message lists every one of the paths above that exists in the repo: while it was a plain `rw`
+  member, earlier workspace sessions could write them. Check them, or move them away, then delete the
+  marker. Nyia deletes nothing. A repo that is `rw+local` in one consolidated workspace and plain `rw` in
+  another gets the marker from the second, and then this stop in the first: use `rw+local` in both.
+- **Nested workspaces are not supported**: a workspace whose box would see the members of another
+  workspace (an `rw+local` member that is itself a workspace root, for example). Its inner members get no
+  protection from the outer launch.
+
+**Known gap, for every mask** (owner decision): Nyia checks each hidden path on the host, then Docker mounts
+it a few milliseconds later. A session already running with write access to the repo (a local session of
+that repo, or another workspace that mounts it rw) could swap the path in that window. Measured with
+Docker 29 and runc 1.4: a link there is resolved inside the container, so it gains nothing outside the box's
+own mounts; the post-session check names a replaced `.nyiakeeper`. Such a session can already write the
+repo's files directly; the approval of every widening value (Plan 388) is the defence for that.
 
 ### Branch Naming
 
@@ -209,6 +287,17 @@ them by hand.
 | Exclusions applied | Yes | Yes |
 
 ## Limitations
+
+### `rw+local` members: what the end-of-session check does not see
+These are known limits, recorded on purpose (owner decision 2026-12-04):
+- **A detached session.** After a detach (`ctrl-p ctrl-q`) the container keeps running and keeps its
+  record. A new workspace launch of the same root clears the records it finds, that one included, so a
+  file the detached session writes after that is not reported.
+- **Ctrl-C while the reviewer peers stop.** The end check can run before every peer is gone. Peers mount
+  the project read-only.
+- **A hung Docker daemon.** The running-container check calls `docker ps` with no time limit, so a hung
+  daemon holds the end of the session.
+- **`--shell` sessions** do not run the running-container check.
 
 ### RAG (Codebase Search)
 RAG is automatically disabled in workspace mode. Multi-repository indexing is not yet supported. You'll see a warning:
@@ -389,6 +478,23 @@ This gives you scoped access WITH full git functionality.
 Alternatively, add the subdirectory as read-only if you don't need git operations:
 ```
 ~/monorepo/packages/my-service    ro
+```
+
+## Sync a member with an add-on
+
+A member repository whose git cannot be mounted can be kept in step by a host script: an
+[add-on](ADDONS.md) that compares the workspace root with a member and copies the differences, same
+folder layout on both sides. `nyia addon run` hands it `NYIA_PROJECT_ROOT` and, for an approved workspace,
+`NYIA_WORKSPACE_MEMBERS` (one real path per line).
+
+```bash
+#!/usr/bin/env bash
+# ~/.config/nyiakeeper/addons/sync-member/run   (ADDON.md next to it, see ADDONS.md)
+set -eu
+member="${1:?usage: nyia addon run sync-member <member path>}"
+printf '%s\n' "${NYIA_WORKSPACE_MEMBERS:-}" | grep -qxF -- "$member" || { echo "not a workspace member" >&2; exit 2; }
+diff -rq "$NYIA_PROJECT_ROOT" "$member" --exclude=.git --exclude=.nyiakeeper || true   # review first
+rsync -a --exclude=.git --exclude=.nyiakeeper "$NYIA_PROJECT_ROOT"/ "$member"/
 ```
 
 ## Best Practices

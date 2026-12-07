@@ -708,6 +708,7 @@ nyia_git_launch_gate() {
         return 1
     fi
     [[ "$rc" -ne 128 ]] || return 0
+    _NYIA_GSE_WAS_REPO+="$1"$'\n'   # the session end must not lose a repo whose .git vanished
     # First: Nyia's old hook is not something for the user to approve.
     [[ -z "${NYIA_HG_COMMON:-}" ]] || nyia_git_legacy_hook_cleanup "$NYIA_HG_COMMON"
     if [[ "$rc" -eq 3 ]]; then
@@ -781,31 +782,246 @@ nyia_git_trust_gate() {
 
 # nyia_git_session_end_check <repo> — R5, R4g: tell the user before the prompt returns. The record
 # stays as it was, so the next launch asks. No record on a repo the launch skipped: no news.
+# Plan 383 R10: 0 ok, 1 changed (warned), 2 skipped (could not be compared), 128 not a git repo.
 nyia_git_session_end_check() {
     local rc=0
-    nyia_git_exec_surface "$1" || return 0
+    nyia_git_exec_surface "$1" || return 128
     nyia_trust_record_check "$1" "$NYIA_GIT_TRUST_NAME" <<<"$NYIA_GES_FINGERPRINT" || rc=$?
     [[ "$rc" -ne 0 ]] || return 0
     if [[ "${#NYIA_GES_FINDINGS[@]}" -eq 0 ]]; then
         nyia_trust_record_put "$1" "$NYIA_GIT_TRUST_NAME" <<<"$NYIA_GES_FINGERPRINT" || true
         return 0
     fi
-    [[ "$rc" -ne 2 ]] || ! nyia_host_git_skipped "$1" || return 0
+    [[ "$rc" -ne 2 ]] || ! nyia_host_git_skipped "$1" || return 2
     {
         echo ""
         echo "Nyia Keeper: WARNING: during this session, $1 changed what your git can run:"
         _nyia_gt_print_findings
         echo "Do not run git there, and close editors that poll it, until you have checked this. The next launch will ask."
     } >&2
+    return 1
 }
 
-# nyia_git_session_end_checks <project> — the project and each rw workspace repo.
+# _nyia_gse_one <repo> — one repo's check, folded into the launch result: changed > skipped > ok.
+# A directory that is no git repo was not checked: no line, no effect on the result. WHY the
+# exception: a repo the launch gate saw as git and that is no repo now (its .git removed or broken
+# during the session) could not be compared. Dropping it would let another clean repo read `ok`.
+_nyia_gse_one() {
+    local rc=0 word
+    nyia_git_session_end_check "$1" || rc=$?
+    if [[ "$rc" -eq 128 ]] && _nyia_gse_was_repo "$1"; then
+        echo "Nyia Keeper: WARNING: $(nyia_show_config_text "$1") was a git repository at launch and is not one now. Check it before you run git there." >&2
+        rc=2
+    fi
+    case "$rc" in 0) word=ok ;; 1) word=changed ;; 2) word=skipped ;; *) return 0 ;; esac
+    _NYIA_GSE_LINES+="git-exec-surface $word $(nyia_launch_pct_encode "$1")"$'\n'
+    case "$word:$_NYIA_GSE_RESULT" in
+        changed:*|skipped:ok|skipped:|ok:) _NYIA_GSE_RESULT="$word" ;;
+    esac
+}
+
+# _nyia_gse_was_repo <dir> — 0 when the launch gate saw <dir> as a git repo (exact path match).
+_nyia_gse_was_repo() {
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" && "$line" == "$1" ]] && return 0
+    done <<<"$_NYIA_GSE_WAS_REPO"
+    return 1
+}
+
+# nyia_git_session_end_checks <project> — the project and each rw workspace repo, then the launch's
+# audit file (Plan 383 R10). Always 0: the audit never changes the launch's exit code.
 nyia_git_session_end_checks() {
     local i
-    nyia_git_session_end_check "$1" || true
+    _NYIA_GSE_RESULT=""; _NYIA_GSE_LINES=""
+    _nyia_gse_one "$1"
     for i in "${!WORKSPACE_REPOS[@]}"; do
-        [[ "${WORKSPACE_REPO_MODES[i]:-rw}" == ro ]] || nyia_git_session_end_check "${WORKSPACE_REPOS[i]}" || true
+        [[ "${WORKSPACE_REPO_MODES[i]:-rw}" == ro ]] || _nyia_gse_one "${WORKSPACE_REPOS[i]}"
     done
+    nyia_launch_status_finish "${_NYIA_GSE_RESULT:-skipped}" "$_NYIA_GSE_LINES"
+    return 0
+}
+
+# === Plan 383 R10: THE PER-LAUNCH AUDIT FILE ===
+# A driver cannot act on a stderr warning, so each launch also writes one status file it can read:
+# <project state dir>/session-end/<id>.status. Host-owned (never the project mount), 0700 dir, 0600
+# file, temp + ln/rename, no link followed. Format and meaning: docs/AUTOMATE_CONTRACT.md section 7.
+NYIA_LAUNCH_ID=""; NYIA_LAUNCH_STATUS_FILE=""; NYIA_LAUNCH_STARTED=""
+NYIA_LAUNCH_KEEP_DONE=50
+_NYIA_GSE_RESULT=""; _NYIA_GSE_LINES=""; _NYIA_GSE_WAS_REPO=""
+
+# nyia_launch_id_valid <id> — the C locale: under a UTF-8 collation [A-Za-z] also matches accented letters.
+nyia_launch_id_valid() {
+    local -x LC_ALL=C
+    [[ "${1:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+}
+
+# _nyia_launch_new_id — <UTC timestamp>-<8 random hex>. A seam for the collision tests.
+_nyia_launch_new_id() {
+    local hex
+    hex="$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [[ "$hex" =~ ^[0-9a-f]{8}$ ]] || return 1
+    printf '%s-%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$hex"
+}
+
+# nyia_launch_pct_encode <text> — every byte outside [A-Za-z0-9._/-] as %XX (uppercase), so a line
+# splits on single spaces whatever the path holds (space, newline, %, non-ASCII). Per byte: C locale.
+nyia_launch_pct_encode() {
+    local -x LC_ALL=C
+    local s="$1" out="" c i
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        if [[ "$c" == [A-Za-z0-9._/-] ]]; then out+="$c"; else printf -v c '%%%02X' "'$c"; out+="$c"; fi
+    done
+    printf '%s' "$out"
+}
+
+# _nyia_launch_status_dir <project> [avoid_dir]... — <state dir>/session-end, 0700, refused if a link.
+_nyia_launch_status_dir() {
+    local state
+    declare -F nyia_project_state_dir >/dev/null 2>&1 || return 1
+    state="$(nyia_project_state_dir "$@" 2>/dev/null)" || return 1
+    _nyia_prepare_run_dir "$state/session-end" 2>/dev/null || return 1
+    printf '%s/session-end\n' "$state"
+}
+
+# _nyia_launch_tmp <dir> <body> — a fresh 0600 file in <dir> holding <body>; prints its path. The
+# name never ends in .status, so rotation and readers never see a half-written file.
+_nyia_launch_tmp() {
+    local tmp
+    tmp="$(umask 077; mktemp "$1/.launch.XXXXXXXX.tmp" 2>/dev/null)" || return 1
+    printf '%s' "$2" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    printf '%s\n' "$tmp"
+}
+
+# _nyia_launch_try_reserve <dir> <id> — 0 reserved, 1 the name is taken, 2 nothing could be written.
+# WHY the check before ln: `ln` into an existing directory would create the link INSIDE it.
+_nyia_launch_try_reserve() {
+    local f="$1/$2.status" tmp rc=0
+    [[ ! -e "$f" && ! -L "$f" ]] || return 1
+    tmp="$(_nyia_launch_tmp "$1" "state=running launch=$2 started=$NYIA_LAUNCH_STARTED pid=$$"$'\n')" || return 2
+    ln -n "$tmp" "$f" 2>/dev/null || rc=1
+    rm -f "$tmp"
+    (( rc == 0 )) && return 0
+    [[ -e "$f" || -L "$f" ]] && return 1
+    return 2
+}
+
+# _nyia_launch_reserved <dir> — this launch owns <dir>/<id>.status; say where it is.
+_nyia_launch_reserved() {
+    NYIA_LAUNCH_STATUS_FILE="$1/$NYIA_LAUNCH_ID.status"
+    echo "Nyia launch id: $NYIA_LAUNCH_ID" >&2
+    echo "Nyia launch audit: $NYIA_LAUNCH_STATUS_FILE" >&2
+}
+
+# _nyia_launch_reserve_given <dir|""> — a caller-given id asked for an audit: no audit = no launch.
+_nyia_launch_reserve_given() {
+    local rc=0
+    NYIA_LAUNCH_ID="$NYIA_LAUNCH_ID_CLI"
+    nyia_launch_id_valid "$NYIA_LAUNCH_ID" || { echo "Nyia refuses to start: invalid --launch-id (allowed: A-Z a-z 0-9 . _ -, 1 to 64)" >&2; return 1; }
+    if [[ -z "$1" ]]; then rc=2; else _nyia_launch_try_reserve "$1" "$NYIA_LAUNCH_ID" || rc=$?; fi
+    case "$rc" in
+        0) _nyia_launch_reserved "$1" ;;
+        1) echo "Nyia refuses to start: launch id in use: $NYIA_LAUNCH_ID" >&2; return 1 ;;
+        *) echo "Nyia refuses to start: the launch audit for --launch-id $NYIA_LAUNCH_ID cannot be written" >&2; return 1 ;;
+    esac
+}
+
+# _nyia_launch_reserve_generated <dir|""> — a collision is retried (3 ids, then refuse); an unwritable
+# dir is one warning and a launch with no audit file (the end step then writes nothing).
+_nyia_launch_reserve_generated() {
+    local i rc=2
+    for i in 1 2 3; do
+        NYIA_LAUNCH_ID="$(_nyia_launch_new_id)" || { rc=2; break; }
+        [[ -n "$1" ]] || { rc=2; break; }
+        rc=0; _nyia_launch_try_reserve "$1" "$NYIA_LAUNCH_ID" || rc=$?
+        (( rc == 0 )) && { _nyia_launch_reserved "$1"; return 0; }
+        (( rc == 1 )) || break
+    done
+    if (( rc == 1 )); then echo "Nyia refuses to start: 3 generated launch ids were all in use" >&2; return 1; fi
+    echo "Nyia Keeper: warning: no launch audit file for this launch (the audit directory is not writable)" >&2
+    [[ -z "$NYIA_LAUNCH_ID" ]] || echo "Nyia launch id: $NYIA_LAUNCH_ID" >&2
+    return 0
+}
+
+# nyia_launch_reserve <project> [avoid_dir]... — before the container starts. 0 = go on, 1 = refuse.
+# A caller-given id comes from --launch-id (NYIA_LAUNCH_ID_CLI, set by the parser, never exported).
+nyia_launch_reserve() {
+    local dir=""
+    NYIA_LAUNCH_ID=""; NYIA_LAUNCH_STATUS_FILE=""; NYIA_LAUNCH_STARTED="$(date +%s)"
+    dir="$(_nyia_launch_status_dir "$@")" || dir=""
+    if [[ -n "${NYIA_LAUNCH_ID_CLI:-}" ]]; then _nyia_launch_reserve_given "$dir"; return; fi
+    _nyia_launch_reserve_generated "$dir"
+}
+
+# _nyia_launch_flock <fd> <seconds> — flock(1), else perl on the same fd (macOS has no flock).
+_nyia_launch_flock() {
+    if type -P flock >/dev/null 2>&1; then flock -w "$2" "$1" 2>/dev/null; return; fi
+    type -P perl >/dev/null 2>&1 || return 1
+    perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or exit 1;
+        for (0 .. $ARGV[1] * 10) { exit 0 if flock($f, LOCK_EX | LOCK_NB); select(undef, undef, undef, 0.1) } exit 1' "$1" "$2" 2>/dev/null
+}
+
+# _nyia_launch_locked <dir> <fn> [arg]... — <fn> holding the dir's lock: the rewrite and the rotation
+# of every launch are serialized, so no rotation removes a file another launch is writing.
+_nyia_launch_locked() {
+    local dir="$1" fd rc=0
+    shift
+    [[ ! -L "$dir/.lock" ]] || return 1
+    # The group, not exec, takes 2>/dev/null: on a bare exec it would silence the shell for good.
+    { exec {fd}>>"$dir/.lock"; } 2>/dev/null || return 1
+    _nyia_launch_flock "$fd" 10 || { exec {fd}>&-; return 1; }
+    "$@" || rc=$?
+    exec {fd}>&-
+    return "$rc"
+}
+
+# _nyia_launch_is_ours <file> — still the exact line this launch reserved (a regular file, no link).
+_nyia_launch_is_ours() {
+    local first=""
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    IFS= read -r first < "$1" || return 1
+    [[ "$first" == "state=running launch=$NYIA_LAUNCH_ID started=$NYIA_LAUNCH_STARTED pid=$$" ]]
+}
+
+# _nyia_launch_rewrite <result> <repo lines> — temp + rename over the file this launch reserved only.
+_nyia_launch_rewrite() {
+    local f="$NYIA_LAUNCH_STATUS_FILE" tmp body
+    _nyia_launch_is_ours "$f" || return 1
+    body="state=done launch=$NYIA_LAUNCH_ID started=$NYIA_LAUNCH_STARTED finished=$(date +%s) result=$1"$'\n'"$2"
+    tmp="$(_nyia_launch_tmp "${f%/*}" "$body")" || return 1
+    mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    _nyia_launch_rotate "${f%/*}"
+}
+
+# _nyia_launch_done_list <dir> — "<finished> <id>" for each well-formed done file named <id>.status.
+_nyia_launch_done_list() {
+    local -x LC_ALL=C
+    local f line re='^state=done launch=([A-Za-z0-9._-]{1,64}) started=[0-9]+ finished=([0-9]+) '
+    for f in "$1"/*.status "$1"/.*.status; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        IFS= read -r line < "$f" || continue
+        [[ "$line" =~ $re && "${f##*/}" == "${BASH_REMATCH[1]}.status" ]] || continue
+        printf '%s %s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+    done
+}
+
+# _nyia_launch_rotate <dir> — keep the newest NYIA_LAUNCH_KEEP_DONE done files (finished=, then the id in
+# C byte order); a running file is never listed, so never removed. Runs under the lock.
+_nyia_launch_rotate() {
+    local -x LC_ALL=C
+    local fin id
+    _nyia_launch_done_list "$1" | sort -k1,1nr -k2,2r | tail -n +"$(( NYIA_LAUNCH_KEEP_DONE + 1 ))" \
+        | while read -r fin id; do rm -f -- "$1/$id.status"; done
+}
+
+# nyia_launch_status_finish <result> <repo lines> — the end of the launch. Nothing reserved: nothing
+# written. A failure is one warning: the launch exit code never depends on the audit.
+nyia_launch_status_finish() {
+    [[ -n "$NYIA_LAUNCH_STATUS_FILE" ]] || return 0
+    _nyia_launch_locked "${NYIA_LAUNCH_STATUS_FILE%/*}" _nyia_launch_rewrite "$1" "$2" \
+        || echo "Nyia Keeper: warning: could not write the launch audit $NYIA_LAUNCH_STATUS_FILE (it stays state=running: not checked)" >&2
+    return 0
 }
 
 # === R4: THE HOOK NYIA USED TO INSTALL ===

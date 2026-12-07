@@ -19,10 +19,18 @@ finished set.
 
 ## Good to know
 
-- **Base skills still appear.** Nyia Keeper's base prompt and the assistant's built-in
+- **Base skills still appear.** Nyia Keeper's core prompt and the assistant's built-in
   developer-workflow skills (code review, planning, etc.) are installed in the container
   and are always present — a profile cannot remove them. This template only ADDS a
   friendly layer on top.
+- **The role is separate.** A persona adds YOUR content; it does not change the session's
+  role. The default role is `dev`, with developer rules. For work that is not about
+  software, also select the `general` role:
+
+      nyia config project role=general     # every launch of this project
+      nyia-claude --role general           # one launch
+
+  See docs/ROLES.md.
 - **It's yours to change.** Once seeded, this content lives in your profile
   (`profiles/<name>/`) and never syncs back to the template or to your default. Add,
   edit, or delete freely.

@@ -10,6 +10,8 @@ pre-flight assumption checks, per-step verification with checkpointing, mid-run
 regression detection, and a post-flight summary. Complements `/nyia-make-a-plan` (which
 creates plans) and `/nyia-run-plans` (which orchestrates multiple plans in parallel).
 
+Subagents (Plan 454): every subagent call names its model: `haiku` for a lookup, `sonnet` for reading or gathering; a floor in a persona file or skill table always wins.
+
 ## A) Parse & Load
 
 Parse the arguments and load the plan:

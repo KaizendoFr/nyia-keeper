@@ -126,13 +126,13 @@ _rv_lookup() {   # <cli> <pairs>
 # answer format the host no longer read). The check compares CONTENT, not tags or labels: the host
 # hashes its own copy of each mesh file and asks the image for the hash of the copy it carries.
 #
-# Compared: the five mesh libraries, which both sides always have. In a source checkout also the two
+# Compared: the mesh libraries, which both sides always have. In a source checkout also the
 # image-only entry scripts (docker/shared/, incl. Plan 393 session-config.sh that mesh-mcp-config.sh
-# uses), which an installed runtime does not carry and so cannot
+# uses, and Plan 439's screen watcher), which an installed runtime does not carry and so cannot
 # vouch for. NOT compared: skills (the host seeds its own copy into the session, which outranks the
 # image's) and the assistant CLI itself.
 readonly REVIEWER_IDENTITY_LIBS="mesh.sh mesh-provenance.sh mesh-commands.sh mesh-plan-gate.sh mesh-sentinel.sh mesh-inbox.sh"
-readonly REVIEWER_IDENTITY_IMAGE_ONLY="mesh-worker.sh mesh_mcp.py mesh-mcp-config.sh mesh-implement-hook.sh session-config.sh"
+readonly REVIEWER_IDENTITY_IMAGE_ONLY="mesh-worker.sh mesh_mcp.py mesh-mcp-config.sh mesh-implement-hook.sh mesh-screen-watch.sh session-config.sh"
 readonly REVIEWER_IDENTITY_IMAGE_DIR="/usr/local/share/nyia"
 
 _rv_sha256_of() {   # <file> -> 64 hex chars, or rc 1
@@ -215,6 +215,42 @@ _rv_container_exists() {    # <name> -> 0 if docker knows the name in ANY state 
     docker inspect -f '{{.State.Status}}' "$1" >/dev/null 2>&1
 }
 
+# Plan 444 R4: the model of the first call of every screening made with one supplier, per supplier of
+# this launch (the main assistant and every reviewer): `screen_model` of that supplier's GLOBAL
+# <assistant>.conf, checked here, before any container starts. A value of another shape stops the
+# launch with an error that names the key and the file. A project file that names the key gets one
+# notice (the value is never printed) and changes nothing. No flag and no launch environment variable
+# sets it: each container gets the resolved value, from the launcher, in NYIA_MESH_SCREEN_MODEL.
+declare -gA _RV_SCREEN_MODELS=()
+reviewer_resolve_screen_models() {   # <project> <main assistant> <reviewer...>
+    local project="$1" a line val d
+    local -A seen=()
+    local -a sup=()
+    shift
+    _RV_SCREEN_MODELS=()
+    if ! declare -F nyia_resolve_screen_model >/dev/null 2>&1; then
+        d="${BASH_SOURCE[0]%/*}"
+        # shellcheck disable=SC1091
+        source "$d/command-policy.sh" 2>/dev/null || { _rv_err "reviewer launcher: lib/command-policy.sh not found"; return 1; }
+    fi
+    for a in "$@"; do
+        [[ -n "$a" && -z "${seen[$a]:-}" ]] || continue
+        seen["$a"]=1; sup+=("$a")
+    done
+    nyia_screen_model_project_notice "$project" ${sup[@]+"${sup[@]}"}
+    for a in ${sup[@]+"${sup[@]}"}; do
+        line=$(nyia_resolve_screen_model "$a")
+        val="${line%%$'\t'*}"
+        if [[ -n "$val" ]] && ! nyia_screen_model_value_ok "$val"; then
+            _rv_err "screen_model in ${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}/$a.conf is not a model id or alias (nor default) - nothing was started."
+            _rv_err "  Fix it: nyia config global $a screen_model=<model id>   (or screen_model= to use the built-in small model)"
+            return 1
+        fi
+        _RV_SCREEN_MODELS["$a"]="$val"
+    done
+    return 0
+}
+
 # Launch the peers and gate on readiness. Sets the registry globals; returns 0 when the policy is
 # satisfied, REVIEWER_RC_STRICT_ABORT when it is not (peers already torn down in that case).
 # $1 principal CLI, $2 project path, $3 principal image ("" = default), $4 wrapper dir (bin/),
@@ -278,14 +314,20 @@ reviewer_launch_peers() {
         # in the middle of a working session and the next request wait forever (2026-10-10 review MF-3).
         # The ceilings themselves are not raised here; the teardown is what ends an attached peer.
         args+=(--mesh-max-minutes "${max_min:-$REVIEWER_PEER_MAX_MINUTES}" --mesh-max-tasks "$REVIEWER_PEER_MAX_TASKS")
+        # Plan 432: a codex peer follows the session's --codex-sandbox (the peer's own parser starts empty).
+        [[ "$rv" == codex && -n "${NYIA_CODEX_SANDBOX_CLI:-}" ]] && args+=(--codex-sandbox "$NYIA_CODEX_SANDBOX_CLI")
         _rv_say "Launching reviewer peer: $rv (container $name${how:-, its default image})"
+        [[ "$rv" == codex ]] && _rv_codex_attach_notice "$project"
         # The peer's stdin is /dev/null: it is headless, and its signing key travels on the CONTAINER's
         # stdin inside the wrapper, not on this one. Only host-set control vars cross; no spool content.
         # NYIA_MESH_REQUIRE_PROVENANCE: an attached reviewer signs or does not start (F7). The wrapper
         # refuses the launch if it cannot make or record the key, and forwards the variable so the
         # worker refuses to publish a round it could not sign.
+        # Plan 444 R4: the reviewer's own supplier's screen model (its reader kind), set even when empty so
+        # that a value in the host's environment never reaches the peer.
         NYIA_MESH_ENABLED=1 NYIA_MESH_PEER=1 NYIA_MESH_REQUIRE_PROVENANCE=1 NYIA_CONTAINER_NAME_OVERRIDE="$name" \
-            MESH_IDLE_SECONDS="$REVIEWER_PEER_IDLE_SECONDS" \
+            MESH_IDLE_SECONDS="$REVIEWER_PEER_IDLE_SECONDS" NYIA_CODEX_SANDBOX="${NYIA_CODEX_SANDBOX_ENV:-}" \
+            NYIA_MESH_SCREEN_MODEL="${_RV_SCREEN_MODELS[$rv]:-}" \
             "$wrapper" "${args[@]}" </dev/null >"$_RV_RUNDIR/peer-$rv.log" 2>&1 &
         pid=$!
         _RV_NAMES+=("$name"); _RV_PIDS+=("$pid"); _RV_CLIS+=("$rv")
@@ -311,6 +353,21 @@ reviewer_launch_peers() {
     # (The traps were installed before the launch loop. The principal's run_docker_container later
     # installs its own EXIT/INT/TERM trap, which CHAINS reviewer_teardown via cleanup_env_file.)
     return 0
+}
+
+# Plan 432 R9: never a silent non-working reviewer. On a host that blocks Codex's sandbox (strategy bwrap)
+# a codex reviewer still reviews (it gets the plan text on stdin and needs no command), but any command
+# it tries fails: say so when it attaches. The review itself is then marked reviewer-command-blocked.
+_rv_codex_attach_notice() {   # <project>
+    if ! declare -F nyia_codex_reviewer_commands_blocked >/dev/null 2>&1; then
+        local _cp="$(dirname "${BASH_SOURCE[0]}")/command-policy.sh"
+        [[ -f "$_cp" ]] || _cp="$HOME/.local/lib/nyiakeeper/command-policy.sh"
+        # shellcheck disable=SC1090
+        [[ -f "$_cp" ]] && source "$_cp" 2>/dev/null
+    fi
+    declare -F nyia_codex_reviewer_commands_blocked >/dev/null 2>&1 || return 0
+    nyia_codex_reviewer_commands_blocked "${1-}" || return 0
+    _rv_warn "codex reviewer: text-only on this host. It reviews the plan text it is sent and works without commands; a command it tries is blocked (the host blocks Codex's sandbox), and that review is marked reviewer-command-blocked. To let it run commands: $(nyia_codex_profile_load_cmd)"
 }
 
 _rv_on_signal() {   # <SIGNAME>
@@ -394,6 +451,181 @@ reviewer_launch_sentinel() {   # <project> <principal CLI> <reviewers that came 
     return "$REVIEWER_RC_STRICT_ABORT"
 }
 
+# --- Plan 439: the two SCREENS (R1, R4, R5, R12) -----------------------------------------------
+#
+# Per --reviewer launch: one PLAN SCREEN per reviewer, built from that REVIEWER's image (its supplier
+# judges what the session sends it), and ONE REVIEW SCREEN, built from the MAIN assistant's image
+# (its supplier judges what comes back). Each goes through the reviewer peer's own launch path (the
+# sibling wrapper with --mesh-worker); bin/common-functions.sh (_mesh_screen_launch) turns it into a
+# detached, hardened container with no project mount. A main assistant with no screener arm gets the
+# review screen in mode `pass` (R5): no CLI call, no login, no network. A REVIEWER with no screener arm
+# is refused (its plan screen could not judge anything).
+# Readiness = a fresh heartbeat `idle` that names the identity this host pins. While a screen runs,
+# the launcher follows its Docker log into the host why store; the removal of a screen is always:
+# stop and wait, drain the whole log, store, remove (reviewer_spool_screen_drain).
+
+_RV_SCREENS=(); _RV_SCREEN_ROLES=(); _RV_FOLLOWERS=()
+: "${REVIEWER_SCREEN_READY_SECONDS:=240}"; (( REVIEWER_SCREEN_READY_SECONDS > 240 )) && REVIEWER_SCREEN_READY_SECONDS=240
+
+# Follow one screen's Docker log into the why store while it runs (R12). The final drain at teardown
+# reads the whole log again; the store keeps one record per attempt.
+_rv_follow_screen() {   # <root> <container name>
+    ( exec </dev/null
+      docker logs -f "$2" 2>/dev/null | while IFS= read -r _l; do
+          [[ "$_l" == "$SPOOL_WHY_MARK "* ]] || continue
+          printf '%s\n' "$_l" | reviewer_spool_why_store "$1" 2>/dev/null || true
+      done ) &
+    _RV_FOLLOWERS+=($!)
+}
+
+_rv_stop_followers() {
+    local p
+    for p in "${_RV_FOLLOWERS[@]:-}"; do
+        [[ -n "$p" ]] || continue
+        pkill -TERM -P "$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; wait "$p" 2>/dev/null
+    done
+    _RV_FOLLOWERS=()
+}
+
+# The identity a screen of <role> must report: "policy detector prompt". $1 role, $2 the assistant.
+_rv_screen_identity() {
+    case "$1" in
+        plan:*) mesh_screen_identity plan "$2" ;;
+        review) mesh_screen_identity review "$2" ;;
+        pass)   mesh_screen_identity review none ;;
+        *) return 1 ;;
+    esac
+}
+
+# Start one screen through <assistant>'s wrapper. $1 role, $2 assistant, $3 project, $4 wrapper dir,
+# $5 image ("" = the assistant's default), $6 root, $7 reviewers, $8 requester, $9 session id.
+_rv_start_screen() {
+    local role="$1" a="$2" project="$3" wrapper="$4/nyia-$2" img="$5" root="$6" stem name tag log rc=0 model=""
+    local -a args=(--mesh-worker)
+    [[ -x "$wrapper" ]] || { _rv_err "screen: no wrapper for '$a' at $wrapper"; return 1; }
+    stem=$(basename "$project" | tr -c 'a-zA-Z0-9._\n-' '-' | tr '[:upper:]' '[:lower:]'); stem="${stem:0:40}"
+    tag="${role/:/-}"
+    name="nyiakeeper-screen-${tag}-${stem}-$$-${RANDOM}"
+    log="$_RV_RUNDIR/screen-$tag.log"
+    [[ -n "$project" && -d "$project" ]] && args+=(--path "$project")
+    if [[ -n "$img" ]]; then args+=(--image "$img"); elif [[ -n "${_RV_SCREEN_FLAVOR:-}" ]]; then args+=(--flavor "$_RV_SCREEN_FLAVOR"); fi
+    # Plan 442 R5: a codex screen follows the session's --codex-sandbox, as the codex peer does, so every
+    # codex container of the launch (and the requirements check) resolves the same strategy.
+    [[ "$a" == codex && -n "${NYIA_CODEX_SANDBOX_CLI:-}" ]] && args+=(--codex-sandbox "$NYIA_CODEX_SANDBOX_CLI")
+    _RV_SCREENS+=("$name"); _RV_SCREEN_ROLES+=("$role")
+    # Plan 444 R4: the screen model of the supplier that screens here (a plan screen: the reviewer's; the
+    # review screen: the main assistant's; mode pass calls no model). Always set, so a value in the
+    # host's environment never reaches the screen.
+    [[ "$role" == pass ]] || model="${_RV_SCREEN_MODELS[$a]:-}"
+    NYIA_MESH_SCREEN_MODEL="$model" NYIA_MESH_ENABLED=1 NYIA_MESH_PEER=1 NYIA_MESH_SCREEN_ROLE="$role" NYIA_MESH_SCREEN_REVIEWERS="$7" \
+        NYIA_MESH_SCREEN_FROM="$8" NYIA_MESH_SCREEN_SESSION="$9" NYIA_MESH_SCREEN_LAUNCHER="$_RV_LAUNCHER_ID" \
+        NYIA_CONTAINER_NAME_OVERRIDE="$name" NYIA_CODEX_SANDBOX="${NYIA_CODEX_SANDBOX_ENV:-}" \
+        "$wrapper" "${args[@]}" </dev/null >"$log" 2>&1 || rc=$?
+    if (( rc != 0 )) || ! _rv_container_exists "$name"; then
+        _rv_err "screen '$role' ($a) did not start — its log: $log"
+        tail -n 5 "$log" 2>/dev/null | sed 's/^/    /' >&2
+        return 1
+    fi
+    _rv_follow_screen "$root" "$name"
+}
+
+# $1 project, $2 principal CLI, $3 principal image ("" = default), $4 wrapper dir, $5.. the reviewers
+# that came up. 0 = every screen is ready; REVIEWER_RC_STRICT_ABORT otherwise (all torn down).
+reviewer_launch_screens() {
+    local project="$1" principal="$2" image="$3" wrapper_dir="$4" root="${NYIA_MESH_SPOOL_ROOT:-}" r img mode since sid
+    shift 4
+    local -a reviewers=("$@")
+    [[ -n "$root" && -d "$root" ]] || { _rv_err "screens: no spool (the reviewers were not provisioned)"; return 1; }
+    _rv_load_mesh_lib || return 1
+    declare -f mesh_screen_identity >/dev/null 2>&1 || { _rv_err "screens: the screen library is not installed"; return 1; }
+    _RV_LAUNCHER_ID=$(reviewer_spool_launcher_id "$$") || { _rv_err "screens: cannot identify this launch"; return 1; }
+    sid="$(date -u +%Y%m%dt%H%M%S)-$$-$RANDOM"
+    # R12: what an earlier launch of this project left behind is collected first.
+    reviewer_spool_collect_leftovers "$project" "$root" || _rv_warn "screens: a leftover screen container could not be collected (kept)"
+    for r in "${reviewers[@]}"; do
+        [[ " $MESH_SCREEN_ASSISTANTS " == *" $r "* ]] \
+            || { _rv_err "screens: the reviewer '$r' has no screener arm, so no plan could be screened for it - refusing the launch"; reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
+    done
+    if [[ " $MESH_SCREEN_ASSISTANTS " == *" $principal "* ]]; then mode=review; else mode=pass; fi
+    # R4 / R5: one notice each.
+    [[ " ${reviewers[*]} " == *" $principal "* ]] && _rv_warn "cross-check: main and reviewer use the same supplier"
+    [[ "$mode" == pass ]] && _rv_warn "review screen: $principal has no screener arm yet - reviews reach this session UNSCREENED (marked review_flag: unscreened)"
+    rm -f "$root"/verdicts/screen-plan-*.heartbeat "$root/verdicts-review/screen-review.heartbeat"
+    since=$(date +%s)
+    for r in "${reviewers[@]}"; do
+        # The reviewer's image, chosen exactly as for its peer (--reviewer-image, --reviewer-flavor, the
+        # session's --image with the reviewer substituted, else its default).
+        img=$(_rv_lookup "$r" "${REVIEWER_IMAGE_OVERRIDES:-}")
+        _RV_SCREEN_FLAVOR=$(_rv_lookup "$r" "${REVIEWER_FLAVOR_OVERRIDES:-}")
+        [[ -n "$img" || -n "$_RV_SCREEN_FLAVOR" ]] || img=$(reviewer_peer_image "$principal" "$r" "$image")
+        _rv_say "Launching the plan screen of $r (judged by $r's supplier, no project mount)"
+        _rv_start_screen "plan:$r" "$r" "$project" "$wrapper_dir" "$img" "$root" "${reviewers[*]}" "$principal" "$sid" \
+            || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
+    done
+    _RV_SCREEN_FLAVOR=""          # the session's --image is followed; otherwise its CLI's default image
+    _rv_say "Launching the review screen (judged by $principal's supplier$([[ "$mode" == pass ]] && echo ': none, mode pass'), no project mount)"
+    _rv_start_screen "$mode" "$principal" "$project" "$wrapper_dir" "$image" "$root" "${reviewers[*]}" "$principal" "$sid" \
+        || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
+    _rv_wait_screens "$root" "$since" "$principal" || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
+    declare -f mesh_log_decision >/dev/null 2>&1 && { mesh_log_decision "$root/log/session" "-" "launcher: screens attached (plan: ${reviewers[*]}, review: $mode)" || true; }
+    return 0
+}
+
+# Every screen ready (fresh idle heartbeat of the pinned identity), or one is down / gone / late.
+_rv_wait_screens() {   # <root> <since> <principal>
+    local root="$1" since="$2" principal="$3" deadline i role a kind rv ident pol det ps st cause rest pending
+    deadline=$(( since + REVIEWER_SCREEN_READY_SECONDS ))
+    local -a ok=()
+    while :; do
+        pending=0
+        for i in "${!_RV_SCREENS[@]}"; do
+            [[ -n "${ok[$i]:-}" ]] && continue
+            role="${_RV_SCREEN_ROLES[$i]}"
+            if [[ "$role" == plan:* ]]; then kind=plan; rv="${role#plan:}"; a="$rv"; else kind=review; rv=""; a="$principal"; fi
+            ident=$(_rv_screen_identity "$role" "$a") || { _rv_err "screens: no identity for $role"; return 1; }
+            read -r pol det ps <<< "$ident"
+            if reviewer_spool_screen_ready "$root" "$since" "$kind" "$rv" "$pol" "$det" "$ps"; then ok[$i]=1; continue; fi
+            read -r st cause rest <<< "$(reviewer_spool_screen_state "$root" "$kind" "$rv")"
+            if [[ "$st" == down ]]; then
+                _rv_err "the $kind screen${rv:+ of $rv} is down ($cause)"
+                [[ "$cause" == screen-unsafe ]] && _rv_err "  a codex screen starts only when codex's sandbox runs its commands with no network; on this host it does not. Load Nyia's AppArmor profile once (see the codex attach notice), then relaunch."
+                docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>/dev/null | grep -v "^$SPOOL_WHY_MARK " | sed 's/^/    /' >&2 || true
+                return 1
+            fi
+            if ! _rv_container_running "${_RV_SCREENS[$i]}"; then
+                _rv_err "the $kind screen${rv:+ of $rv} exited before it was ready"
+                # Plan 441 R6: its own last words say why (e.g. the restrict-local firewall could not be
+                # applied: "FATAL (egress firewall): ..."). Never a marked why line.
+                docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>&1 | grep -v "^$SPOOL_WHY_MARK " | sed 's/^/    /' >&2 || true
+                return 1
+            fi
+            pending=1
+        done
+        (( pending == 0 )) && { _rv_say "Screens ready (${#_RV_SCREENS[@]})"; return 0; }
+        (( $(date +%s) < deadline )) || { _rv_err "screens: not ready after ${REVIEWER_SCREEN_READY_SECONDS}s"; return 1; }
+        sleep "${REVIEWER_POLL_SECONDS:-1}"
+    done
+}
+
+# Teardown of the screens (R12): followers first, then for each screen stop+wait, drain, store,
+# remove. A screen whose reasons could not be stored is kept and reported.
+_rv_teardown_screens() {
+    local i name kept=0
+    (( ${#_RV_SCREENS[@]} > 0 )) || return 0
+    _rv_stop_followers
+    for i in "${!_RV_SCREENS[@]}"; do
+        name="${_RV_SCREENS[$i]}"
+        _rv_container_exists "$name" || continue
+        if [[ -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] && reviewer_spool_screen_drain "$NYIA_MESH_SPOOL_ROOT" "$name"; then :; else
+            kept=1; _rv_err "screen container kept (its reasons are not stored yet; the next launch or nyia mesh why collects it): $name"
+        fi
+    done
+    _rv_say "Screens torn down (${#_RV_SCREENS[@]})"
+    [[ -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] && { reviewer_spool_summary "$NYIA_MESH_SPOOL_ROOT" >&2 || true; }
+    _RV_SCREENS=(); _RV_SCREEN_ROLES=()
+    return "$kept"
+}
+
 # Readiness: each peer's container must report Running within the timeout. A peer whose wrapper
 # process already exited (credential gate, branch gate, bad image) is failed immediately.
 _rv_wait_ready() {
@@ -439,6 +671,8 @@ reviewer_teardown() {
     [[ -z "$_RV_TORN" ]] || return 0
     _RV_TORN=1
     local i name pid rc failed=0 present=0
+    # Plan 439: the screens first (stop and wait, drain, store, remove).
+    _rv_teardown_screens || { failed=1; present=1; }
     # The plan sentinel first: stop its container by the name THIS process chose, then its relay.
     if [[ -n "$_RV_SENT_NAME" ]]; then
         _rv_container_running "$_RV_SENT_NAME" && { docker stop -t 2 "$_RV_SENT_NAME" >/dev/null 2>&1 || true; }

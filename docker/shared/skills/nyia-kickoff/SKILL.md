@@ -7,6 +7,8 @@ description: Session start skill. Reconstructs previous session state from .nyia
 
 When invoked, follow the Context Management Protocol:
 
+Subagents (Plan 454): every subagent call names its model: `haiku` for a lookup, `sonnet` for reading or gathering; a floor in a persona file or skill table always wins.
+
 ## A) Read Project State (MANDATORY - do not assume)
 
 1. Read `.nyiakeeper/todo.md` FIRST - check current task status (🔥 Doing section)

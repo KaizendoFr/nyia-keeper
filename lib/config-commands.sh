@@ -51,9 +51,24 @@ _config_show_help() {
     echo "  auth_profile     Active auth profile (global scope only)"
     echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)"
     echo "  output_emoji     Unicode emojis in chat replies (off or on)"
+    echo "  addons_enabled   Host add-ons usable (true or false; default false; a project value needs your approval)"
+    echo "  log_level        How much the launcher prints (critical, warning or debug; default critical)."
+    echo "                   Env NYIA_LOG_LEVEL and -v/NYIA_DEBUG=true win. -v and NYIA_DEBUG=true enable the"
+    echo "                   pre-trust diagnostics; project settings apply after the project trust gate."
     echo "  language         Chat reply language (a code below; default en)"
     echo "  docs_language    Language of Nyia plans, decisions.md, context.md (default: follows language)"
     echo "                   Code, comments, commit messages and field names always stay English."
+    echo "  autoreview_max_rounds  Regular plan-autoreview rounds (2 to 8; default 3; a project can only lower it)"
+    echo "  autoreview_second_opinion_after  Round after which a second opinion runs (0 = off, global only;"
+    echo "                   2 to 8; default: the last round; a project can only ask earlier)"
+    echo "  codex_sandbox    Codex's own sandbox in safe mode (auto, bwrap or apparmor; global scope only)"
+    echo "  role             Role of the sessions: dev (default), devops, sysadmin, dba, general, or your own"
+    echo "                   role file (docs/ROLES.md). A project value wins over the global one; --role wins"
+    echo "                   for one launch. An empty value removes the choice."
+    echo "  screen_model     Model of the mesh screens of one assistant (claude or codex; global scope only:"
+    echo "                   nyia config global <assistant> screen_model=<id>). A model id or alias, default"
+    echo "                   (the account's default model), or empty (the built-in small model). A model outside"
+    echo "                   the measured lists is used, and its verdicts are marked calibrated=0 (docs/CONFIGURATION.md, screen_model)."
     echo ""
     echo "Language codes (language, docs_language):"
     local _row
@@ -69,6 +84,7 @@ _config_show_help() {
     echo "  nyia config project rag_model=mxbai-embed-large"
     echo "  nyia config project hide_footprint=local  # Ignore rules in .git/info/exclude, not .gitignore"
     echo "  nyia config global language=fr            # Replies in French; Nyia files follow"
+    echo "  nyia config project role=devops           # Every session of this project is a devops session"
     echo ""
     echo "Flags:"
     echo "  --yes    Skip confirmation for dangerous changes (non-interactive)"
@@ -128,15 +144,51 @@ _config_handle_write() {
         echo "  rag_model        Embedding model for RAG search" >&2
         echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)" >&2
         echo "  output_emoji     Unicode emojis in chat replies (off or on)" >&2
+        echo "  log_level        How much the launcher prints (critical, warning or debug)" >&2
         echo "  language         Chat reply language (a code such as en, fr, de)" >&2
         echo "  docs_language    Language of Nyia plans and notes (default: follows language)" >&2
         echo "Run 'nyia config --help' for the full list." >&2
         exit 1
     fi
 
+    # Plan 452 R10: hide_footprint is per project only (a global value would hide the footprint of every project).
+    if [[ "$internal_key" == "NYIA_HIDE_FOOTPRINT" && "$scope" == "global" ]]; then
+        echo "Error: hide_footprint is per project: use nyia config project hide_footprint=<off|local>" >&2
+        exit 1
+    fi
+
     # Validate value
     if ! validate_config_value "$short_key" "$value"; then
         exit 1
+    fi
+
+    # Plan 398 R3: a project may ask for the second opinion earlier, never turn it off (that also turns off
+    # arbitration; the launch would ignore it anyway, so refuse it here where the human can see why).
+    if [[ "$internal_key" == "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER" && "$scope" == "project" && "$value" == "0" ]]; then
+        echo "Error: autoreview_second_opinion_after=0 (off) is a global setting; a project can only ask earlier (2 to 8)." >&2
+        exit 1
+    fi
+
+    # Plan 432 R3: a repository must not loosen Codex's inner layer; the launch ignores a project value.
+    if [[ "$internal_key" == "NYIA_CODEX_SANDBOX" && "$scope" == "project" ]]; then
+        echo "Error: codex_sandbox is a global setting (a project cannot choose Codex's sandbox)." >&2
+        echo "  nyia config global codex_sandbox=$(nyia_show_config_text "$value")" >&2
+        exit 1
+    fi
+
+    # Plan 444 R4: the model of a supplier's screens is a global, per-assistant setting. A project must not
+    # choose its own judge; a value in nyia.conf (no assistant) would be read by nothing.
+    if [[ "$internal_key" == "NYIA_SCREEN_MODEL" ]]; then
+        if [[ "$scope" == "project" ]]; then
+            echo "Error: screen_model is a global setting (a project cannot choose the model that screens its plans and reviews)." >&2
+            echo "  nyia config global <claude|codex> screen_model=$(nyia_show_config_text "$value")" >&2
+            exit 1
+        fi
+        if [[ " $NYIA_SCREEN_MODEL_ASSISTANTS " != *" $assistant "* || -z "$assistant" ]]; then
+            echo "Error: screen_model is set per assistant, for claude or codex (the assistants that screen)." >&2
+            echo "  nyia config global claude screen_model=$(nyia_show_config_text "$value")" >&2
+            exit 1
+        fi
     fi
 
     # Plan 406: store the table's canonical spelling (FR -> fr, pt-br -> pt-BR), not the input.
@@ -211,6 +263,20 @@ _config_preview_footprint() {
     NYIA_HIDE_FOOTPRINT_CLI="" nyia_footprint_report "$(pwd)" full || true
 }
 
+# nyia_config_list_log_level — Plan 453: the `nyia config list` lines for log_level (effective value and
+# source). The SAME resolver the launcher uses for stage B (_resolve_log_level_config), so a project file the
+# trust gate rejects is skipped here too. The value is never echoed raw.
+nyia_config_list_log_level() {
+    local project_path="" r
+    if [[ -d "$(pwd)/.nyiakeeper" ]]; then
+        project_path="$(pwd)"
+    fi
+    r="$(_resolve_log_level_config "$project_path")"
+    echo "Log level:"
+    echo "  log_level = $(_nyia_config_view_line "${r%%	*}" "${r#*	}")"
+    echo ""
+}
+
 # Handle view: nyia config view [assistant]
 _config_handle_view() {
     local assistant="${1:-}"
@@ -247,8 +313,15 @@ _config_handle_view() {
             NYIA_AUTH_PROFILE) short_name="auth_profile" ;;
             NYIA_HIDE_FOOTPRINT) short_name="hide_footprint" ;;
             NYIA_OUTPUT_EMOJI) short_name="output_emoji" ;;
+            NYIA_ADDONS_ENABLED) short_name="addons_enabled" ;;
+            NYIA_LOG_LEVEL) short_name="log_level" ;;
             NYIA_LANGUAGE) short_name="language" ;;
             NYIA_DOCS_LANGUAGE) short_name="docs_language" ;;
+            NYIA_AUTOREVIEW_MAX_ROUNDS) short_name="autoreview_max_rounds" ;;
+            NYIA_AUTOREVIEW_SECOND_OPINION_AFTER) short_name="autoreview_second_opinion_after" ;;
+            NYIA_CODEX_SANDBOX) short_name="codex_sandbox" ;;
+            NYIA_ROLE) short_name="role" ;;
+            NYIA_SCREEN_MODEL) short_name="screen_model" ;;
             *) short_name="$key" ;;
         esac
 

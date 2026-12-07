@@ -105,6 +105,10 @@ nyia_pc_project_rels() {
         # XDG_DATA_HOME / XDG_STATE_HOME (docker/opencode/Dockerfile): the DB, snapshots, logs, prompt
         # history. Its login file inside comes back from the shared dir (nyia_ps_shared_files).
         opencode) printf '%s\n' "d xdg-data" "d xdg-state" ;;
+        # opencodev2 (Plan 448 R9): the same two XDG trees, per project. Its login is NOT a file in
+        # them (V2 keeps logins in the project database); the shared credentials.json sits at the top
+        # of its global dir and the in-container helper syncs it (docker/opencodev2/credential-sync.py).
+        opencodev2) printf '%s\n' "d xdg-data" "d xdg-state" ;;
         *)      return 0 ;;
     esac
 }
@@ -671,7 +675,7 @@ nyia_ps_phase_b() {
     local a="$1" auth="${2%/}" home="${3%/}" drel="$4" root="$5" project="$6" prog backup st cpath rc lf
     _nyia_ps_state_get "$root" "b:$drel" >/dev/null 2>&1 && return 0
     case "$a" in
-        opencode) _nyia_ps_state_set "$root" "b:$drel" "fresh $(date -u +%Y%m%dT%H%M%SZ)"; return 0 ;;   # 418-3
+        opencode|opencodev2) _nyia_ps_state_set "$root" "b:$drel" "fresh $(date -u +%Y%m%dT%H%M%SZ)"; return 0 ;;   # 418-3; 448: new, nothing to move
     esac
     prog="$(_nyia_ps_progress_read "$home" "$drel")" || return 1
     _nyia_ps_progress_field "$prog" complete >/dev/null || return 1    # Phase A first (R7)

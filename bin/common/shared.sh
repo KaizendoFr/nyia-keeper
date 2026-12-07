@@ -582,7 +582,13 @@ get_gnu_command() {
 # Debug helpers
 debug_log() {
     if [[ "${NYIA_DEBUG:-false}" == "true" ]]; then
+        # The original trigger. Also what the box uses: NYIA_DEBUG is forwarded into the container (Plan 340).
         printf '%b🐛 DEBUG: %s%b\n' "${CYAN}" "$1" "${NC}" >&2
+    elif declare -f nyia_log_debug >/dev/null 2>&1; then
+        # Plan 453: on the host, log_level=debug (or -v) opens it too. Same text, same stream.
+        local _dl_msg
+        printf -v _dl_msg '%b🐛 DEBUG: %s%b' "${CYAN}" "$1" "${NC}"
+        nyia_log_debug "$_dl_msg"
     fi
 }
 

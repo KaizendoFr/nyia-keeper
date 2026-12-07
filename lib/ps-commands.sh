@@ -16,7 +16,7 @@ _NYIA_PSC_DIR="$(dirname "${BASH_SOURCE[0]}")"
 # The inspect fields, tab-separated, each one JSON-encoded by Docker: a JSON string never holds a raw
 # tab or newline, so a hostile label cannot add a field or a row. Order = _ps_inspect's field names.
 _NYIA_PS_INSPECT_FORMAT='{{json .Id}}	{{json .Name}}	{{json .Config.Image}}	{{json .Image}}	{{json .State.Status}}	{{json .State.StartedAt}}	{{json (index .Config.Labels "org.nyia.owner")}}	{{json (index .Config.Labels "org.nyia.role")}}	{{json (index .Config.Labels "org.nyia.assistant")}}	{{json (index .Config.Labels "org.nyia.project")}}	{{json (index .Config.Labels "org.nyia.reviewer")}}'
-_NYIA_PS_ROLES="session shell login reviewer sentinel-watch sentinel-gate helper"
+_NYIA_PS_ROLES="session shell login reviewer screen-plan screen-review sentinel-watch sentinel-gate helper"
 # = mesh_mcp.py WORKER_RE / WORKER_STALE / WORKER_BUSY_STALE
 _NYIA_PS_WORKER_RE='^ts=([0-9]{1,12}) state=(up|busy|exit) cause=([a-z-]{1,20})$'
 _NYIA_PS_WORKER_STALE=60
@@ -188,6 +188,32 @@ _ps_sentinel_health() {
     printf 'docker:%s' "${PS_STATE:-?}"
 }
 
+# _ps_screen_health — Plan 439: a screen's state from its heartbeat in the project's spool (read
+# no-follow at every component, bounded, matched against the fixed shape; = mesh_mcp.py's stale
+# bounds): up | screening | starting | down(<cause>) | unknown.
+_NYIA_PS_SCREEN_HB_RE='^ts=([0-9]{1,12}) state=(idle|screening [0-9A-Za-z-]{1,80}|starting|down cause=(screen-exited|screen-unsafe)) policy=[a-z][a-z0-9-]{0,39} detector=(none|cli:[a-z][a-z0-9]{1,15}) prompt=[0-9a-f]{64}$'
+_ps_screen_health() {
+    local root rel hb age st
+    [[ "$PS_OWNER" == nyia-keeper && -n "$PS_PROJECT_OK" && "$PS_PROJECT" == /* && -d "$PS_PROJECT" && "$PS_PROJECT" != *$'\n'* ]] \
+        || { printf 'unknown'; return 0; }
+    case "$PS_ROLE" in
+        screen-plan)   [[ -n "$PS_REVIEWER_OK" && "$PS_REVIEWER" =~ ^[a-z][a-z0-9]{1,15}$ ]] || { printf 'unknown'; return 0; }
+                       rel="verdicts/screen-plan-$PS_REVIEWER.heartbeat" ;;
+        screen-review) rel="verdicts-review/screen-review.heartbeat" ;;
+        *) printf 'unknown'; return 0 ;;
+    esac
+    root="$(reviewer_spool_root "$PS_PROJECT" 2>/dev/null)" && [[ "$root" == /* && -d "$root" ]] || { printf 'unknown'; return 0; }
+    hb="$(nyia_safe_read_under "$root" "$rel" 2>/dev/null | head -c 512 | head -n 1)" || hb=""
+    [[ "$hb" =~ $_NYIA_PS_SCREEN_HB_RE ]] || { printf 'unknown'; return 0; }
+    age=$(( $(date +%s) - 10#${BASH_REMATCH[1]} )); st="${BASH_REMATCH[2]%% *}"
+    case "$st" in
+        down)      printf 'down(%s)' "${BASH_REMATCH[3]}" ;;
+        screening) if (( age > 1500 )); then printf unknown; else printf screening; fi ;;
+        starting)  if (( age > 200 )); then printf unknown; else printf starting; fi ;;
+        *)         if (( age > 30 )); then printf unknown; else printf up; fi ;;
+    esac
+}
+
 # _ps_discover — "<full ID> <name>" of Nyia's containers: the label query UNION the name-prefix query
 # (anchored: the name must START with nyiakeeper-), deduplicated by ID. Either query failing fails all.
 _ps_discover() {
@@ -232,6 +258,7 @@ nyia_ps() {
             [[ -n "$key" ]] && peers["$key"]=$(( ${peers["$key"]:-0} + 1 ))
             case "$role" in
                 sentinel-watch|sentinel-gate) c_health+=("$(_ps_show "$(_ps_sentinel_health)")") ;;
+                screen-plan|screen-review) c_health+=("$(_ps_show "$(_ps_screen_health)")") ;;
                 reviewer) c_health+=("unknown") ;;
                 *)        c_health+=("-") ;;
             esac
@@ -295,6 +322,7 @@ nyia_restart() {
         sentinel-watch) ;;
         session|shell) _ps_err "$who is an interactive $PS_ROLE: a restart would end its terminal. Not restarted"; return 1 ;;
         login)         _ps_err "$who is an interactive login: not restarted"; return 1 ;;
+        screen-plan|screen-review) _ps_err "$who is a screen of a --reviewer session: its teardown collects the reasons it printed; restart the session to get it back. Not restarted"; return 1 ;;
         reviewer)      _ps_err "$who is a reviewer peer: its signing key cannot be re-sent; restart the session to get the reviewer back. Not restarted"; return 1 ;;
         sentinel-gate) _ps_err "$who is a one-shot plan gate: not restarted (run the gate again)"; return 1 ;;
         helper)        _ps_err "$who is a short-lived helper: not restarted"; return 1 ;;
@@ -335,9 +363,10 @@ Usage:
 
 Columns of nyia ps:
   CONTAINER  first 12 hex digits of the container ID (nyia restart accepts it)
-  ROLE       session, shell, login, reviewer, sentinel-watch, sentinel-gate, helper;
+  ROLE       session, shell, login, reviewer, screen-plan, screen-review, sentinel-watch, sentinel-gate, helper;
              unlabelled = a nyiakeeper- name without Nyia labels (an older Nyia, or not Nyia)
   HEALTH     reviewer: up, gone, unknown, ambiguous (several peers of one project and reviewer);
+             screen: up, screening, starting, down(<cause>), unknown (from its heartbeat);
              sentinel: the Docker state (docker:running); others: -
   UPTIME     time since the container's latest start
 EOF

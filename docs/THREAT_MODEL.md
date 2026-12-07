@@ -60,6 +60,15 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   you approve is then trusted until the file changes; a workspace member's own `nyia.conf` is only
   checked, never asked about (open the member as a project to approve it).
 
+- **Codex's inner sandbox on restricted hosts (Plan 432).** With `kernel.apparmor_restrict_unprivileged_userns=1`
+  Codex's bubblewrap cannot start, so safe-mode Codex runs no command (red lines at start and close). The opt-in
+  profile `nyia-codex-userns` (root-loaded, `auto` uses it when present) is Docker's default profile plus
+  `userns`, `mount` and `pivot_root`: the container may create a user namespace and mount inside it. Container-level
+  mounts still fail (no `CAP_SYS_ADMIN`; measured). What it adds to the kernel surface is user namespaces, as on any
+  host without that sysctl. A project file cannot select it. Nyia attaches it to three kinds of codex
+  containers: the codex session, a codex reviewer and the codex screens, which all follow one setting
+  (Plan 442).
+
 - **Exclusion ≠ history redaction.** A secret already committed is recoverable from git history
   unless you enable [Git History Cutoff](GIT_HISTORY_CUTOFF.md).
 - **Network is a separate, opt-in axis.** By default the container has ordinary network access; it can
@@ -173,6 +182,11 @@ layer on top. See [How Nyia compares](COMPARISON.md).
     link after the check is refused, not read. The team directory's own path is trusted.
   - Your own sources (`~/.config/nyiakeeper/agents`, `skills`) are host files the box cannot reach; a linked
     skill or agent there is followed, as before.
+  - Add-ons (Plan 458, [ADDONS.md](ADDONS.md)) are host scripts, so they are the one team payload that
+    executes. They are off by default; own and team add-ons run only after you approved their exact bytes at a
+    terminal, from a private copy made in one no-follow read. The launcher refuses any mount that equals,
+    contains or lies inside `~/.config/nyiakeeper/addons/` or `addon-trust/` (and a source that lies below a
+    writable mount with a changed path). No sandbox: an approved add-on has your rights.
 
 - **Daily backup of the assistant's config dir** (Plan 411). The first launch of a day copies the config
   dir's top-level files (`.credentials.json` included) into `~/.config/nyiakeeper/<assistant>/.backups/<date>/`

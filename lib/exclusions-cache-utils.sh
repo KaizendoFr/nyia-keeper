@@ -507,15 +507,18 @@ nyia_escape_text() {
 # comes back byte for byte (scripts parsing `nyia config view` keep working). Fails closed: escaper
 # missing, failing, or empty for a non-empty input -> the fixed marker, never the raw text.
 # Callers use it in a command substitution: echo "x = $(nyia_show_config_text "$val")".
-# Length cap: only the first 512 bytes are escaped and shown, then " ...(N bytes)". The escaper is
+# Length cap: only the first NYIA_SHOW_TEXT_MAX_BYTES (512) bytes are escaped and shown, then " ...(N bytes)". The escaper is
 # quadratic (60 KB of ESC took about a minute, on every launch warning); the cap lives HERE, not in
 # nyia_escape_text, whose output is hashed into trust records and must not change. A cut inside a
 # multibyte character shows the cut lead byte as \xHH.
+# The display limit, in bytes. ONE constant: the role file check reads it (Plan 441 R11, a role line that
+# would be cut here is refused instead), drift-tested in tests/bats/test_role_trust.bats.
+NYIA_SHOW_TEXT_MAX_BYTES=512
 nyia_show_config_text() {
     local -x LC_ALL=C
     local REPLY="" s="$1" more=""
     [[ -z "$s" ]] && return 0
-    if (( ${#s} > 512 )); then more=" ...(${#s} bytes)"; s="${s:0:512}"; fi
+    if (( ${#s} > NYIA_SHOW_TEXT_MAX_BYTES )); then more=" ...(${#s} bytes)"; s="${s:0:NYIA_SHOW_TEXT_MAX_BYTES}"; fi
     if declare -f nyia_escape_text >/dev/null 2>&1 && nyia_escape_text "$s" && [[ -n "$REPLY" ]]; then
         printf '%s%s' "$REPLY" "$more"
     else

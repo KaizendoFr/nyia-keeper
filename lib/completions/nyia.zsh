@@ -19,6 +19,7 @@ _nyia() {
         'config:Configuration management (list, dump, view, get)'
         'exclusions:Manage mount exclusions for security'
         'workspace:Multi-repository workspace of this project (init, edit, status)'
+        'addon:Host add-ons: list, show and run team and own scripts'
         'protected-config:Config files of an assistant that are read-only in sessions'
         'mesh:Cross-assistant review mesh (post, status, log)'
         'profile:Manage per-assistant auth profiles'
@@ -71,7 +72,8 @@ _nyia() {
                         compadd -- --show-origin
                         ;;
                     project|global)
-                        compadd -- --yes
+                        # Plan 453: log_level and its three values
+                        compadd -- --yes log_level=critical log_level=warning log_level=debug
                         ;;
                 esac
             fi
@@ -83,12 +85,17 @@ _nyia() {
                     'post:Create a review task envelope'
                     'status:Show mesh tasks and their state'
                     'log:Tail the mesh decision log'
+                    'why:Show why a plan or a review was flagged or stopped (host only)'
                     'verify:Check what a reviewer actually signed'
                     'gate:Score a plan with the local plan sentinel (Shieldstral)'
                     'gate-verify:Check a plan against its recorded sentinel verdict'
                     'help:Show mesh help'
                 )
                 _describe 'mesh command' mesh_cmds
+            elif (( CURRENT >= 4 )) && [[ "${words[3]}" == why ]]; then
+                compadd -- --plan --last --all
+            elif (( CURRENT == 4 )) && [[ "${words[3]}" == gate-verify ]]; then
+                compadd -- --canonical
             fi
             ;;
         exclusions)
@@ -111,6 +118,14 @@ _nyia() {
                         compadd -- --force --workspace
                         ;;
                 esac
+            fi
+            ;;
+        addon)
+            # Plan 458: host add-ons; names for run and show come from `nyia addon list` (read-only).
+            if (( CURRENT == 3 )); then
+                compadd -- list show run help
+            elif (( CURRENT == 4 )) && [[ "${words[3]}" == run || "${words[3]}" == show ]]; then
+                compadd -- ${(f)"$(nyia addon list 2>/dev/null | cut -f1 | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$')"}
             fi
             ;;
         workspace)
@@ -211,9 +226,11 @@ _nyia_assistant() {
         '--mcp-auth:Authenticate an OAuth MCP server (opencode, native Linux only)'
         '--image:Select specific Docker image'
         '--profile:Named auth profile (multiple accounts per assistant)'
+        '--role:Role of this session (dev, devops, sysadmin, dba, general or your own)'
         '--flavor:Select assistant flavor/variant'
         '--agent:Select agent persona for this session'
         '--command-mode:Set command approval mode (safe or full)'
+        '--codex-sandbox:Codex sandbox in safe mode (auto, bwrap or apparmor)'
         '--list-images:List all available Docker images'
         '--list-flavors:List available flavors'
         '--list-agents:List available agent personas'
@@ -226,8 +243,10 @@ _nyia_assistant() {
         '--work-branch:Reuse existing work branch'
         '-w:Reuse existing work branch'
         '--create:Create work branch if it does not exist'
+        '--launch-id:Name this launch audit file (session-end/<id>.status)'
         '--disable-exclusions:Disable mount exclusions for this session'
         '--hide:Keep Nyia ignore rules in .git/info/exclude for this launch (hide_footprint=local)'
+        '--force-old-image:UNSAFE - start an image older than this Nyia needs, this launch only'
         '--skip-checks:Skip automatic requirements checking'
         '--rag:Enable RAG codebase search'
         '--rag-verbose:Enable verbose debug logging for RAG'
@@ -244,7 +263,16 @@ _nyia_assistant() {
             compadd -- safe full
             return
             ;;
-        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w)
+        --codex-sandbox)
+            compadd -- auto bwrap apparmor
+            return
+            ;;
+        --role)
+            # The built-in roles; your own role files are not listed here
+            compadd -- dev devops sysadmin dba general
+            return
+            ;;
+        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id)
             # These take a value — no static completions
             return
             ;;
@@ -261,3 +289,5 @@ for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-vibe; do
     compdef _nyia_assistant "$_nyia_asst"
 done
 unset _nyia_asst
+# Plan 448 R13: OpenCode V2 is a dev-checkout assistant for now; registered only where its launcher exists.
+if (( $+commands[nyia-opencodev2] )); then compdef _nyia_assistant nyia-opencodev2; fi

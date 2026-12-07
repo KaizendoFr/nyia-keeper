@@ -25,6 +25,7 @@ Complete reference for all CLI flags and their interactions.
 | `--force` | Auth | `--login` | - | Bypass auth checks |
 | `--set-api-key` | Auth | - | - | Set API key (OpenCode) |
 | `--profile <name>` | Auth | - | - | Use a named profile (separate account; auth-only keeps your content) |
+| `--role <name>` | Config | - | - | Role of this session: `dev` (default), `devops`, `sysadmin`, `dba`, `general` or your own role file. Wins over the `role` config for this launch; a name with no usable role file stops the launch with the list of names — see [Roles](ROLES.md) |
 | `--status` | Config | - | - | Show current configuration |
 | `--setup` | Config | - | - | Interactive setup |
 | `--path <dir>` | Config | - | - | Work on different project |
@@ -32,9 +33,11 @@ Complete reference for all CLI flags and their interactions.
 | `--mcp-auth` | Auth | - | - | OAuth an MCP server (OpenCode, Linux only) |
 | `--check-requirements` | System | - | - | Verify system requirements |
 | `--disable-exclusions` | System | - | - | Disable mount exclusions |
+| `--codex-sandbox <s>` | Config | - | - | Codex's own sandbox in safe mode for this launch: `auto` (default), `bwrap` or `apparmor` (needs Nyia's AppArmor profile, loaded once with sudo) — see [CONFIGURATION.md](CONFIGURATION.md#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox) |
 | `--hide` | Config | - | - | Keep Nyia's ignore rules in `.git/info/exclude` for this launch (`hide_footprint=local`) |
+| `--force-old-image` | System | - | - | UNSAFE, this launch only: start an image whose `org.nyia.session-config` label is below what this Nyia needs |
 | `--skip-checks` | System | - | - | Skip startup checks |
-| `--verbose, -v` | Output | - | - | Verbose output |
+| `--verbose, -v` | Output | - | - | Verbose output: same as log level `debug` (see `log_level` in [Configuration](CONFIGURATION.md#log-level-log_level)) |
 | `--help, -h` | Output | - | - | Show help |
 
 *`--image` takes precedence over `--flavor` when both specified.
@@ -142,9 +145,11 @@ Choose which Docker image to run.
 
 **Precedence**: `--image` > `--flavor` > default
 
-`--image` never changes the plan sentinel that `--reviewer` starts: it is pulled as
-`ghcr.io/kaizendofr/nyiakeeper-sentinel:v<your version>` (~2.3 GB, once, amd64 with AVX2), or set
-`NYIA_SENTINEL_IMAGE=<image>` to use another local image (never pulled). See [MESH.md](MESH.md).
+With `--reviewer`, the two screens run from the assistants' own images: the plan screen from the
+reviewer's image, the review screen from the session's image. `--reviewer` no longer starts or pulls
+the local plan sentinel (Shieldstral), so it needs no extra image and no extra RAM for a local model.
+Only `nyia mesh gate` uses that image: `ghcr.io/kaizendofr/nyiakeeper-sentinel:v<your version>`
+(~2.3 GB, amd64 with AVX2), or `NYIA_SENTINEL_IMAGE=<image>` (never pulled).
 
 **Available flavors**:
 - `python` - pytest, black, mypy, ruff, isort, ipython
@@ -475,6 +480,12 @@ Multiple accounts per assistant, and optional per-profile content. See
 | `nyia profile create <name> --persona [--from tech\|non-tech\|empty]` | Create an isolated persona with its own content, seeded once |
 | `nyia config global auth_profile=<name>` | Make a profile the default for every command (global scope only) |
 
+The model of the mesh screens of one supplier is the key `screen_model`, global scope only and per
+assistant: `nyia config global codex screen_model=<model id>` (or `default`: the account's default
+model; empty: the built-in small model). `nyia config project ... screen_model=...` is refused. A model
+outside the measured lists is used and its verdicts are marked `calibrated=0`. See
+[CONFIGURATION.md](CONFIGURATION.md) ("screen_model").
+
 ### Workspaces (`nyia workspace`)
 
 Multi-repository mode for this project, the same for every assistant. A launch detects the workspace on
@@ -500,19 +511,42 @@ Nyia's running containers, on the host. Not a Docker CLI: for logs, use `docker 
 
 - **Which containers.** Those labelled `org.nyia.owner=nyia-keeper`, plus those whose name starts with
   `nyiakeeper-`. A name match without the labels shows the role `unlabelled` (an older Nyia, or not Nyia).
-- **Role.** `session`, `shell`, `login`, `reviewer`, `sentinel-watch`, `sentinel-gate`, `helper`, `unlabelled`,
-  or `?` for an unknown label value.
+- **Role.** `session`, `shell`, `login`, `reviewer`, `screen-plan`, `screen-review`, `sentinel-watch`,
+  `sentinel-gate`, `helper`, `unlabelled`, or `?` for an unknown label value. `screen-plan` and
+  `screen-review` are the two screens of a `--reviewer` launch (Plan 439). Since Plan 439 no launch
+  starts a `sentinel-watch` container.
 - **Health.** Reviewer: `up`, `gone` (the worker exited), `unknown` (no fresh status, or it cannot be read
   safely), `ambiguous` (several peers of one project and reviewer). Sentinel: the Docker state, for example
-  `docker:running`; it does not tell whether the model is alive. Other roles: `-`.
+  `docker:running`; it does not tell whether the model is alive. Screen: `up`, `screening`, `starting`,
+  `down(<cause>)` or `unknown`, from its heartbeat. Other roles: `-`.
 - **Uptime.** Time since the container's latest start.
 - **Restart.** Only the plan sentinel survives a restart. A session or shell would lose its terminal, a
-  reviewer its signing key ("restart the session to get the reviewer back"), the plan gate its pipes.
+  reviewer its signing key ("restart the session to get the reviewer back"), the plan gate its pipes; a
+  screen is refused too (its teardown collects the reasons it printed: restart the session).
   The target must carry `org.nyia.owner=nyia-keeper` and `org.nyia.role=sentinel-watch` and run the sentinel
   image this host launches, and be running (an exited sentinel is left from an ended session); it is
   restarted by its full ID. Exit 1: nothing restarted. Exit 2: the
   `docker restart` itself failed and the outcome is unknown (check with `nyia ps`).
 - Values from Docker (names, labels, images) are printed escaped.
+
+### Review mesh (`nyia mesh`)
+
+Host commands for a `--reviewer` session's review mesh. They run on the host, in the project directory
+(or with `--path`). See [AUTOREVIEW.md](AUTOREVIEW.md).
+
+| Command | Description |
+|---------|-------------|
+| `nyia mesh status` | The screens, the attached reviewers, and the verdict and flag words per review request, with the line `reason: nyia mesh why <task id>` |
+| `nyia mesh why <task id>` | The reason of a screen's verdict: verdict, severity, categories, rationale and detector, for both hops (plan and review), and the model line: `model=` (asked for), `selected=` / `answered=` (when the CLI says it), `fallback=1` (the fall back to the account's default model was used), `calibrated=0` (an identity outside the measured lists: the verdict is used and marked; a count line ends the output) |
+| `nyia mesh why --plan <N>` / `--last` | The same, for the requests of plan N, or for the latest request |
+| `nyia mesh why ... --all` | Also the reasons of abandoned attempts, marked "not committed" |
+| `nyia mesh log [N]` | The last N lines of each writer's decision log |
+| `nyia mesh verify <plan>` | Per round, whether the published bytes are the bytes the reviewer signed |
+| `nyia mesh gate <plan>` / `gate-verify <plan>` | The local plan sentinel (Shieldstral), by hand. Not part of the review flow |
+
+- **The reason is for you only.** `nyia mesh why` reads a store on the host that no container mounts.
+  No agent can read it: a skill can only print the command for you.
+- Text from the screens is printed through a printable-ASCII filter, as in `nyia mesh log`.
 
 ### Plan tracking (`nyia plans` / `nyia todo`) {#plan-tracking}
 
@@ -554,17 +588,22 @@ System-level operations.
 | Flag | Description |
 |------|-------------|
 | `--shell` | Open interactive bash shell in container |
-| `--check-requirements` | Verify Docker and system requirements |
+| `--check-requirements` | Verify Docker and system requirements: Git, Docker, project permissions, disk space, and, when codex is in the launch (main assistant or `--reviewer`), whether codex can use its sandbox on this host (Plan 442; see [Configuration](CONFIGURATION.md#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox)). Takes the launch's own `--reviewer`, `--command-mode` and `--codex-sandbox` |
 | `--disable-exclusions` | Disable mount exclusions (mount everything) |
 | `--hide` | Hide Nyia's footprint for this launch: ignore rules go to `.git/info/exclude`, not `.gitignore` (see [Configuration](CONFIGURATION.md#hiding-nyias-footprint-hide_footprint)) |
 | `--skip-checks` | Skip startup requirement checks |
+| `--force-old-image` | UNSAFE, this launch only: start an image older than this Nyia needs (its `org.nyia.session-config` label is too low). It prints every guard the image lacks: below 3 the placeholder guard does not run, so placeholder commits are **not** blocked; below 4 workspace members lose their git protection. A command-line flag only: no config file can set it. An image with no valid label is still refused. The real fix is the rebuild command the refusal prints. |
 
 ### Output Control
 
 | Flag | Description |
 |------|-------------|
-| `--verbose, -v` | Enable verbose output |
+| `--verbose, -v` | Enable verbose output (log level `debug`; also switches on the diagnostics before the project trust gate) |
 | `--help, -h` | Show help message |
+
+How much the launcher prints is the key `log_level` (`critical` default, `warning`, `debug`):
+`nyia config project log_level=warning`. `--verbose` is the only flag; `NYIA_DEBUG=true` also means `debug`.
+Errors and security notices print at every level. See [Configuration](CONFIGURATION.md#log-level-log_level).
 
 ---
 
@@ -809,6 +848,7 @@ eval "$(nyia completions zsh)"
 |---------|-------------|
 | `nyia <TAB>` | `config`, `exclusions`, `profile`, `git-history`, `plans`, `todo`, `update`, `list`, `status`, `clean`, `completions`, `rollback`, `logo`, `help` |
 | `nyia config <TAB>` | `view`, `list`, `dump`, `get`, `project`, `global`, `help` |
+| `nyia config project <TAB>` | `--yes`, `log_level=critical`, `log_level=warning`, `log_level=debug` |
 | `nyia exclusions <TAB>` | `list`, `test`, `status`, `patterns`, `lockdown`, `help` |
 | `nyia exclusions list <TAB>` | `--recreate`, `--deep`, `--help` |
 | `nyia update <TAB>` | `status`, `list`, `check`, `install`, `rollback`, `help` |

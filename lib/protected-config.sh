@@ -33,6 +33,7 @@ nyia_pc_inventory_version() {
         claude)   echo "2.1.316 (Claude Code)" ;;
         codex)    echo "codex-cli 0.166.0" ;;
         opencode) echo "1.19.5" ;;
+        opencodev2) echo "opencode v2.3.2" ;;   # Plan 448: measured on 2.3.2 (reviews/measure-20261122.md)
         vibe)     echo "vibe 3.0.4" ;;
         *)        return 1 ;;
     esac
@@ -53,6 +54,11 @@ nyia_pc_inventory() {
         opencode) printf '%s\n' "f opencode.json" "f opencode.jsonc" "f AGENTS.md" "f package.json" "f .npmrc" \
                     "d plugin" "d plugins" "d tool" "d tools" "d agent" "d agents" "d command" "d commands" \
                     "d mode" "d modes" "d skill" "d skills" "d node_modules" ;;
+        # opencodev2 (Plan 448 R10): V1's executing entries, the V2 binary reads the same global layout
+        # (measured: debug config lists ~/.config/opencode as its directory source).
+        opencodev2) printf '%s\n' "f opencode.json" "f opencode.jsonc" "f AGENTS.md" "f package.json" "f .npmrc" \
+                    "d plugin" "d plugins" "d tool" "d tools" "d agent" "d agents" "d command" "d commands" \
+                    "d mode" "d modes" "d skill" "d skills" "d node_modules" ;;
         vibe)   printf '%s\n' "f hooks.toml" "f AGENTS.md" "d agents" "d tools" "d skills" "d plugins" "d prompts" ;;
         *)      return 0 ;;
     esac
@@ -63,7 +69,7 @@ nyia_pc_mixed() {
     case "$1" in
         claude)   echo ".claude.json" ;;
         codex)    echo "config.toml" ;;
-        opencode) echo "config.json" ;;
+        opencode|opencodev2) echo "config.json" ;;   # 448: V2's generated Ollama file (R11), as V1
         vibe)     printf '%s\n' "config.toml" ".env" ;;
     esac
 }
@@ -97,6 +103,9 @@ nyia_pc_state_patterns() {
         # looked up (plans/389 D-20261103-review-s4).
         opencode) printf '%s\n' '.gitignore' 'xdg-data/opencode/auth.json' 'config' 'npm-shrinkwrap.json' \
                     'package-lock.json' 'yarn.lock' 'bun.lock' 'bun.lockb' ;;
+        # opencodev2 (Plan 448 R9): the shared login file, its lock and the helper's temp files.
+        opencodev2) printf '%s\n' '.gitignore' 'credentials.json' '.credentials.lock' '.credentials.json.*' 'config' \
+                    'npm-shrinkwrap.json' 'package-lock.json' 'yarn.lock' 'bun.lock' 'bun.lockb' ;;
         vibe)   printf '%s\n' 'logs' 'logs/*' 'trusted_folders.toml' 'vibehistory' 'vibehistory/*' 'worktrees' 'worktrees/*' \
                     '*_cache.json' ;;
     esac
@@ -195,7 +204,7 @@ nyia_pc_referenced() {
     case "$a" in
         claude)   set -- settings.json; cli='\.claude|\.config/claude' ;;
         codex)    set -- hooks.json; cli='\.codex|\.openai|\.config/openai|\.config/codex' ;;
-        opencode) set -- opencode.json opencode.jsonc; cli='\.config/opencode|\.opencode' ;;
+        opencode|opencodev2) set -- opencode.json opencode.jsonc; cli='\.config/opencode|\.opencode' ;;
         vibe)     set -- hooks.toml; cli='\.vibe|\.config/vibe' ;;
         *)        return 0 ;;
     esac
@@ -773,7 +782,7 @@ nyia_pc_report() {
 # the box now, so the host does it, with the same rules: an absent file is copied, an existing one is
 # kept, except (vibe, Plan 403) a file byte-identical to an old shipped persona, which is replaced.
 nyia_pc_install_shipped_agents() {
-    local a="$1" store src="$3/$1" list="" f name sha
+    local a="$1" store src="$3/${1/#opencodev2/opencode}" list="" f name sha   # 448: V2 takes V1's personas
     store="$(nyia_pc_propagation_root "$a" "$2" agents)"
     [[ "$store" != "${2%/}" && -d "$src" ]] || return 0
     [[ "$a" == vibe && -f "$3/vibe-legacy.sha256" ]] && list="$3/vibe-legacy.sha256"
@@ -801,8 +810,8 @@ handle_protected_config_command() {
     shift || true
     [[ "${1:-}" == --profile && -n "${2:-}" ]] && profile="$2"
     case "$a" in
-        claude|codex|opencode|vibe) ;;
-        *) echo "Usage: nyia protected-config <claude|codex|opencode|vibe> [--profile <name>]" >&2; return 2 ;;
+        claude|codex|opencode|opencodev2|vibe) ;;
+        *) echo "Usage: nyia protected-config <claude|codex|opencode|opencodev2|vibe> [--profile <name>]" >&2; return 2 ;;
     esac
     if [[ -z "$profile" ]]; then
         profile="${NYIA_AUTH_PROFILE_CLI:-}"

@@ -31,7 +31,7 @@ get_agent_dirs() {
         claude)
             project_dir="$project_path/.claude/agents"
             ;;
-        opencode)
+        opencode|opencodev2)
             project_dir="$project_path/.opencode/agents"
             ;;
         vibe)
@@ -73,7 +73,7 @@ get_agent_file_pattern() {
 
     case "$assistant_cli" in
         claude)    echo "*.md" ;;
-        opencode)  echo "*.md *.json" ;;
+        opencode|opencodev2)  echo "*.md *.json" ;;
         vibe)      echo "*.toml" ;;
         *)         echo "" ;;
     esac

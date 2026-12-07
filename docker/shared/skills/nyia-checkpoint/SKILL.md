@@ -7,6 +7,8 @@ description: Save session state before context compaction or shutdown. Updates t
 
 When invoked, do the following:
 
+Subagents (Plan 454): every subagent call names its model: `haiku` for a lookup, `sonnet` for reading or gathering; a floor in a persona file or skill table always wins.
+
 ## A) Capture Current Session State
 
 - Check `git status` for uncommitted changes - WARN if work would be lost

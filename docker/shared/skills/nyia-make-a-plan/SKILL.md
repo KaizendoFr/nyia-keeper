@@ -5,6 +5,8 @@ description: Turn a goal into a phased execution plan with atomic, checkable ste
 
 # Make-a-Plan - Execution Plan Creator
 
+Subagents (Plan 454): every subagent call names its model: `haiku` for a lookup, `sonnet` for reading or gathering; a floor in a persona file or skill table always wins.
+
 ## Preferred Planning Method
 
 This skill is the **preferred planning method** for Nyia Keeper projects. When you

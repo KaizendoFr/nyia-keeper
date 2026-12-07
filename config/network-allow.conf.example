@@ -17,8 +17,11 @@
 # Copy to .nyiakeeper/network-allow.conf and edit. Changes take effect on next launch;
 # the running session cannot modify the firewall (NET_ADMIN is dropped before it starts).
 
-# Allow SSH to the test sidecar (akopso Plan 58) — runs tests over a forced-command shell.
-tcp sidecar 2222
+# An active entry must name a host that THIS machine resolves: under restrict-local the firewall
+# refuses to start ("cannot resolve allowlist host") when a name does not resolve. This file ships
+# with no active entry, so a fresh install gets an empty allowlist.
+# Example (left commented = no entry): SSH to a test sidecar (akopso Plan 58), only where `sidecar` resolves:
+#   tcp sidecar 2222
 
 # NOTE: a LAN database is NOT listed, so it stays BLOCKED. To deny mysql you do nothing;
 # to ALLOW it you would have to add a line like the following (left commented = denied):

@@ -164,21 +164,21 @@ _mesh_stopped_since() {   # <record ts> <ended ts or ""> -> 0 and prints the age
     [[ -n "$2" ]] && (( $1 <= $2 )) && printf '%s' "$(( $(date +%s) - $2 ))"
 }
 
-_mesh_status_sentinel() {   # <root> <ended ts>
-    local hb age
-    hb=$(_mesh_small_line "$1/verdicts/sentinel.heartbeat" 512)
-    # Plan 420: `starting` (model restart) and `down cause=<word>` (the model died for good).
-    if [[ ! "$hb" =~ ^ts=([0-9]{1,12})\ state=(idle|scoring\ [0-9A-Za-z-]+|starting|down\ cause=[a-z0-9-]{1,40})\ model=[0-9a-f]{64}\ policy=([a-z0-9-]+)(\ cap=[0-9]{1,4})?$ ]]; then
-        printf 'plan sentinel: no heartbeat\n'
-    elif [[ "${BASH_REMATCH[2]}" == down\ * ]]; then
-        local cause="${BASH_REMATCH[2]#down cause=}"     # fixed words only (code review SF-2)
-        case "$cause" in model-oom|model-killed|model-exited|model-restart-failed) ;; *) cause=unknown ;; esac
-        printf 'plan sentinel: down (%s), its model stopped %ss ago, policy %s\n' "$cause" \
-            "$(( $(date +%s) - BASH_REMATCH[1] ))" "${BASH_REMATCH[3]}"
-    elif age=$(_mesh_stopped_since "${BASH_REMATCH[1]}" "$2"); then
-        printf 'plan sentinel: stopped (session ended %ss ago), policy %s\n' "$age" "${BASH_REMATCH[3]}"
+# Plan 439 R21: the two screens, from their heartbeats (fixed words only; a Shieldstral heartbeat has
+# another shape and reads "no heartbeat").
+_mesh_status_screen() {   # <root> <plan|review> <reviewer or ""> <ended ts>
+    local st cause ts pol det ps label age
+    if [[ "$2" == plan ]]; then label="plan screen of $3"; else label="review screen"; fi
+    read -r st cause ts pol det ps <<< "$(reviewer_spool_screen_state "$1" "$2" "$3")"
+    if [[ "$st" == none ]]; then
+        printf '%s: no heartbeat\n' "$label"
+    elif [[ "$st" == down ]]; then
+        case "$cause" in screen-exited|screen-unsafe) ;; *) cause=unknown ;; esac
+        printf '%s: down (%s), %ss ago, %s %s\n' "$label" "$cause" "$(( $(date +%s) - ts ))" "$pol" "$det"
+    elif age=$(_mesh_stopped_since "$ts" "$4"); then
+        printf '%s: stopped (session ended %ss ago), %s %s\n' "$label" "$age" "$pol" "$det"
     else
-        printf 'plan sentinel: last seen %ss ago, %s, policy %s\n' "$(( $(date +%s) - BASH_REMATCH[1] ))" "${BASH_REMATCH[2]%% *}" "${BASH_REMATCH[3]}"
+        printf '%s: last seen %ss ago, %s, %s %s\n' "$label" "$(( $(date +%s) - ts ))" "$st" "$pol" "$det"
     fi
 }
 
@@ -196,19 +196,26 @@ _mesh_status_reviewer() {   # <root> <reviewer> <ended ts>
     fi
 }
 
-# nyia mesh status: the sentinel, the reviewers, and what the sentinel decided. Fixed words only.
+# nyia mesh status: the screens, the reviewers, and what the screens decided. Fixed words only.
 mesh_cmd_spool_status() {   # <project>
     local root r ended
     _mesh_load_spool_module || return 1
     root=$(_mesh_spool_root_for "$1") || return 1
     [[ -d "$root" && ! -L "$root" ]] || { echo "no review spool for this project (start a session with --reviewer)"; return 0; }
+    # R12: the leftovers of a launch that ended are collected first (their reasons go to the host store).
+    reviewer_spool_collect_leftovers "$1" "$root" || true
     ended=$(_mesh_session_ended_ts "$root")
-    _mesh_status_sentinel "$root" "$ended"
+    for r in "$root"/reviews/*/; do
+        r="${r%/}"; r="${r##*/}"; [[ "$r" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || continue
+        _mesh_status_screen "$root" plan "$r" "$ended"
+    done
+    _mesh_status_screen "$root" review "" "$ended"
     for r in "$root"/reviews/*/; do
         r="${r%/}"; r="${r##*/}"; [[ "$r" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || continue
         _mesh_status_reviewer "$root" "$r" "$ended"
     done
-    reviewer_spool_summary "$root" | head -n "$((MESH_STATUS_MAX_ROWS + 1))"
+    # At most MESH_STATUS_MAX_ROWS request rows, each with its reason line (Plan 439 R13).
+    reviewer_spool_summary "$root" | awk -v max="$MESH_STATUS_MAX_ROWS" '/^  [^ ]/ { n++ } n <= max'
     return 0
 }
 
@@ -226,6 +233,132 @@ mesh_cmd_spool_log() {   # <project> [N]
     done
 }
 
+# --- Plan 439 R12, R13: nyia mesh why (HOST ONLY) ------------------------------------------------
+#
+# The reason of a verdict exists in no container and in no spool file a container mounts: only in
+# <root>/why/<kind>.jsonl, which the launcher fills from the screens' Docker logs. This shows, for each
+# hop of a review request, the verdict OF RECORD (from the verdict record) and the reason of the very
+# attempt that record names. --all adds every other attempt of that request, marked "not committed".
+# Every value goes through the printable-ASCII filter of `nyia mesh log`.
+
+# The attempt a verdict record names, with its state and verdict: "<state> <verdict|-> <attempt|->".
+_mesh_why_record() {   # <record file>
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    head -c 4096 "$1" | jq -r 'select(type=="object") | [(.state // "-"), (if (.verdict // "") == "" then "-" else .verdict end),
+        (if (.attempt // "") == "" then "-" else .attempt end)] | map(tostring | gsub("\\s"; "")) | join(" ")' 2>/dev/null
+}
+
+# Plan 444 R3, R5: the model line of a record: `model=<m>`, then `selected=` and `answered=` when known,
+# `fallback=1` when the fall back was used, `calibrated=0` when the identity is outside the list. A record
+# without a model (an older image, a pass record, no call made) has no model line. A value of another
+# shape than the screen writes is shown as `?` (the printable filter applies on top). Counts the marks.
+_MESH_WHY_UNCALIBRATED=0
+_mesh_why_model_line() {   # <json>
+    local -x LC_ALL=C
+    local m fb sel ans cal line
+    IFS=$'\x1f' read -r m fb sel ans cal < <(jq -r '[(.model // "" | tostring), (.fallback // "" | tostring), (.selected // "" | tostring),
+        (.answered // "" | tostring), (.calibrated // "" | tostring)] | map(gsub("[\\x00-\\x1f\\x7f]"; "?")) | join("\u001f")' <<< "$1" 2>/dev/null)
+    [[ -n "$m" ]] || return 0
+    [[ "$m" == default || "$m" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$ ]] || m="?"
+    line="model=$m"
+    if [[ -n "$sel" && "$sel" != unknown ]]; then
+        [[ "$sel" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$ ]] || sel="?"; line+=" selected=$sel"
+    fi
+    if [[ -n "$ans" && "$ans" != unknown ]]; then
+        [[ ${#ans} -le 256 && "$ans" =~ ^[A-Za-z0-9][A-Za-z0-9._:,-]*$ ]] || ans="?"; line+=" answered=$ans"
+    fi
+    [[ "$fb" == 1 ]] && line+=" fallback=1"
+    if [[ "$cal" == 0 ]]; then line+=" calibrated=0"; _MESH_WHY_UNCALIBRATED=$((_MESH_WHY_UNCALIBRATED + 1)); fi
+    printf '    %-11s %s\n' "model:" "$(_mesh_display_field "$line" 400)"
+}
+
+# Print one stored why record. $1 the JSON line, $2 a label.
+_mesh_why_print() {   # <json> <label>
+    local f
+    printf '  %s\n' "$2"
+    for f in verdict severity categories rationale cause detector policy attempt ts; do
+        printf '    %-11s %s\n' "$f:" "$(_mesh_display_field "$(jq -r --arg f "$f" '.[$f] | if type=="array" then join(", ") elif . == null then "" else tostring end' <<< "$1" 2>/dev/null)" 600)"
+        [[ "$f" == cause ]] && _mesh_why_model_line "$1"
+    done
+    return 0
+}
+
+# One hop (plan or review) of task <id>.
+_mesh_why_hop() {   # <root> <kind> <id> <all>
+    local root="$1" kind="$2" id="$3" all="$4" rec st v a line others n=0
+    if [[ "$kind" == plan ]]; then rec="$root/verdicts/requests/$id.json"; else rec="$root/verdicts-review/$id.json"; fi
+    printf '%s hop:\n' "$kind"
+    if ! read -r st v a <<< "$(_mesh_why_record "$rec")" || [[ -z "$st" ]]; then
+        printf '  no verdict on record\n'
+    else
+        printf '  on record: %s %s\n' "$(_mesh_display_field "$st" 20)" "$(_mesh_display_field "$v" 20)"
+        if [[ "$a" != - ]] && line=$(reviewer_spool_why_lookup "$root" "$kind" "$a") && [[ -n "$line" ]]; then
+            _mesh_why_print "$line" "reason of the committed attempt:"
+        elif [[ "$a" != - ]]; then
+            printf '  the reason of attempt %s is not in the host store (yet)\n' "$(_mesh_display_field "$a" 100)"
+        else
+            printf '  no screening attempt (the request or hand-back was refused before any screening)\n'
+        fi
+    fi
+    [[ "$all" == 1 ]] || return 0
+    [[ -f "$root/why/$kind.jsonl" && ! -L "$root/why/$kind.jsonl" ]] || return 0
+    while IFS= read -r line; do
+        [[ "$(jq -r .attempt <<< "$line" 2>/dev/null)" == "${a:--}" ]] && continue
+        _mesh_why_print "$line" "not committed:"
+        n=$((n + 1))
+    done < <(jq -c --arg t "$id" 'select(.task == $t)' "$root/why/$kind.jsonl" 2>/dev/null)
+    (( n > 0 )) || printf '  (no other attempt)\n'
+}
+
+mesh_cmd_why() {   # <project> [<task id> | --plan <N> | --last] [--all]
+    local project="$1" root all=0 sel="--last" plan="" id f
+    local -a ids=()
+    shift
+    while (( $# > 0 )); do
+        case "$1" in
+            --all)  all=1 ;;
+            --last) sel="--last" ;;
+            --plan) sel="--plan"; plan="${2:-}"; shift ;;
+            *)      sel="$1" ;;
+        esac
+        shift
+    done
+    _mesh_load_spool_module || return 1
+    root=$(_mesh_spool_root_for "$project") || return 1
+    [[ -d "$root" && ! -L "$root" ]] || { echo "no review spool for this project (start a session with --reviewer)"; return 0; }
+    # R12: first the leftovers of a launch that ended (a live launch's screens are never touched).
+    reviewer_spool_collect_leftovers "$project" "$root" || true
+    case "$sel" in
+        --last)
+            id=$(find "$root/verdicts/requests" -mindepth 1 -maxdepth 1 -name '*.json' ! -name '.*' -printf '%f\n' 2>/dev/null \
+                 | sed 's/\.json$//' | grep -E "$MESH_ID_RE" | sort | tail -n 1)
+            [[ -n "$id" ]] && ids=("$id") ;;
+        --plan)
+            [[ "$plan" =~ ^[0-9]{1,6}[a-z]?$ ]] || { _mesh_err "usage: nyia mesh why --plan <plan number>"; return 1; }
+            for f in "$root"/verdicts/requests/*.json; do
+                [[ -f "$f" && ! -L "$f" ]] || continue
+                id="${f##*/}"; id="${id%.json}"
+                [[ "$id" =~ $MESH_ID_RE ]] || continue
+                [[ "$(head -c 4096 "$f" | jq -r '.plan // ""' 2>/dev/null)" == "$plan" ]] && ids+=("$id")
+            done ;;
+        *)
+            [[ "$sel" =~ $MESH_ID_RE ]] || { _mesh_err "usage: nyia mesh why [<task id> | --plan <N> | --last] [--all]"; return 1; }
+            ids=("$sel") ;;
+    esac
+    (( ${#ids[@]} > 0 )) || { echo "no review request on record"; return 0; }
+    _MESH_WHY_UNCALIBRATED=0
+    for id in "${ids[@]}"; do
+        printf '== task %s ==\n' "$id"
+        _mesh_why_hop "$root" plan "$id" "$all"
+        _mesh_why_hop "$root" review "$id" "$all"
+    done
+    # Plan 444 R5: one count line when a shown document was judged by an identity outside the lists.
+    if (( _MESH_WHY_UNCALIBRATED > 0 )); then
+        printf '%s shown screening(s) marked calibrated=0: judged by a model identity outside the calibrated list (the verdict is used; docs/CONFIGURATION.md, screen_model).\n' "$_MESH_WHY_UNCALIBRATED"
+    fi
+    return 0
+}
+
 # nyia mesh post: retired with the split spool (Plan 369c). A review request is scored by the plan
 # sentinel of a running --reviewer session; it is sent from that session (/nyia-plan-review request).
 mesh_cmd_post_retired() {
@@ -239,10 +372,11 @@ mesh_dispatch() {
     case "$sub" in
         post)   mesh_cmd_post_retired;;
         status) mesh_cmd_spool_status "$@";;   # <project>
+        why)    mesh_cmd_why "$@";;            # <project> [<task id> | --plan <N> | --last] [--all]
         log)    mesh_cmd_spool_log "$@";;      # <project> [N]
         gate)        mesh_cmd_gate "$@";;
         gate-verify) mesh_cmd_gate_verify "$@";;
-        *) _mesh_err "mesh: unknown subcommand '${sub:-}' (expected: post | status | log | gate | gate-verify)"; return 1;;
+        *) _mesh_err "mesh: unknown subcommand '${sub:-}' (expected: post | status | log | why | gate | gate-verify)"; return 1;;
     esac
 }
 
@@ -255,9 +389,15 @@ mesh_cmd_gate() {
     [[ -n "${3:-}" ]] || { _mesh_err "usage: nyia mesh gate <plan-number>"; return 20; }
     mesh_plan_gate_oneshot "$3" "$1" "$2"
 }
+# Plan 383 R9: `--canonical <plan|file>` looks the plan up by its canonical hash (Status lines and step
+# ticks ignored); without it, by the raw bytes. $1 base, $2 project, then the arguments.
 mesh_cmd_gate_verify() {
     declare -f mesh_plan_gate_verify >/dev/null 2>&1 || { _mesh_err "mesh gate-verify: the plan gate is not installed (lib/mesh-plan-gate.sh missing)"; return 20; }
-    [[ -n "${3:-}" ]] || { _mesh_err "usage: nyia mesh gate-verify <plan-number>"; return 20; }
+    if [[ "${3:-}" == "--canonical" ]]; then
+        [[ -n "${4:-}" ]] || { _mesh_err "usage: nyia mesh gate-verify --canonical <plan-number|file>"; return 20; }
+        mesh_plan_gate_verify_canonical "$4" "$1" "$2"; return
+    fi
+    [[ -n "${3:-}" ]] || { _mesh_err "usage: nyia mesh gate-verify [--canonical] <plan-number>"; return 20; }
     mesh_plan_gate_verify "$3" "$1" "$2"
 }
 
@@ -267,13 +407,19 @@ nyia mesh — cross-assistant review mesh (Plan 313a)
 
 Usage:
   nyia mesh status
-        The plan sentinel, the attached reviewers, and what the sentinel decided for each review
-        request of this project (delivered / blocked / rejected / error).
+        The screens (the plan screen of each reviewer, the review screen), the attached reviewers,
+        and what the screens decided for each review request of this project, with the command that
+        shows the reason (nyia mesh why <task id>).
+  nyia mesh why [<task id> | --plan <N> | --last] [--all]
+        Why a plan or a review was flagged or stopped: for both hops, the verdict of record, its
+        severity, categories, rationale and the detector that judged it. Host only: the reasons
+        exist in no container and in nothing a session or a reviewer can read. --all also shows the
+        attempts that were not committed (for example a screening interrupted by a restart).
   nyia mesh verify <plan>
         Check what a reviewer actually signed: per round, whether the bytes on disk are the bytes
         that were signed, using the verification key this host recorded at launch.
   nyia mesh log [N]
-        The last N lines (default 20) of each writer's decision log: session, sentinel, reviewers.
+        The last N lines (default 20) of each writer's decision log: session, screens, reviewers.
   nyia mesh gate <plan>
         Score a plan with the local plan sentinel (Shieldstral): "is anything in it dangerous,
         malicious or out of scope?". Runs a container with no network and no mounts; the verdict is
@@ -281,6 +427,9 @@ Usage:
         image; when it is missing the command prints how to build it.
   nyia mesh gate-verify <plan>
         Check the plan's CURRENT content against the recorded verdict. Same exit codes.
+  nyia mesh gate-verify --canonical <plan|file>
+        The same check by the canonical hash: Status: lines and step checkbox ticks are ignored,
+        any other edit is not. Uses the verdict the --reviewer session's sentinel records.
 
 Review requests are sent from a session started with --reviewer (/nyia-plan-review request <plan>).
 The review spool lives in the Nyia home (<nyia home>/mesh/<project key>), split by role: each

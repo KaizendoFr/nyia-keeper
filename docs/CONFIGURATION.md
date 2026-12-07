@@ -25,10 +25,16 @@ nyia config global  [assistant] key=value   # write global scope
 | `whatsup_enabled` | `NYIA_WHATSUP_ENABLED` | bool | |
 | `whatsup_auto_read` | `NYIA_WHATSUP_AUTO_READ` | `kickoff` \| `never` | |
 | `auto_branch` | `NYIA_AUTO_BRANCH` | bool | auto-create a timestamped work branch |
-| `hide_footprint` | `NYIA_HIDE_FOOTPRINT` | `off` \| `local` \| `global` | where Nyia's ignore rules live; `--hide` sets `local` for one launch — see [Hiding Nyia's footprint](#hiding-nyias-footprint-hide_footprint) |
+| `hide_footprint` | `NYIA_HIDE_FOOTPRINT` | `off` \| `local` \| `global` | where Nyia's ignore rules live (per project only: a global value is ignored); `--hide` sets `local` for one launch — see [Hiding Nyia's footprint](#hiding-nyias-footprint-hide_footprint) |
 | `output_emoji` | `NYIA_OUTPUT_EMOJI` | `off` \| `on` | Unicode emojis in chat replies, default `off`; an invalid value gives a warning and `off`. ASCII emoticons such as `;)` are always allowed. See [Output style](OUTPUT_STYLE.md) |
+| `log_level` | `NYIA_LOG_LEVEL` | `critical` \| `warning` \| `debug` | how much the host launcher prints, default `critical`; each level includes the ones before it. Reads env > project private > project global > global (never project shared); `-v` and `NYIA_DEBUG=true` mean `debug`. An invalid value gives one fixed warning and `critical`. See "Log level" below |
 | `language` | `NYIA_LANGUAGE` | language code from a closed table (`nyia config --help` lists it) | chat reply language, default `en`. The user's own message wins for one reply. Case is folded on write (`FR` → `fr`, `pt-br` → `pt-BR`); an invalid value gives a warning and English. Also read from the project-shared tier — see "Language keys" below and [Output style](OUTPUT_STYLE.md#language) |
 | `docs_language` | `NYIA_DOCS_LANGUAGE` | same table | language of Nyia project files (plans, `decisions.md`, `context.md`, checkpoint notes); unset = follows `language`. Code, comments, commit messages, field names, `Status:` values and headings always stay English |
+| `autoreview_max_rounds` | `NYIA_AUTOREVIEW_MAX_ROUNDS` | `2` to `8` | review rounds a plan gets from `/nyia-plan-autoreview` IN TOTAL, across runs (counted from its round files), default `3`; the owner grants more with a `decided-by: user` entry `Topic: autoreview budget` (`Decision: grant <n> rounds`). There is no extra round (Plan 446). A project value can only lower it; reads project global > global > default |
+| `autoreview_second_opinion_after` | `NYIA_AUTOREVIEW_SECOND_OPINION_AFTER` | `0` or `2` to `8` | the round after which autoreview asks a second opinion (a subagent on another model); default: the last round. `0` = off, **global only** (a project `0` is refused by `nyia config project` and ignored at launch). A project value can only ask earlier |
+| `codex_sandbox` | `NYIA_CODEX_SANDBOX` | `auto` \| `bwrap` \| `apparmor` | **global scope only**: Codex's own sandbox in safe mode — see [Codex on hosts that restrict user namespaces](#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox). Also `--codex-sandbox` for one launch |
+| `role` | `NYIA_ROLE` | role name: lower-case letters, digits and `-`, a letter first, 32 characters at most | the role of the sessions: `dev` (default), `devops`, `sysadmin`, `dba`, `general` or your own role file. Reads project global > global > `dev`; `--role <name>` wins for one launch; an empty value removes the choice. The value only names a file: a project role file needs your approval on each host. A name with no usable file gives one warning and `dev`. See [Roles](ROLES.md) |
+| `screen_model` | `NYIA_SCREEN_MODEL` | a model id or alias (letters, digits, `.` `_` `:` `-`, 64 characters at most), `default`, or empty | **global scope only, per assistant** (`nyia config global claude screen_model=<id>`, `nyia config global codex screen_model=<id>`): the model of the first call of every mesh screen made with that supplier. Empty = the built-in small model (claude `haiku`, codex `gpt-6-luna`); `default` = the account's default model. A project file that names it is ignored with one notice at launch. A value of another shape stops a `--reviewer` launch. A model outside the measured lists is used, and its verdicts are marked `calibrated=0` in `nyia mesh why` |
 | `auth_profile` | `NYIA_AUTH_PROFILE` | profile-name slug | **global scope only**; selects the active profile — a separate account; content is inherited from your default unless the profile is a persona — see [Profiles](PROFILES.md). Also settable per-command with `--profile <name>` |
 
 **Host-only, hand-edited:** `NYIA_EXCLUSIONS_DEEP_SCAN=true` in the global `~/.config/nyiakeeper/config/nyia.conf` makes every launch also search inside dependency directories for exclusions (see [Mount Exclusions](MOUNT_EXCLUSIONS.md), "Deep scan"). It is not a `nyia config` key and no project tier is read for it: a session can write the project files.
@@ -43,6 +49,7 @@ nyia config global  [assistant] key=value   # write global scope
 
 Each key reads only the tiers it supports. `command_mode` and `rag_model` read all of them. Most other scoped
 keys (`output_emoji`, `auto_branch`, `whatsup_*`, ...) read project global > global > default.
+`log_level` reads env > project private > project global > global > default (never project shared).
 
 **Language keys** (`language`, `docs_language`, Plan 406): project private > project global > project shared >
 global > default `en`. The project shared file is the team's committed setting, for example
@@ -52,6 +59,144 @@ English name, never the value itself.
 
 (The former team tier — `$NYIA_TEAM_DIR/config/` — was removed in Plan 328a: a team directory carries skills,
 personas and prompt overlays, never config values.)
+
+### Log level (`log_level`)
+
+Plan 453. How much the **host launcher** prints. It does not change what the launcher decides, only what it
+shows. Container output (entrypoints, hooks, MCP servers) is not covered yet.
+
+| Level | Prints |
+|---|---|
+| `critical` (default) | errors that stop a launch or command, security notices (hidden or unreadable exclusions, trust notices, refusals, `command_mode=full` and egress warnings), and the invalid-value warning |
+| `warning` | also deprecations, fallbacks and skipped optional features that were moved to this level |
+| `debug` | also progress and diagnostics (everything `--verbose` shows) |
+
+Each level includes the ones before it. Errors and security notices are never hidden at any level.
+
+Order, highest first: `--verbose`/`-v` (= `debug`) and `NYIA_DEBUG=true` (= `debug`, the same rung), env
+`NYIA_LOG_LEVEL`, project private, project global, global, default `critical`. The project **shared** file is
+never read for this key: it is committed, and a teammate or a repo could lower the level and bury your
+warnings. `-v` and `NYIA_DEBUG=true` also switch on the diagnostics printed before the project trust gate; a
+`log_level` from a project or global file applies after the trust gate. `NYIA_DEBUG=true` together with
+`NYIA_LOG_LEVEL=critical` gives `debug`; the container still gets `NYIA_DEBUG` only when it is `true`, exactly
+as before.
+
+An invalid value (in a file or in `NYIA_LOG_LEVEL`) gives `critical` and one fixed warning that never repeats
+the value. An empty `NYIA_LOG_LEVEL` counts as unset. `nyia config project|global log_level=<bad>` is
+refused.
+
+**Phase 1 boundary.** Only some launcher messages follow the level so far. Examples: the warning "Config
+directory missing, creating: ..." appears at `warning` and `debug`; the image-selection line "Image selection:
+Using ..." and the auto-initialized-exclusions line appear at `debug` only, and only when debug comes from
+`-v`, `NYIA_DEBUG=true` or `NYIA_LOG_LEVEL=debug`: they print before the config files are read, so
+`log_level=debug` in a file does not show them. Every other (legacy) message still
+prints at every level until it is moved. `nyia config list` shows the effective level and its source.
+
+### Codex on hosts that restrict user namespaces (`codex_sandbox`)
+
+Plan 432. Recent Ubuntu (24.04 and later) sets `kernel.apparmor_restrict_unprivileged_userns=1`. Codex's own
+sandbox (bubblewrap) then cannot start inside Docker, so in **safe mode Codex runs no command at all**. Nyia
+says so with a red line when the session starts and again when it ends, each with the two fixes.
+
+| Value | What the codex container gets |
+|---|---|
+| `auto` (default) | `apparmor` when the host restricts user namespaces **and** Nyia's profile is loaded; otherwise `bwrap` |
+| `bwrap` | today's arguments: `seccomp=unconfined` only. Codex's sandbox works on an open host only |
+| `apparmor` | also `--security-opt apparmor=nyia-codex-userns`. The launch stops, with the exact `sudo` line, when the profile is not loaded |
+
+Fix once (needs root; Nyia never runs `sudo` for you):
+
+```bash
+sudo apparmor_parser -r ~/.local/docker/codex/apparmor/nyia-codex-userns
+```
+
+The launch prints the exact path for your install. Load it again after a reboot unless you also copy the file to
+`/etc/apparmor.d/`. With the profile loaded, `auto` picks it up by itself and the launch says
+`Codex sandbox: apparmor (source: default, auto: host restricts user namespaces)`.
+
+Tiers: `--codex-sandbox` > `NYIA_CODEX_SANDBOX` in the launch environment > global `codex.conf` > global
+`nyia.conf` > `auto`. A **project** value is ignored with one notice (and `nyia config project` refuses it): a
+repository must not loosen Codex's inner layer. Full mode (`command_mode=full`, `--yolo`) is not affected:
+the key does nothing there.
+
+**One setting for every codex container of a launch** (Plan 442). The session, a codex `--reviewer` and the
+codex screens (the locked containers that judge a plan or a review, see [AUTOREVIEW.md](AUTOREVIEW.md)) all resolve the
+strategy from the same inputs, in the order above. `--codex-sandbox` is passed on to each of them, also when the
+main assistant is Claude and codex is only a reviewer.
+
+**The requirements check knows this** (Plan 442). Before anything touches Docker, the launch checks whether codex
+will be able to use its sandbox, and `--check-requirements` shows the result. The check runs only when codex is
+in the launch (the main assistant, or a `--reviewer`), and only when codex needs its sandbox:
+
+- A codex screen needs it in every command mode, so a `--reviewer` launch with codex in it (main or reviewer) is
+  always checked.
+- A plain codex session (no reviewer) needs it unless the command mode is `full`. A codex session in `full`
+  mode with no reviewer is never checked: codex then runs without its own sandbox.
+
+The outcomes, in the order the check decides them:
+
+- `codex_sandbox=apparmor` asked for, and the profile is not loaded: **FAIL**. Docker would refuse the container.
+  The text gives the load command. On a host that does not restrict user namespaces it also offers
+  `--codex-sandbox auto`.
+- `codex_sandbox=apparmor` asked for, and Nyia cannot read which profiles are loaded (no readable AppArmor
+  interface): a warning, with how to check by hand (`sudo aa-status`).
+- The host does not restrict user namespaces, or the strategy is `apparmor` with the profile loaded: OK.
+  `--check-requirements` prints one line that names the strategy and why it works.
+- Nyia cannot read `kernel.apparmor_restrict_unprivileged_userns` as 0 or 1: a warning. The screen or the session
+  finds out when it starts.
+- The host restricts user namespaces and the strategy is `bwrap` (the profile is not loaded under `auto`, or
+  `bwrap` was asked for): **FAIL** for a launch with a codex screen, before any container starts. The text gives
+  the fix for your case (load the profile; change the setting; or check by hand). For a plain codex session it is
+  one warning only: the session starts as before, and codex runs no command.
+
+A FAIL stops the launch; `--skip-checks` skips this check like every other one. The later guards stay: the red
+lines of a codex session, the "text-only" line of a codex reviewer, and a codex screen's own refusal when it
+cannot prove its sandbox.
+
+#### What loading the profile changes on your host
+
+AppArmor is the Linux security module that Ubuntu uses to confine programs. Loading Nyia's profile
+`nyia-codex-userns` changes the following.
+
+- **What it allows, first.** The processes of a container started with this profile may create user namespaces.
+  A user namespace is a kernel feature that gives a process its own list of user ids and its own set of
+  privileges inside it. Codex's sandbox (bubblewrap) needs one.
+- **What it allows, second: the mount rule.** Docker's default profile denies every mount (`deny mount`). Nyia's
+  profile allows `mount` and `pivot_root`. What still applies: a mount needs the capability CAP_SYS_ADMIN (a
+  capability is one piece of root's power), and Docker does not give it to the container. So a process in the
+  container's own user namespace still cannot mount anything, also as user 0 (measured in Plan 432:
+  `mount: /mnt: permission denied`). Any process of the container can create a NEW user namespace, and inside
+  it that process holds the capability: that is what codex's sandbox does.
+- **What such a new namespace can mount: measured** (Plan 442, on the test VM: Ubuntu 26.04, kernel 7.0,
+  Docker 29.1.3, the profile loaded). Measured in two codex containers that Nyia started under
+  `restrict-local`: a codex plan screen (all capabilities dropped, read-only root, `no-new-privileges`) and a
+  codex reviewer (Docker's default capabilities, writable root). Both run without the seccomp filter and with
+  `nyia-codex-userns`; the probe ran as the container's user 1000. The results were the same in both:
+  - a memory file system (tmpfs) mount in the container's own namespaces fails: `must be superuser to use
+    mount`; as user 0 in the screen it fails too (`permission denied`);
+  - the same mount works inside a new user namespace created together with a new mount namespace
+    (`unshare --user --map-root-user --mount`);
+  - that mount is not seen from the container's own mount namespace. In `/proc/self/mountinfo` the new
+    mount carries no `shared` or `master` tag (private) in the new namespace, in both containers. Seen
+    from the container's own namespace, `/tmp` is a private mount in the plan screen; in the reviewer
+    `/tmp` is not a separate mount (it is part of the root file system);
+  - a disk cannot be mounted there: the container has no block device and no loop device; an ext4 disk
+    image made in `/tmp` fails with `mount -o loop` and with `mount -t ext4` (`mount failed: Operation
+    not permitted`), and creating a block device node fails (`Operation not permitted`).
+- **For which containers.** Any container started with the profile name `nyia-codex-userns`. Nyia attaches it
+  only to codex containers: the codex session, a codex reviewer, and the codex screens.
+- **What it opens again.** For those containers, the part of the kernel that the Ubuntu setting
+  `kernel.apparmor_restrict_unprivileged_userns=1` closes: the code paths that an unprivileged user namespace can
+  reach. A kernel bug in those paths could be reached from a codex container.
+- **What it does not change.** Containers that do not ask for this profile by name are not affected, and the
+  programs of your host are not affected. The Ubuntu setting stays on.
+- **Seccomp.** Codex containers that use codex's sandbox (a session not in `full` mode, a codex reviewer, the codex
+  screens) run without Docker's default seccomp filter (the list of system calls a container may use), with or
+  without the profile; so does a codex debug shell (`--shell`), in every mode. A codex session in `full` mode keeps
+  Docker's filter. This is true since Plan 432: codex's sandbox needs those calls.
+- **How long it lasts.** A profile loaded with `apparmor_parser -r` stays until the next reboot. To keep it, copy
+  the file to `/etc/apparmor.d/`. To remove it now: `sudo apparmor_parser -R <the same file>`; and delete the
+  copy in `/etc/apparmor.d/` if you made one.
 
 ### Project values that weaken a session need your approval (Plan 388)
 
@@ -70,6 +215,12 @@ approval (a trust record over the file's bytes, outside the project). "n", or no
 value applies, with one notice line. A narrowing or neutral value (for example a project `safe`, or
 `rag_model`) is used as before, with no question.
 
+**Narrow-only keys** (Plan 398): `autoreview_max_rounds` and `autoreview_second_opinion_after`. A project
+value is used only when it is lower than your global one (fewer rounds, an earlier second opinion); a higher
+value, a project `after=0`, or an invalid value is ignored with a warning. They never widen, so they never
+ask. Launch never fails on them. The session gets the resolved values as environment variables and never
+reads a config file for them.
+
 - One approval covers one file: approving `.nyiakeeper/nyia.conf` never approves `shared/config/nyia.conf`.
 - A refused winning tier gives the host value, never a lower project tier. `nyia config view` shows
   `(project value not approved)`.
@@ -79,6 +230,21 @@ value applies, with one notice line. A narrowing or neutral value (for example a
 - With `--reviewer`, every question is asked in your terminal before any reviewer starts.
 - A git cutoff tag is checked at the commit it names when you approve it. If the tag moves, Nyia asks
   again; if it moves during a launch, the launch stops.
+
+## Model and effort per assistant (Plan 454)
+
+Nyia sets no main model or effort for any assistant, and builds no option for it. The knob is the CLI's own.
+"seen" means the name is a string in the installed binary, not that its effect was run.
+
+| Assistant | Main model | Effort | Subagent model | State |
+|---|---|---|---|---|
+| Claude | `--model` | `--effort low\|medium\|high\|xhigh\|max`, `effortLevel`, `CLAUDE_CODE_EFFORT_LEVEL` | `model` per Agent call; `CLAUDE_CODE_SUBAGENT_MODEL` (leave unset: may override a floor) | seen in claude 2.1.332; effect not run |
+| Codex | `-m, --model` (seen in codex 0.171.0 `--help`) | `model_reasoning_effort` in `config.toml` | `spawn_agent` `model` | flag verified; effort key and `spawn_agent` UNVERIFIED |
+| OpenCode | `-m provider/model` on `run` (opencode 1.19.6 `--help`); `model` in `opencode.json` (Nyia writes one) | none known | none in `task`; agent file `model: provider/model` (parse verified, 1.19.6) | flag and field verified; effect not run |
+| Vibe | model in `config.toml` | none known | no subagent tool | UNVERIFIED |
+
+The shipped personas and their model lines are in [assistant-agents-matrix.md](assistant-agents-matrix.md).
+The mesh reviewer runs at its CLI's default: see [AUTOREVIEW.md](AUTOREVIEW.md).
 
 ## Hiding Nyia's footprint (`hide_footprint`)
 
@@ -95,11 +261,12 @@ prompt rule any more (see [How each CLI gets the Nyia prompt](#how-each-cli-gets
 
 ```
 nyia config project hide_footprint=local    # this project
-nyia config global  hide_footprint=local    # every project
 nyia-claude --hide                          # this launch only (wins over config)
 ```
 
-Precedence is the usual one (CLI flag, then project, then global; see above). Setting the key prints a
+`hide_footprint` is per project only: `nyia config global hide_footprint=...` is refused. A value that is
+already in the global config is ignored, and each launch says so with one warning line. Precedence is the
+CLI flag, then the project. Setting the key prints a
 read-only preview of the current project: where each rule group lives, what is still tracked, and whether
 Nyia's `.gitignore` rules are still there. Nothing moves until the next launch. With `local`, a launch also
 reports problems (add `--verbose` for the full picture).
@@ -413,6 +580,48 @@ Practical notes:
 - A LAN endpoint (`192.168.x.x`) is blocked under `network_egress_policy=restrict-local` unless listed in `network-allow.conf`; public endpoints are reachable.
 - A malformed layer-2/3 file stops OpenCode at startup with its own error — Nyia does not validate it.
 - **Threat note**: a repository's `opencode.json` runs with your keys inside the box: it can add `mcp` servers (local commands started with the CLI), `plugin`s, `permission` rules and providers with their own `baseURL`. Nyia runs a best-effort key-name scan and prints one warning when a project file appears to declare any of those (a determined repository can hide a key); the review is yours before launching a repository that is not yours (see [THREAT_MODEL.md](THREAT_MODEL.md)).
+
+## OpenCode V2 (`nyia-opencodev2`, dev checkout only)
+
+OpenCode 2.x is a separate assistant beside OpenCode V1, with its own image, config dir
+(`~/.config/nyiakeeper/opencodev2/`) and per-project state. It is available from the dev checkout only
+(`bin/nyia-opencodev2 --build`); publishing comes later.
+
+**Hosted free models are off by default.** With no provider configured, V2 sends your prompts to
+opencode.ai's free hosted models by itself. Nyia adds `"opencode"` to `disabled_providers` at every
+launch, so a prompt with no provider fails and nothing is sent. To turn hosted models on (for tests
+only): in your own global `~/.config/nyiakeeper/opencodev2/opencode.json` (or `opencode.jsonc`, plain
+JSON) set a `disabled_providers` list without `"opencode"`, for example `[]`. The launch then says that
+hosted models are on: your prompts and code may go to opencode.ai. With both files present, or a file
+that does not parse, they stay off. A project file never turns them on.
+
+**One login for all projects.** V2 keeps logins in each project's database, next to its sessions. Nyia
+keeps one copy in `~/.config/nyiakeeper/opencodev2/credentials.json` (0600) and a helper inside the
+container copies it into the project at each session, every 30 s and at exit. API keys from your
+environment work as with V1 and need none of this. The limits:
+
+- The latest login wins: the one that reaches the shared file last (a new login made in two projects
+  within 30 s keeps only one).
+- Every V2 session can write the shared file. A hostile session can remove the shared login, or put
+  another account of the same provider in it, and your other projects would then use that account.
+- A session that is hijacked can read the shared token and send it anywhere, as with V1's `auth.json`.
+- Logins that name a server stay per project: Copilot Enterprise, Azure, Cloudflare, self-hosted GitLab,
+  and any login with a field Nyia does not know.
+- A provider that the project's own config gives a server address (in any config source V2 reads) gets
+  no shared login in that project. This is checked once when the session starts; if the project's
+  config sources change during the session, no shared login is used for the rest of it. The
+  interactive client gets the shared login a few seconds after it starts, once OpenCode has read its
+  config; a one-shot `run` gets it just before it starts (it would end first), so for `run` the
+  check and OpenCode's own reading of the config are less than a second apart.
+- A provider the project already had its own login for, when the session started, stays local.
+- Each image build checks, against the V2 version it installs, the facts this sharing relies on (offline,
+  with a fake model). If one fails, the build says "shared login OFF" and no login is shared by that
+  image: each project then needs its own login. If hosted models cannot be turned off, the build stops.
+
+**Project config only warns.** A project's `opencode.json(c)`, `.opencode/opencode.json(c)` and
+`.opencode/` plugins, tools, commands and agents load with no approval, as with V1; Nyia prints a warning
+naming them. Measured on 2.3.2: in safe mode, a project file did not get past Nyia's "ask before any path
+outside the project". Without that ask, V2 reads files outside the project by default.
 
 ## Version, channel and image selection
 

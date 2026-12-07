@@ -36,6 +36,12 @@ Recurring data always uses the same headers, with one line of context above the 
 | Options | `Option / Gain / Cost / Risk` |
 | Test results | `Suite / Pass / Fail / Note` |
 
+## Launcher output level
+
+This page is about the assistant's chat replies. How much the Nyia **launcher** prints on your terminal is a
+separate key, `log_level` (`critical`, `warning` or `debug`; `--verbose` means `debug`). See
+[Configuration](CONFIGURATION.md#log-level-log_level).
+
 ## Emojis and humour
 
 Unicode emojis are off by default. Turn them on with `output_emoji`:

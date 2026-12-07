@@ -57,12 +57,34 @@ Before any execution:
 ## E) Execute
 
 For each parallel batch:
-1. Launch one worktree-isolated subagent per plan
+1. Launch one worktree-isolated subagent per plan, with its model named (see "Subagent model" below)
 2. Each subagent: read the plan, implement all steps, commit in worktree
 3. Wait for all subagents in the batch to complete
 4. Present results — NEVER auto-merge without explicit user approval
 5. On approval: merge each worktree branch, resolve conflicts if any
 6. Run verification (tests, checks) once per batch
+
+### Subagent model (every launch names one)
+
+Tag each plan's nature from its Roadmap line, title and Requirements: `security`, `architecture`, `tests` or `general`.
+The floor and independence decide first; the tier rule only fills in below them.
+
+| Plan nature | Persona (names the floor only: the subagent IMPLEMENTS, it never acts as a reviewer) | Models, in order (the first that the tool accepts; `security` and `architecture` also skip your own model, `tests` and `general` do not) |
+|---|---|---|
+| `security` | Security Reviewer | `fable`, then `opus` |
+| `architecture` | Architect Reviewer | `opus`, then `fable` (never `sonnet`) |
+| `tests`, `general` | none | `sonnet` |
+
+- Claude: the Agent tool with `model` = the alias in the table. A call without `model` is never made.
+- Codex: `spawn_agent` with `model` set to a name it accepts, same order. Nyia names no Codex id for `fable`/`opus`: for a `security` or `architecture` plan use a model the tool lists as top tier that is not your own; if none is offered or all are refused, take the stop path below. The `sonnet` row means its mid-tier model.
+- OpenCode and Vibe: no model choice (the subagent runs your model, or there is no subagent tool): say so in the
+  report and run those plans one at a time on the current branch instead.
+- A `tests` or `general` plan whose proposed model is your own (a `sonnet` session): run it on `sonnet` anyway;
+  independence only binds reviews, and an implementation never goes UP a tier to avoid your own model.
+- A `security` or `architecture` plan when the session already runs the first model of its row: use the next one.
+  A model the tool refuses: try the next one in the row, log `<model> refused, using <next>`, never launch without `model`.
+- No allowed model left, or every attempt refused: do NOT launch that plan's subagent and do not lower the model.
+  Report `plan <N>: no allowed model (<nature>), run /nyia-implement-plan <N> yourself` and go on with the other plans.
 
 For sequenced plans:
 1. Execute in order, one at a time on current branch

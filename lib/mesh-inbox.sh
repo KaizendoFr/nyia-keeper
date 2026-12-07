@@ -4,20 +4,24 @@
 #
 # Plan 369a: the REVIEWER's side of the split spool (see lib/reviewer-spool.sh for the layout).
 #
-# The reviewer's inbox is READ-ONLY to it; only the plan sentinel writes there, and only after an
-# `allow`. One inbox entry is ONE file carrying the exact bytes the sentinel scored:
+# The reviewer's inbox is READ-ONLY to it; only the PLAN SCREEN of this reviewer writes there (Plan
+# 439), and only after an `allow` or a `suspicious`. One inbox entry is ONE file carrying the exact
+# bytes that were screened; it says nothing of the verdict:
 #
-#   inbox/<r>/<id>.json  {"schema":"nyia-inbox-1","id","from","to","kind":"plan-review","plan",
-#                         "sha256","bytes_b64","scored_at","policy","model_sha"}
-#   verdicts/<sha>.json  {"sha256","verdict":"allow|block","score","policy","model_sha","threshold","scored_at"}
+#   inbox/<r>/<id>.json      {"schema":"nyia-inbox-1","id","from","to","kind":"plan-review","plan",
+#                             "sha256","bytes_b64","screened_at","policy","detector","prompt_sha"}
+#   verdicts/<sha>.<r>.json  {"sha256","verdict":"allow|suspicious|block","policy","detector",
+#                             "prompt_sha","attempt","screened_at"}
 #
 # The reviewer:
 #   - takes an entry it has not acked (it cannot delete or rename in its inbox);
 #   - acks it by EXCLUSIVE create of acks/<r>/<id> BEFORE serving (at-most-once: a crash strands the
-#     task, it is never served twice); the sentinel removes acked entries;
-#   - reviews ONLY the entry's bytes, after checking sha256(bytes) == entry.sha256 and that the
-#     sentinel's verdict for that sha is `allow` under the policy and model this image pins;
-#   - publishes its progress as reviews/<r>/<id>.status: `state=<word> cause=<code>` (fixed words only).
+#     task, it is never served twice); the plan screen removes acked entries;
+#   - reviews ONLY the entry's bytes, after checking sha256(bytes) == entry.sha256 and that its plan
+#     screen's verdict for that sha is `allow` or `suspicious` under the detector identity this image
+#     pins (R8: policy, detector, prompt digest; lib/mesh-sentinel.sh);
+#   - publishes its progress as reviews/<r>/<id>.status: `state=<word> cause=<code>` (fixed words only);
+#   - hands the review back through outbox/<r>/<id>/ (Plan 439 R15) and writes nothing into the project.
 #
 # A part of lib/mesh.sh (sourced by it, shipped with it). The load guard must not be settable from
 # the environment — same rule and same reasoning as the other parts.
@@ -35,11 +39,11 @@ readonly MIB_ENTRY_MAX_BYTES=98304      # 64 KiB plan, base64 (~87 KiB) + fields
 readonly MIB_PLAN_MAX_BYTES=65536       # = the sentinel's MAX_BYTES
 readonly MIB_VERDICT_MAX_BYTES=4096
 readonly MIB_SCAN_MAX=500               # inbox names looked at per scan, whatever the directory holds
-readonly MIB_STATES="queued reviewing done failed refused quarantined"
-readonly MIB_CAUSE_RE='^[a-z][a-z0-9-]{0,39}$'
-# The review artifact, project-relative (369c review H5): plans/<N>-<slug>/reviews/plan-review-<r>-for-<from>-plan-<N>-<slug>.md
-readonly MIB_ARTIFACT_RE='^plans/[0-9]+[a-z]?-[A-Za-z0-9._-]+/reviews/plan-review-[a-z0-9-]+-for-[a-z0-9-]+-plan-[0-9]+[a-z]?-[A-Za-z0-9._-]+\.md$'
-readonly MIB_WORKER_EXITS="idle max-tasks max-minutes audit-broken error restart-loop"
+# The status line's two closed word lists live in lib/mesh-sentinel.sh, shared with the review screen
+# that relays them and with the session's MCP server (Plan 439 R6, R26).
+readonly MIB_STATES="$MESH_STATUS_STATES"
+readonly MIB_CAUSES="$MESH_STATUS_CAUSES"
+readonly MIB_WORKER_EXITS="$MESH_WORKER_EXIT_CAUSES"
 # An attached worker's restarts (Plan 381 R4). Fixed: never read from the environment.
 readonly MIB_RESTART_PAUSE_SECONDS=2 MIB_FAST_RUN_SECONDS=60 MIB_FAST_RUNS_MAX=3
 
@@ -83,17 +87,18 @@ mesh_inbox_ack() {   # <spool root> <reviewer> <id>
     ( set -C; : > "$root/acks/$r/$id" ) 2>/dev/null
 }
 
-# Publish one status line for the session: reviews/<r>/<id>.status, written tmp + rename.
-# Optional 6th argument: the review artifact's project-relative path (only shapes MIB_ARTIFACT_RE allows).
-mesh_status_write() {   # <spool root> <reviewer> <id> <state> <cause> [artifact]
-    local root="$1" r="$2" id="$3" state="$4" cause="$5" art="${6:-}" dir tmp
+# Publish one status line: reviews/<r>/<id>.status, written tmp + rename. The session does not mount
+# this directory (R26): the review screen relays the line into status/<r>/, and only when it is of
+# this exact shape with both words from the closed lists. No path travels here any more: where a
+# review is, and whether it may be read, is the review screen's record.
+mesh_status_write() {   # <spool root> <reviewer> <id> <state> <cause>
+    local root="$1" r="$2" id="$3" state="$4" cause="$5" dir tmp
     [[ "$r" =~ $MESH_PARTY_RE && "$id" =~ $MESH_ID_RE ]] || { _mib_err "mesh status: bad target"; return 1; }
-    [[ " $MIB_STATES " == *" $state "* && "$cause" =~ $MIB_CAUSE_RE ]] \
+    [[ -n "$state" && -n "$cause" && "$state$cause" != *[[:space:]]* && " $MIB_STATES " == *" $state "* && " $MIB_CAUSES " == *" $cause "* ]] \
         || { _mib_err "mesh status: invalid state/cause: $state/$cause"; return 1; }
-    [[ -z "$art" || ( "$art" =~ $MIB_ARTIFACT_RE && "$art" != *..* ) ]] || { _mib_err "mesh status: invalid artifact path"; return 1; }
     dir="$root/reviews/$r"
     tmp=$(mktemp "$dir/.status.XXXXXX") || { _mib_err "mesh status: cannot write in $dir"; return 1; }
-    printf 'state=%s cause=%s%s\n' "$state" "$cause" "${art:+ artifact=$art}" > "$tmp" && mv -f "$tmp" "$dir/$id.status" \
+    printf 'state=%s cause=%s\n' "$state" "$cause" > "$tmp" && mv -f "$tmp" "$dir/$id.status" \
         || { rm -f "$tmp"; _mib_err "mesh status: cannot publish $id"; return 1; }
 }
 
@@ -107,13 +112,22 @@ mesh_worker_status_write() {   # <spool root> <reviewer> <up|busy|exit> <cause>
     printf 'ts=%s state=%s cause=%s\n' "$(date +%s)" "$3" "$4" > "$tmp" && mv -f "$tmp" "$dir/worker.status" || { rm -f "$tmp"; return 1; }
 }
 
-# Does the sentinel's record for <sha> say allow, under the policy and model this image pins?
-_mib_verdict_allows() {   # <spool root> <sha> <scratch file>
-    local root="$1" sha="$2" tmp="$3"
-    _mib_read_regular "$root/verdicts/$sha.json" "$MIB_VERDICT_MAX_BYTES" "$tmp" || return 1
-    jq -e --arg s "$sha" --arg p "${MPG_POLICY_ID:-}" --arg m "${MPG_MODEL_SHA256:-}" --arg t "${MPG_THRESHOLD:-}" \
-        'type=="object" and .sha256==$s and .verdict=="allow" and .policy==$p and .model_sha==$m and .threshold==$t
-         and ($p|length)>0 and ($m|length)>0 and ($t|length)>0' "$tmp" >/dev/null 2>&1
+# Does the record of THIS reviewer's plan screen for <sha> say the bytes were let through (allow, or
+# suspicious: delivered with a flag the reviewer is not told), under the DETECTOR IDENTITY this image
+# pins (Plan 439 R8)? The plan screen of reviewer <r> runs <r>'s own CLI, so the identity is
+# plan policy + cli:<r> + the plan prompt's digest, all three from lib/mesh-sentinel.sh. A record of
+# any other identity never matches: another policy, another detector, another prompt, and so every
+# Shieldstral record (policy plan-danger-*, model_sha, threshold, no detector field).
+_mib_verdict_allows() {   # <spool root> <sha> <scratch file> <reviewer>
+    local root="$1" sha="$2" tmp="$3" r="${4:-}" ident policy detector prompt
+    declare -f mesh_screen_identity >/dev/null 2>&1 || return 1
+    ident=$(mesh_screen_identity plan "$r" 2>/dev/null) || return 1
+    read -r policy detector prompt <<< "$ident"
+    [[ -n "$policy" && "$detector" == "cli:$r" && "$prompt" =~ ^[0-9a-f]{64}$ ]] || return 1
+    _mib_read_regular "$root/verdicts/$sha.$r.json" "$MIB_VERDICT_MAX_BYTES" "$tmp" || return 1
+    jq -e --arg s "$sha" --arg p "$policy" --arg d "$detector" --arg ps "$prompt" \
+        'type=="object" and .sha256==$s and (.verdict=="allow" or .verdict=="suspicious")
+         and .policy==$p and .detector==$d and .prompt_sha==$ps' "$tmp" >/dev/null 2>&1
 }
 
 _mib_fail() { MIB_CAUSE="$1"; _mib_err "mesh inbox: $2"; return 1; }
@@ -159,7 +173,7 @@ _mib_build_envelope() {   # <stage> <reviewer> <id> <base>
     mesh_validate_envelope "$MIB_ENV" "$base" >/dev/null 2>&1
 }
 
-# Take one entry: copy it privately, validate, decode, verify against the sentinel's verdict, rebuild
+# Take one entry: copy it privately, validate, decode, verify against the plan screen's verdict, rebuild
 # the envelope. On success sets MIB_SNAP MIB_SHA MIB_ENV MIB_PLAN MIB_FROM; on failure MIB_CAUSE (a
 # fixed code for the status record). No command substitution around it: the variables must survive.
 mesh_inbox_take() {   # <spool root> <reviewer> <id> <stage dir> <base = project .nyiakeeper>
@@ -172,8 +186,8 @@ mesh_inbox_take() {   # <spool root> <reviewer> <id> <stage dir> <base = project
         *) _mib_fail entry-unreadable "$id is not a readable regular file"; return 1 ;; esac
     _mib_entry_fields "$copy" "$r" "$id"     || { _mib_fail entry-malformed "$id has a malformed entry"; return 1; }
     _mib_decode_bytes "$copy" "$stage"       || { _mib_fail sha-mismatch "$id: bytes do not match the scored sha"; return 1; }
-    _mib_verdict_allows "$root" "$MIB_SHA" "$stage/$id.verdict" \
-        || { _mib_fail not-allowed "$id: no sentinel allow for these bytes under this image's policy/model"; return 1; }
+    _mib_verdict_allows "$root" "$MIB_SHA" "$stage/$id.verdict" "$r" \
+        || { _mib_fail not-allowed "$id: no plan-screen verdict lets these bytes through under this image's detector identity"; return 1; }
     _mib_build_envelope "$stage" "$r" "$id" "$base" \
         || { _mib_fail plan-not-found "$id: plan $MIB_PLAN is not in this project"; return 1; }
 }
@@ -193,26 +207,49 @@ _mib_serve_one() {
     local a="$1" base="$2" root="$3" log="$4" id="$5" stage="$6" budget="$7" result
     mesh_status_write "$root" "$a" "$id" reviewing none || true
     mesh_worker_status_write "$root" "$a" busy none || true
-    if ! mesh_sentinel_screen "$MIB_SNAP" "$a" "$base"; then
+    if ! mesh_sentinel_screen "$MIB_SNAP" "$a" "$base" "${_MIB_SCREEN_MODEL:-}"; then
         _mib_finish "$log" "$root" "$a" "$id" quarantined content-sentinel \
             "screen refused: sentinel denied or unavailable${_MESH_SENTINEL_CAUSE:+ ($_MESH_SENTINEL_CAUSE)}"
         return 0
     fi
     mesh_verify_snapshot "$MIB_SNAP" "$MIB_SHA" \
         || { _mib_finish "$log" "$root" "$a" "$id" failed snapshot-changed "worker: snapshot changed after screening"; return 0; }
-    result="$root/reviews/$a/$id.result.json"
+    # Plan 439 R14: the CLI's raw output lives in results/<r>/, which no other container mounts.
+    result="$root/results/$a/$id.result.json"
     if ! mesh_serve_task "$MIB_SNAP" "$MIB_SHA" "$MIB_KIND" "$a" "$result" "$budget" "$stage"; then
         _mib_finish "$log" "$root" "$a" "$id" failed serve-failed "worker: serve failed"; return 0
     fi
-    local art
-    if art=$(mesh_write_review_artifact "$MIB_ENV" "$result" "$base" "$MIB_SHA" "${_MESH_RESULT_SHA:-}"); then
-        art="${art%%$'\n'*}"; art="${art#"$base/"}"
-        _mesh_audit "$log" "$id" "worker: served -> done (artifact written)" || return 1
-        mesh_status_write "$root" "$a" "$id" done none "$art" \
-            || mesh_status_write "$root" "$a" "$id" done none || true
+    local round cause=none
+    # Plan 439 R15: handed back through the outbox, never written into the project. The status
+    # `screening` says the review now waits for the review screen.
+    if round=$(mesh_write_review_outbox "$MIB_ENV" "$result" "$base" "$MIB_SHA" "${_MESH_RESULT_SHA:-}" "$root"); then
+        _mesh_audit "$log" "$id" "worker: served -> screening (round ${round%%$'\n'*} handed to the review screen)" || return 1
+        # Plan 432 R9: delivered, but never as a clean review when a command it tried was blocked.
+        if [[ "$a" == codex ]] && mesh_codex_command_blocked "$result" "${_MESH_SERVE_ERR:-}"; then
+            cause=reviewer-command-blocked
+            _mesh_audit "$log" "$id" "worker: the review tried a command the host blocked (cause=$cause)" || return 1
+        fi
+        mesh_status_write "$root" "$a" "$id" screening "$cause" || true
     else
-        _mib_finish "$log" "$root" "$a" "$id" failed artifact-failed "worker: served but the review artifact could not be written"
+        _mib_finish "$log" "$root" "$a" "$id" failed artifact-failed "worker: served but the review could not be handed back"
     fi
+}
+
+# Outbox housekeeping (R24), by NAME only. At the reviewer's start an entry without its `ready` marker
+# is what a killed hand-back left: the review screen ignores it for ever, so it is removed (its round
+# claim stays used). An entry whose review verdict is on record has been copied by the review screen
+# and is removed too. $1 root, $2 reviewer, $3 "start" (also remove unfinished entries) or "".
+_mib_outbox_sweep() {
+    local root="$1" r="$2" start="${3:-}" d id
+    for d in "$root/outbox/$r"/*/; do
+        d="${d%/}"; id="${d##*/}"
+        [[ -d "$d" && ! -L "$d" && "$id" =~ $MESH_ID_RE ]] || continue
+        if [[ -f "$root/verdicts-review/$id.json" && ! -L "$root/verdicts-review/$id.json" ]] \
+           || { [[ -n "$start" ]] && [[ ! -e "$d/ready" && ! -L "$d/ready" ]]; }; then
+            rm -rf "${d:?}"
+        fi
+    done
+    return 0
 }
 
 # Take, ack, serve one id. Returns 1 only when the loop must stop (audit sink broken).
@@ -273,6 +310,7 @@ mesh_inbox_worker_run() {   # <assistant> <base> <root> <log dir> <run number>
         processed=$((processed + 1)); last=$(_mesh_now)
         _MIB_STOP=""
         _mib_handle "$a" "$base" "$root" "$log" "$id" "$budget" || { why="${_MIB_STOP:-audit-broken}"; break; }
+        _mib_outbox_sweep "$root" "$a"
     done
     _MIB_EXIT_WHY="${why:-error}"
     [[ -z "${_MESH_AUDIT_BROKEN:-}" ]] || _MIB_EXIT_WHY=audit-broken
@@ -303,6 +341,9 @@ mesh_inbox_worker_loop() {
     [[ "$a" =~ $MESH_PARTY_RE ]] || { _mib_err "mesh worker: invalid assistant: $a"; return 1; }
     _mesh_require_jq || return 1
     log="$root/log/$a"
+    # Plan 444 R4: the screen model of this reviewer's supplier, read ONCE, passed to the reader gate.
+    _MIB_SCREEN_MODEL="${NYIA_MESH_SCREEN_MODEL:-}"
+    _mib_outbox_sweep "$root" "$a" start
     while true; do
         _MESH_AUDIT_BROKEN=""
         mesh_audit_preflight "$log" || { _mib_worker_end "$root" "$a" audit-broken; return 1; }

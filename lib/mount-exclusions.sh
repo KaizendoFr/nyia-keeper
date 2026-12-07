@@ -6,7 +6,9 @@
 
 # Fallback print functions
 if ! declare -f print_verbose >/dev/null 2>&1; then
-    print_verbose() { [[ "${VERBOSE:-false}" == "true" ]] && echo "🔍 $*"; return 0; }
+    # Plan 453: the launchers load cli-parser.sh first (its print_verbose follows the log level). This fallback
+    # keeps its own text and stream; the level debug opens it as well as VERBOSE.
+    print_verbose() { [[ "${VERBOSE:-false}" == "true" || "${NYIA_LOG_LEVEL_EFFECTIVE-}" == "debug" ]] && echo "🔍 $*"; return 0; }
 fi
 
 # Source shared cache utilities
@@ -1111,7 +1113,7 @@ is_nyiakeeper_system_path() {
     if [[ "$project_path" == "$nyia_home" ]] || [[ "$(realpath "$project_path")" == "$(realpath "$nyia_home")" ]]; then
         # Check if file is in protected Nyia Keeper directories
         case "$file_path" in
-            claude/*|codex/*|opencode/*|data/*|config/*|bin/*|lib/*|docker/*)
+            claude/*|codex/*|opencode/*|opencodev2/*|data/*|config/*|bin/*|lib/*|docker/*)
                 return 0  # True - this is a system path
                 ;;
         esac
@@ -2035,6 +2037,10 @@ append_repo_volume_args() {
 
     # Add base mount for this repo (does NOT clear VOLUME_ARGS)
     VOLUME_ARGS+=("-v" "$repo_path:$container_subpath:${mount_mode}")
+    # Plan 450 R12: an ro folder shows no .git at all (its history has no cutoff).
+    if [[ "$mount_mode" == ro ]]; then
+        _nyia_ro_hide_git "$repo_path" "$container_subpath" || { VOLUME_ARGS=(); return 1; }
+    fi
     if [[ "${NYIA_WS_CONSOLIDATED:-}" == true ]]; then
         _nyia_member_mounts "$repo_path" "$container_subpath" || { VOLUME_ARGS=(); return 1; }
         return 0
@@ -2048,6 +2054,102 @@ append_repo_volume_args() {
     # Plan 373 step 10 (R4): last, exclusions on or off, like the root.
     _repo_gets_control_files "$mount_mode" || return 0
     apply_control_file_protections "$repo_path" "$container_subpath" repo
+}
+
+# === RO FOLDERS SHOW NO .git (Plan 450 R12, owner 2026-11-25) ===
+# WHY: an ro member used to carry its full .git: the whole history, old secrets included, with no cutoff.
+# The boundary is "no readable git METADATA": the empty read-only placeholder is the accepted form (git
+# sees no repository there), as for every hidden path. Accepted cost: no git log/blame/diff in ro folders.
+
+# _nyia_ro_hide_git <repo> <dest> — mask <dest>/.git by its type (a dir gets an empty ro dir, a file an
+# empty ro file), and the gitdir and commondir a .git FILE points to wherever they lie under a mounted path.
+# 1 = refuse the mount (a link, an odd type, or a target that cannot be masked).
+_nyia_ro_hide_git() {
+    local repo="$1" dest="$2"
+    [[ -e "$repo/.git" || -L "$repo/.git" ]] || return 0
+    if [[ -L "$repo/.git" ]]; then
+        _nyia_ro_refuse "$repo" ".git is a link"; return 1
+    elif [[ -d "$repo/.git" ]]; then
+        _volume_args_drop_destination "$dest/.git"
+        VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$dest/.git:ro")
+    elif [[ -f "$repo/.git" ]]; then
+        _volume_args_drop_destination "$dest/.git"
+        VOLUME_ARGS+=("-v" "$NYIA_STUB_FILE:$dest/.git:ro")
+        _nyia_ro_hide_gitdirs "$repo" || return 1
+    else
+        _nyia_ro_refuse "$repo" ".git is neither a directory nor a file"; return 1
+    fi
+}
+
+_nyia_ro_refuse() {
+    echo "Nyia Keeper: refusing to mount $(nyia_show_config_text "$1") read-only: $2, so its history cannot be hidden from the box. Mount it rw with a cutoff, or fix the folder." >&2
+}
+
+# _nyia_ro_gitdir_of <repo> — prints the physical gitdir a .git file names, then its commondir if any.
+# The file is read no-follow with a size cap. 1 = unreadable or not a gitdir pointer.
+_nyia_ro_gitdir_of() {
+    local body gd cd_
+    body="$(nyia_safe_read_control_under "$1" .git 4096 2>/dev/null)" || return 1
+    [[ "$body" == "gitdir: "* ]] || return 1
+    gd="${body#gitdir: }"; gd="${gd%%$'\n'*}"
+    [[ "$gd" == /* ]] || gd="$1/$gd"
+    gd="$(nyia_physical_path "$gd")" || return 1
+    printf '%s\n' "$gd"
+    if [[ -f "$gd/commondir" ]]; then
+        cd_="$(head -n 1 "$gd/commondir" 2>/dev/null)"
+        [[ "$cd_" == /* ]] || cd_="$gd/$cd_"
+        cd_="$(nyia_physical_path "$cd_")" || return 1
+        printf '%s\n' "$cd_"
+    fi
+}
+
+# _nyia_ro_hide_gitdirs <repo> — mask the gitdir and commondir at every container path that shows them.
+_nyia_ro_hide_gitdirs() {
+    local t out
+    local -a targets=()
+    # A variable, not `mapfile < <(...)`: the producer's failure (gitdir resolves, commondir does not) must
+    # not be lost, or the mount would go on with a half-masked repo (R12).
+    out="$(_nyia_ro_gitdir_of "$1")" || { _nyia_ro_refuse "$1" "its .git file does not name a readable gitdir and commondir"; return 1; }
+    mapfile -t targets <<< "$out"
+    [[ -n "$out" && ${#targets[@]} -gt 0 ]] || { _nyia_ro_refuse "$1" "its .git file does not name a readable gitdir"; return 1; }
+    for t in "${targets[@]}"; do
+        _nyia_ro_mask_target "$1" "$t" || return 1
+    done
+}
+
+# _nyia_ro_mounted — fills hosts[], cps[], modes[] (dynamic scope) with every mounted dir of this launch,
+# physical paths; the repo alone when no workspace build is running.
+_nyia_ro_mounted() {
+    local i d p
+    if [[ -n "${_NYIA_WS_MOUNT_DIRS+x}" ]]; then
+        for i in "${!_NYIA_WS_MOUNT_DIRS[@]}"; do
+            d="${_NYIA_WS_MOUNT_DIRS[i]}"; [[ -n "$d" ]] || continue
+            p="$(nyia_physical_path "$d")" || return 1
+            hosts+=("$p"); modes+=("${_NYIA_WS_MOUNT_MODES[i]:-rw}")
+            if [[ "$i" -eq 0 ]]; then cps+=("${_NYIA_WS_ROOT_CP:-/workspace}"); else cps+=("$(nyia_workspace_member_cpath "$d")"); fi
+        done
+    fi
+}
+
+# _nyia_ro_mask_target <repo> <phys path> — one ro dir mask per container path that shows <phys path>.
+# Refused when that path is, or lies in, the .git of an rw mounted dir: hiding it would hide that dir's own
+# history too (no exception, R4-MF5). A path under an ro dir's .git is already masked. Not under any mount
+# = not shown = nothing to do.
+_nyia_ro_mask_target() {
+    local repo="$1" t="$2" i rel alias
+    local -a hosts=() cps=() modes=()
+    _nyia_ro_mounted || { _nyia_ro_refuse "$repo" "a mounted path cannot be resolved"; return 1; }
+    for i in "${!hosts[@]}"; do
+        [[ "$t" == "${hosts[i]}/"* ]] || continue
+        rel="${t#"${hosts[i]}"/}"
+        if [[ "$rel" == .git || "$rel" == .git/* ]]; then
+            [[ "${modes[i]}" == ro ]] && continue
+            _nyia_ro_refuse "$repo" "its gitdir ($(nyia_show_config_text "$t")) is inside the .git of a mounted rw folder"; return 1
+        fi
+        alias="${cps[i]}/$rel"
+        _volume_args_drop_destination "$alias"
+        VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$alias:ro")
+    done
 }
 
 # _repo_gets_control_files <mode> — 0 for an rw repo: it gets the root's protections
@@ -2284,22 +2386,39 @@ _nyia_stub_covers() {
 # _nyia_member_mounts <repo> <cpath> — what follows the base mount of a consolidated member: exclusions
 # from the root's copy, the creds floor, the hiding, and the stub over the root's copy. Reads the root
 # and its container path from build_workspace_volume_args (dynamic scope).
+# Plan 452: an `rw+local` member also gets its own exclusions (R4: the 388 gate's snapshot appended to the
+# root's copy, so it can only hide more), the pre-created .nyiakeeper (R6) and its seal (lib/workspace.sh).
 _nyia_member_mounts() {
-    local id conf rc=0 REPLY
+    local id conf rc=0 REPLY local_member=false
     nyia_member_id "$1" || return 1
     id="$REPLY"
+    if declare -f nyia_ws_member_is_local >/dev/null 2>&1 && nyia_ws_member_is_local "$1"; then local_member=true; fi
     conf="$(_nyia_member_conf_snapshot "$_NYIA_WS_ROOT" "$id")" || { echo "Nyia Keeper: refusing to launch: $_NYIA_WS_ROOT/.nyiakeeper/projects/$id/exclusions.conf is a link or cannot be read safely" >&2; return 1; }
     if _nyia_member_conf_has_override "$conf"; then
         echo "Nyia Keeper: refusing to launch: $_NYIA_WS_ROOT/.nyiakeeper/projects/$id/exclusions.conf has a '!' line, which a workspace member cannot use yet" >&2
         rc=1
     else
-        local _NYIA_EXCL_CONF_BASE="$1" _NYIA_EXCL_CONF_FILE="$conf"
-        _repo_exclusion_mounts "$1" "$2" || rc=1
+        if [[ "$local_member" == true ]]; then
+            if nyia_ws_rwl_own_conf "$1" "$id"; then
+                if [[ -n "$REPLY" ]]; then
+                    nyia_ws_append_private "$conf" "$REPLY" || rc=1
+                    rm -f -- "$REPLY"
+                fi
+            else
+                rc=1
+            fi
+        fi
+        if (( rc == 0 )); then
+            local _NYIA_EXCL_CONF_BASE="$1" _NYIA_EXCL_CONF_FILE="$conf"
+            _repo_exclusion_mounts "$1" "$2" || rc=1
+        fi
     fi
     rm -f -- "$conf"
     (( rc == 0 )) || return 1
     apply_builtin_file_exclusions "$1" "$2" || return 1
+    if [[ "$local_member" == true ]]; then nyia_ws_rwl_precreate "$1" || return 1; fi
     _nyia_member_hide "$1" "$2" || return 1
+    if [[ "$local_member" == true ]]; then nyia_ws_rwl_seal "$1" "$2" || return 1; fi
     VOLUME_ARGS+=("-v" "$NYIA_CONTROL_STUB_FILE:$_NYIA_WS_ROOT_CP/.nyiakeeper/projects/$id/exclusions.conf:ro")
 }
 

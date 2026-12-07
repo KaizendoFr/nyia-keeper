@@ -50,6 +50,63 @@ Authenticate once per assistant — `nyia-<assistant> --login` (OAuth/device) or
 [Network egress](NETWORK_EGRESS.md) enforcement is native-Linux only for now; on Docker
 Desktop / WSL2 it refuses with a clear message. Set `network_egress_policy=off` there.
 
+## restrict-local stops with "cannot resolve allowlist host 'sidecar'"
+
+Under `network_egress_policy=restrict-local` the firewall refuses to start when an allowlist line names a host
+that this machine cannot resolve. Before Plan 442 the installer copied an example with one active line,
+`tcp sidecar 2222`, to your global allowlist. A fresh install no longer does: that line is now a comment.
+
+An existing install keeps its file. Look for the line in the three allowlist files (all are merged):
+
+- `~/.config/nyiakeeper/config/network-allow.conf` (global; the installer wrote this one)
+- `.nyiakeeper/network-allow.conf` (project)
+- `.nyiakeeper/private/network-allow.conf` (project, private)
+
+Put a `#` in front of `tcp sidecar 2222`, or delete the line, unless you run a test sidecar that this machine
+resolves under that name.
+
+## Codex runs no command in safe mode ("bwrap: ...")
+
+On Ubuntu 24.04 and later the host sets `kernel.apparmor_restrict_unprivileged_userns=1`, and Codex's own
+sandbox (bubblewrap) cannot start in the container. Nyia prints a red line at start and at close. The command
+output shows one of:
+
+| Message | Cause | Fix |
+|---|---|---|
+| `bwrap: Failed to make / slave: Permission denied` | Docker's default AppArmor profile (no user namespace mounts) | load Nyia's profile once: `sudo apparmor_parser -r ~/.local/docker/codex/apparmor/nyia-codex-userns`, then relaunch (`codex_sandbox=auto` uses it) |
+| `bwrap: No permissions to create new namespace` | Docker's default seccomp filter (a custom launch without Nyia's seccomp relaxation) | launch through `nyia-codex`, which relaxes seccomp for Codex's sandbox |
+| `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` | AppArmor `unconfined`: the host's `unprivileged_userns` profile drops the capabilities | same as the first row: Nyia's profile |
+
+Or run `--command-mode full` (no Codex sandbox, no prompts; the Nyia container stays around the session).
+`codex_sandbox=apparmor` with the profile not loaded stops the launch and prints the `sudo` line. A codex
+`--reviewer` on such a host says "text-only" when it attaches; a review whose command was blocked arrives with a
+warning (`reviewer-command-blocked`).
+
+## "Codex prerequisite: FAIL" before the launch
+
+Since Plan 442 the requirements check says it before any container starts. It runs when codex is in the launch
+(the main assistant, or a `--reviewer`) and codex needs its sandbox. `nyia-<assistant> --check-requirements`, with
+the same `--reviewer`, `--command-mode` and `--codex-sandbox` flags as your launch, shows the same result.
+
+- `Codex prerequisite: FAIL. This host blocks the sandbox that Codex needs`: a `--reviewer` launch with codex in it,
+  on a host that restricts user namespaces, without Nyia's profile. A codex screen would be refused later. Load the
+  profile with the line it prints, then launch again; if you set `codex_sandbox=bwrap`, change it as the text says.
+- `Codex prerequisite: FAIL. codex_sandbox=apparmor ..., but the AppArmor profile nyia-codex-userns is not loaded`:
+  load it with the line it prints.
+- `Codex prerequisite: warning ...`: the launch goes on. A plain codex session will run no command on this host,
+  or Nyia cannot read the host setting or the list of loaded profiles (the text says how to check by hand).
+
+`--codex-sandbox` applies to every codex container of the launch: the session, a codex reviewer, and the codex
+screens. `--skip-checks` skips the check; the later guards stay.
+
+## I need more (or less) launcher output
+
+Use `-v` (or `NYIA_DEBUG=true`) for one run, or set `log_level` for good: `nyia config project log_level=debug`
+(`critical` is the quiet default, `warning` adds fallbacks). `nyia config list` shows the level and where it
+comes from. Errors and security notices always print.
+
+Debug output can show configuration values: do not paste it publicly.
+
 ## Still stuck?
 
 Open an issue on the [GitHub repository](https://github.com/KaizendoFr/nyia-keeper).

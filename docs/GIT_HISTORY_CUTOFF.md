@@ -23,7 +23,7 @@ nyia-claude
 # After the session, review what the assistant committed:
 nyia git-history status
 nyia git-history reconcile            # read-only review (diff vs your real branch)
-nyia git-history reconcile --apply    # import into refs/nyia-shallow/<branch>
+nyia git-history reconcile --apply    # import into refs/nyia-shallow/<branch> (or refs/nyia-shallow-next/...)
 ```
 
 ## How it works
@@ -34,8 +34,8 @@ nyia git-history reconcile --apply    # import into refs/nyia-shallow/<branch>
    back to the full object store, re-exposing every object. The origin remote is then
    stripped so `git fetch --unshallow`/`--deepen` cannot recover pre-cutoff objects.
 2. **Verify (fail-closed)** — the build is rejected unless it is genuinely isolated:
-   no alternates, `.git/shallow` present, no remotes. On any failure the shallow is
-   removed and **the launch is refused** — nyia never falls back to the full `.git`.
+   no alternates, `.git/shallow` present, no remotes. On any failure the half-built copy
+   is removed and **the launch is refused** — nyia never falls back to the full `.git`.
 3. **Mount** — the shallow `.git` is layered over the container's project `.git`
    (`-v <shallow>/.git:<project>/.git:rw`). The working tree stays the real project;
    only history is truncated.
@@ -44,7 +44,11 @@ nyia git-history reconcile --apply    # import into refs/nyia-shallow/<branch>
 
 The shallow lives on disk in Nyia's host-private run dir, outside the project
 (`~/.config/nyiakeeper/run/git-shallow-<id>/` by default; `nyia git-history status` prints
-the path). It is persisted, so a crash mid-session loses nothing. It used to be
+the path). It is persisted, so a crash mid-session loses nothing. **Nyia never deletes a
+shallow.** When a launch builds a new one, the old one is renamed to a sibling
+(`git-shallow-<id>.moved-<time>-<random>`) and kept: a container that still runs on it
+keeps writing there, and `status` and `reconcile` list and import those commits too. Only you remove a
+moved folder (`rm -rf`), when no session uses it and you no longer need it. It used to be
 `.nyiakeeper/git-shallow/`, but a running session can rename that directory and put a link
 in its place, and Docker follows a linked mount source, so the next launch would have
 mounted a host folder of the session's choosing. Reconcile pending commits before you
@@ -72,11 +76,32 @@ but importing them is always an **explicit, reviewed action — never automatic*
 
 | Command | What it does |
 | --- | --- |
-| `nyia git-history status` | Show the cutoff, the shallow, and any pending commits. |
+| `nyia git-history status` | Show the cutoff, every shallow (the current one and those moved aside), the pending commits and the imports that are not yet merged into the real branch. It also prints how many set-aside folders there are and how much disk they use, and, for each one with nothing pending, the exact `rm -rf -- <path>` line you may run yourself (Nyia never runs it). In a workspace it prints `pending=`, `unknown=` and `imported-not-merged=` per repo. |
 | `nyia git-history reconcile` | **Review (default, read-only):** list pending commits + `git diff` vs your real tip. No writes. |
-| `nyia git-history reconcile --apply` | Import pending commits into `refs/nyia-shallow/<branch>` (namespaced, non-forced). Your real branches are untouched; integrate with `git merge`/`rebase`/`cherry-pick`. |
-| `nyia git-history reconcile --discard` | Drop the protected session. The real repository is never modified. |
-| `nyia git-history rebuild` | Rebuild the shallow — **only when nothing is pending** (a rebuild over pending commits would destroy un-reconciled work). |
+| `nyia git-history reconcile --apply` | Import pending commits into `refs/nyia-shallow/<branch>` (namespaced, non-forced, one atomic ref write). Your real branches, working tree and stash are untouched; it prints a command you run yourself (see below). |
+| `nyia git-history reconcile --discard` | Set the protected sessions aside under a name the scans skip (`.discarded-...`). **Nothing is deleted**: you remove the folder yourself. The real repository is never modified. |
+| `nyia git-history rebuild` | Rebuild the shallow — **only when nothing is pending and the pending check could run**. The old shallow is moved aside, not deleted. |
+
+`--apply` prints one command, pinned to the commit it imported. It rechecks when you run it:
+nothing staged, you are on the same branch, HEAD is an ancestor of the import; only then it runs
+`git reset --mixed <commit>`. If a check fails it runs nothing and says: commit or stash your work,
+then run this command again. Known limit: a second git process that stages between the recheck and the
+reset is not protected.
+
+**A second `--apply`** (after a later session): when the import already in
+`refs/nyia-shallow/<branch>` is merged into your branch, the new import replaces it. Otherwise the new
+import goes to `refs/nyia-shallow-next/<branch>/<n>` and the old ref stays as it is. `status` lists every
+import not yet merged ("imported, not merged"), not "Pending: none". A branch name that clashes with an
+existing ref (`topic` and `topic/x`) makes `--apply` stop and name both refs; both imports stay.
+
+The commands read the shallow on a private copy that holds only regular files and directories and
+no pointer out of it (alternates, commondir). A shallow with a link, a FIFO or such a pointer is shown as
+"pending unknown" and is left as it is; the check has a time limit. Text of the assistant's commits (subjects,
+diffs) is printed with terminal control characters removed.
+
+A shallow that holds a replace ref (`refs/replace`) or `info/grafts` is refused the same way: git could show
+one commit's content under another's name. To get such commits back, look at the folder yourself (set aside by
+Nyia, never deleted) with your own git, or ask the assistant to re-commit them without replace refs.
 
 After each session, if pending commits exist, nyia prints a summary + the reconcile
 command. It does **not** modify your real repo.
@@ -84,9 +109,15 @@ command. It does **not** modify your real repo.
 ### Crash recovery (non-blocking)
 
 If nyia or the assistant died mid-session, the shallow `.git` is intact on disk. On the
-next launch nyia detects pending commits, **warns**, **reuses the existing shallow**
-(new commits stack on top — it does *not* rebuild over your work), and continues.
-The only thing ever blocked is a destructive `rebuild`, never the launch itself.
+next launch nyia detects pending commits, **says so in one line**, and, when the cutoff is the same,
+**reuses the existing shallow** (new commits stack on top). The box then does not see commits you made on
+the host since. When the cutoff changed (or the shallow cannot be verified), the shallow is moved aside, a new
+one is built, and the line names `nyia git-history reconcile`. Either way nothing is deleted.
+A `rebuild` over pending commits is refused, never the launch itself.
+
+If you remove a project's cutoff, or move its date earlier, the next launch **asks you first**: a session can
+write the project config, so a weaker cutoff needs your approval. It also asks for every change it cannot compare (date to tag, tag to date, tag to tag, a moved tag, an invalid value). It compares with the cutoff your host
+saw at its last launch (kept outside the project).
 
 ### Non-fast-forward (real tip advanced on the host)
 
@@ -109,12 +140,20 @@ own un-rotated-secret risk, and its own `git_history_cutoff` config.
 - **Which repos** are considered: the workspace **root** (only if it is itself a git
   repo — it is not listed in `workspace.conf`) plus the **git member repos** from
   `workspace.conf`. Non-git RO members have no `.git` and are skipped.
+- **`ro` folders show no `.git` at all** (every container path where the box sees the folder,
+  also under the root mount). They would otherwise carry their whole history with no cutoff. So there is no
+  `git log`, `git blame` or `git diff` in an `ro` folder. A `.git` file (worktree, submodule) is hidden too,
+  and the gitdir it points to when that lies under a mounted path; a folder whose git directory cannot be hidden
+  is refused with the reason.
+- **A member inside the root folder with a cutoff is refused**: the root mount would show its real
+  `.git`. The message says to move the member out of the root (or remove its cutoff).
 - **Per-repo opt-in**: set `git_history_cutoff` inside (or targeting) each repo. Repos
   without a cutoff mount their full `.git` as usual. Heterogeneous workspaces (some
   protected, some not) are the normal case.
-- **Read-protection vs reconcile**: the shallow mount (read-protection) applies to any
-  git repo with a cutoff, including RO git members. **Reconcile** only applies to **RW**
-  repos — RO repos take no AI commits, so there is nothing to reconcile.
+- **Read-protection vs reconcile**: the shallow mount (read-protection) applies to each
+  **RW** git repo with a cutoff (an `ro` member has no `.git` in the box, so it has no shallow).
+  **Reconcile** only applies to **RW** repos — RO repos take no AI commits. If one repo's apply
+  fails, the run exits non-zero and names the repo.
 - **Aggregated commands**:
   - `nyia git-history status` prints a per-repo table (cutoff, protected?, pending count).
   - `nyia git-history reconcile` iterates the RW repos (review by default); restrict with
@@ -131,5 +170,8 @@ own un-rotated-secret risk, and its own `git_history_cutoff` config.
 - **Fail-closed**: a cutoff that cannot be built/verified refuses the launch.
 - **No auto-merge / no auto-push**: reconcile is always explicit; imports are
   namespaced and non-forced; the real repo is only ever changed by *your* git commands.
-- **No data loss**: the shallow is persisted; rebuild refuses to run over pending work.
+- **No data loss**: Nyia never deletes a shallow (a replaced one is moved aside); a launch over pending
+  commits keeps them; rebuild refuses to run over pending work or when the check could not run.
+- **Known limits**: moved folders pile up until you remove them; a reused shallow does not show your newer
+  host commits to the box; an `ro` member masks only its own top-level `.git`, so repos nested deeper inside it keep their history visible; the pending check is bounded by a timeout, and "unknown" is never read as "nothing pending".
 - **Out of scope**: remote/network handling (covered by the egress policy feature).
