@@ -172,6 +172,17 @@ completing each phase. Compare results to the baseline captured in B3.
 Run tests after each phase boundary (C6) and at the end of execution. Compare
 against the baseline from B3.
 
+**Which tests, and when** (when the full suite takes more than a few minutes):
+- **During the work** (after a step, at a phase boundary, after a fix): run only the affected test
+  files: the ones you changed or added, and the ones that exercise the code you changed (search the
+  tests for the changed function and file names). Say in one line which files you ran.
+- **The full suite runs once**: at the end of execution, on the final commit, before the plan is
+  reported complete. The baseline (B3) is one full run too. A fix made after that final run needs the
+  affected files again, and one new full run only before a merge.
+- **Never two full suites at the same time** on one machine: they slow each other down several times
+  over. Before a full run, check that no other one is running (yours, a subagent's, another session's)
+  and wait for it; tell each subagent you launch whether it may run the full suite.
+
 If a previously-passing test now fails:
 
 1. **STOP immediately** — do not execute further steps.

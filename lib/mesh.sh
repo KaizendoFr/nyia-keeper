@@ -105,6 +105,20 @@ else
     printf 'ERROR: mesh: mesh-provenance.sh not found — provenance unavailable\n' >&2
     return 1
 fi
+# Plan 438: the ONE machine-log helper (nyia_event: format, safe append, lock, rotation). REQUIRED, like
+# provenance: the audit log is written through it, so a missing file is a load failure. Same three
+# shipping points (preprocess copy, docker/shared sync, base Dockerfile COPY + chmod); the wiring test
+# in test_dist_parity.bats enforces them.
+if [[ -f "$_mesh_part_dir/nyia-event.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$_mesh_part_dir/nyia-event.sh"
+elif [[ -f /usr/local/share/nyia/nyia-event.sh ]]; then
+    # shellcheck disable=SC1091
+    source /usr/local/share/nyia/nyia-event.sh
+else
+    printf 'ERROR: mesh: nyia-event.sh not found - the audit log cannot be written, refusing to load\n' >&2
+    return 1
+fi
 # The content sentinel (Plan 313d Slice A) — mesh_sentinel_screen(), the worker's screening GATE.
 # REQUIRED, like provenance: a worker with no gate must not exist, so a missing file is a load
 # failure, not a quietly-absent feature. Same three shipping points; test_dist_parity.bats enforces.
@@ -175,12 +189,12 @@ readonly MESH_CEIL_BUDGET_USD=5
 
 # 313g specs/R10.md cl.3 — the audit-sink bound. A full filesystem makes every tmp+rename atomic write
 # fail, and decisions.log is append-only on a mount a peer can write, so it is rotated (see
-# mesh_rotate_log). The per-collection bounds that sat here (tasks/ cardinality, screened/ reaping and
+# nyia_event_rotate). The per-collection bounds that sat here (tasks/ cardinality, screened/ reaping and
 # aggregate bytes, the 1MB payload cap) went with the tasks/ + screened/ spool in Plan 369a: a
 # reviewer now reads a size-capped, read-only inbox entry (MIB_ENTRY_MAX_BYTES / MIB_PLAN_MAX_BYTES in
 # lib/mesh-inbox.sh) and decodes it into its OWN private stage dir.
-readonly MESH_LOG_MAX_BYTES=5242880          # rotate decisions.log past 5MB
-readonly MESH_LOG_KEEP=2                     # generations retained after rotation
+readonly MESH_LOG_MAX_BYTES="$NYIA_EVENT_MAX_BYTES"   # rotate decisions.log past 5MB (the cap lives in nyia-event.sh)
+readonly MESH_LOG_KEEP="$NYIA_EVENT_KEEP"             # generations retained after rotation (nyia-event.sh)
 
 # The reviewer CLI's raw output (a JSON object, or codex's JSONL event stream). It is copied ONCE to a
 # private file before it is hashed, parsed and signed; this bounds that copy. Generous on purpose: an
@@ -325,69 +339,32 @@ mesh_validate_envelope() {
 # at the proven file.
 # Left open, on purpose and stated: opening for append creates a missing file, so a swap to a
 # DANGLING symlink in that window can make the host create an EMPTY file. No byte is written to it.
-# rc: 0 appended, 1 cannot open, 2 the opened file is not the regular file at that name, 3 write failed.
-_mesh_append_regular_file() {
-    local file="$1" rc=0
-    {
-        if [[ -L "$file" || ! -f "/dev/fd/9" || ! "$file" -ef "/dev/fd/9" ]]; then
-            rc=2
-        else
-            cat >&9 || rc=3
-        fi
-    } 9>> "$file" || rc=1
-    return "$rc"
-}
+# rc: 0 appended, 1 cannot open or write failed, 4 not the regular file at that name (a link, a directory, or a swap).
+_mesh_append_regular_file() { nyia_append_regular_file "$@"; }
 
+# mesh_log_decision <mesh_dir> <task_id|-> <severity> <event_name> <body>  (Plan 438, R7)
+# Writes ONE line of the machine-log format through nyia_event (component=mesh, task_id when not "-").
+# Keeps today's fail-closed behaviour: jq required, a symlinked decisions.log is refused with its own
+# message, and every failure is reported in the mesh's voice (_mesh_audit stops the worker on it).
+# Exactly 5 arguments: a stale 3-argument call is rc 2 and _mesh_audit fails closed, so a missed
+# call site shows up in the tests.
 mesh_log_decision() {
-    local mesh_dir="$1" task_id="$2" event="$3" ts line
+    local mesh_dir task_id sev name body rc=0
+    (( $# == 5 )) || { _mesh_err "mesh audit: mesh_log_decision needs 5 arguments (dir, task id, severity, event name, body)"; return 2; }
+    mesh_dir="$1"; task_id="$2"; sev="$3"; name="$4"; body="$5"
     _mesh_require_jq || return 1
-    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     # The sink must be a REGULAR FILE. Unchecked, a symlink planted at decisions.log turned every
-    # audit append into a write THROUGH it — a primitive into any path this UID can reach, with the
-    # `id` field attacker-influenced. Worse, it RELOCATES the run's audit trail.
+    # audit append into a write THROUGH it. Worse, it RELOCATES the run's audit trail.
     [[ ! -L "$mesh_dir/decisions.log" ]] \
         || { _mesh_err "mesh audit: decisions.log is a symlink - refusing to write the audit trail through it"; return 1; }
-    mkdir -p "$mesh_dir" || { _mesh_err "mesh audit: cannot create $mesh_dir - event NOT recorded: $event"; return 1; }
-    # NB the redirection is inside the braces: bash reports a failed redirection ITSELF, before the
-    # command runs, so suppressing only jq's stderr still leaks a bare "Permission denied".
-    # The line is built first and appended by the no-follow helper: the `-L` test above gives the
-    # clear message for a link that is simply there, the helper closes the window after it (F4).
-    line=$(jq -cn --arg ts "$ts" --arg id "$task_id" --arg ev "$event" '{ts:$ts,id:$id,event:$ev}' 2>/dev/null) \
-        || { _mesh_err "mesh audit: could not build the audit line - event NOT recorded: $event"; return 1; }
-    if ! { printf '%s\n' "$line" | _mesh_append_regular_file "$mesh_dir/decisions.log"; } 2>/dev/null; then
-        _mesh_err "mesh audit: decisions.log is not appendable - event NOT recorded: $event"
-        return 1
+    mkdir -p "$mesh_dir" || { _mesh_err "mesh audit: cannot create $mesh_dir - event NOT recorded: $name"; return 1; }
+    if [[ "$task_id" == "-" ]]; then
+        nyia_event "$mesh_dir/decisions.log" "$sev" "$name" "$body" component=mesh 2>/dev/null || rc=$?
+    else
+        nyia_event "$mesh_dir/decisions.log" "$sev" "$name" "$body" component=mesh "task_id=$task_id" 2>/dev/null || rc=$?
     fi
-}
-
-# Rotate the audit log once it passes MESH_LOG_MAX_BYTES (R10 cl.3).
-#
-# ⚠️ THE TRADE-OFF, because rotation is not purely a win. decisions.log is append-only on the shared
-# mount, so without rotation a peer can fill it until the sink breaks — and since the worker now
-# REFUSES to run on a broken sink, that is a clean denial of service. With rotation, a flood instead
-# EVICTS OLD ENTRIES: an attacker can push evidence out of retention. Neither option keeps unbounded
-# history on an untrusted mount, so the choice is which failure to take.
-#
-# Rotation is chosen, and the eviction is made VISIBLE rather than silent: the first line written to
-# the fresh log records that a rotation happened and how many generations survive. A gap in the audit
-# trail then reads as "rotated here", not as "nothing happened here" — which is the property that
-# matters when someone is reading the log to find out what went wrong.
-mesh_rotate_log() {
-    local mesh_dir="$1" log="$1/decisions.log" sz i
-    [[ -f "$log" ]] || return 0
-    sz=$(stat -c %s "$log" 2>/dev/null || stat -f %z "$log" 2>/dev/null || echo 0)
-    [[ "$sz" =~ ^[0-9]+$ ]] || return 0
-    (( sz > MESH_LOG_MAX_BYTES )) || return 0
-    # Drop the oldest generation, shift the rest down.
-    rm -f "${log}.${MESH_LOG_KEEP}" 2>/dev/null || true
-    for (( i=MESH_LOG_KEEP-1; i>=1; i-- )); do
-        [[ -f "${log}.${i}" ]] && mv -f "${log}.${i}" "${log}.$((i+1))" 2>/dev/null
-    done
-    mv -f "$log" "${log}.1" 2>/dev/null || { _mesh_err "mesh audit: rotation failed - log left in place"; return 1; }
-    # Announce the gap in the NEW log, so an eviction is never silent.
-    if ! { printf '{"ts":"%s","id":"-","event":"audit-log ROTATED at %s bytes; %s generation(s) retained — older entries are GONE"}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$sz" "$MESH_LOG_KEEP" >> "$log"; } 2>/dev/null; then
-        _mesh_err "mesh audit: rotated but could not write the rotation marker"
+    if (( rc != 0 )); then
+        _mesh_err "mesh audit: decisions.log is not appendable - event NOT recorded: $name"
         return 1
     fi
 }
@@ -395,15 +372,14 @@ mesh_rotate_log() {
 # Refuse to begin work that cannot be audited (R10 cl.3). Called once, before the worker serves
 # anything: a mid-run failure is reported by mesh_log_decision, but starting a run with a broken
 # audit sink is a configuration the human should fix first, not discover afterwards from a gap.
+# Rotation is NOT done here (Plan 438, R16): only nyia_event rotates, under its lock, before an append.
 mesh_audit_preflight() {
     local mesh_dir="$1"
     mkdir -p "$mesh_dir" || { _mesh_err "mesh audit preflight: cannot create $mesh_dir"; return 1; }
     # The preflight exists to PROVE auditability before any task is claimed. Without this it happily
-    # certified a symlinked sink — i.e. certified that the audit trail was somewhere else.
+    # certified a symlinked sink - i.e. certified that the audit trail was somewhere else.
     [[ ! -L "$mesh_dir/decisions.log" ]] \
         || { _mesh_err "mesh audit preflight: decisions.log is a symlink - refusing to serve unauditable work"; return 1; }
-    # Rotate here rather than on every append: one stat per worker start, not per event.
-    mesh_rotate_log "$mesh_dir" || true
     if ! { : >> "$mesh_dir/decisions.log"; } 2>/dev/null; then
         _mesh_err "mesh audit preflight: $mesh_dir/decisions.log is not appendable - refusing to serve unauditable work"
         return 1
@@ -1140,7 +1116,7 @@ _mesh_sleep() { sleep "$1"; }
 # Availability cost, accepted deliberately: a peer that can write the mount can stop the worker by
 # breaking the sink. It can already delete the log or fill the disk, and docs/MESH.md states plainly
 # that availability is not defended against such a peer while integrity and attribution are.
-_mesh_audit() {   # <mesh_dir> <task_id> <event>
+_mesh_audit() {   # <mesh_dir> <task_id> <severity> <event_name> <body>
     mesh_log_decision "$@" && return 0
     _MESH_AUDIT_BROKEN=1
     _mesh_err "mesh worker: the audit sink FAILED mid-run - stopping rather than working untraced (R10 cl.3)"

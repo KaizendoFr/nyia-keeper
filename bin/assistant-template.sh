@@ -215,6 +215,13 @@ main() {
 
     # === END INFO-ONLY EXITS ===
 
+    # Plan 459/463: --web (T3 Code) is for the claude and opencodev2 launches only in this version; refused
+    # before any side effect (the table is lib/web-launch.sh nyia_web_cli_ok).
+    if [[ "${WEB_MODE:-false}" == "true" ]] && ! nyia_web_cli_ok "$ASSISTANT_CLI"; then
+        print_error "--web is available for nyia-claude and nyia-opencodev2 only in this version"
+        exit 1
+    fi
+
     # Workspace mode detection (multi-repository support)
     WORKSPACE_MODE=false
     WORKSPACE_REPOS=()
@@ -395,6 +402,10 @@ main() {
         exit $?
     fi
     
+    # Plan 438 R15: jq and flock, once at start, before any code that can write a log line, and NOT behind
+    # --skip-checks (the logs would skip themselves). Nothing has touched docker yet.
+    check_machine_log_prerequisites || exit 1
+
     # Plan 436: the role of this session, resolved once and before anything touches Docker. A bad --role
     # stops here (exit 1, with the role names this project can use); an unapproved project role file is
     # asked about now. The verified copy is kept until the prompt is composed (run_assistant).

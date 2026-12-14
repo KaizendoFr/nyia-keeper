@@ -467,19 +467,6 @@ ensure_directory() {
     return 0
 }
 
-# Logging helpers
-log_command() {
-    local provider="$1"
-    local command="$2"
-    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-    
-    # Log to provider-specific log file if logging is enabled
-    if [[ "${NYIA_LOGGING:-false}" == "true" ]]; then
-        local log_file="/tmp/nyia-$provider.log"
-        echo "[$timestamp] $command" >> "$log_file"
-    fi
-}
-
 # Configuration helpers
 load_provider_config() {
     local provider="$1"
@@ -529,7 +516,6 @@ init_shared_environment() {
     check_bash_version
     
     # Set default values
-    export NYIA_LOGGING="${NYIA_LOGGING:-false}"
     export NYIA_DEBUG="${NYIA_DEBUG:-false}"
 }
 
@@ -701,7 +687,7 @@ ensure_assistant_context() {
     local assistant_name="$3"
     local prompt_content="$4"
     
-    print_status "Ensuring complete $assistant_name context setup..."
+    if declare -f print_status_debug >/dev/null 2>&1; then print_status_debug "Ensuring complete $assistant_name context setup..."; fi   # Plan 460 R10
     
     # Create local context directory for ALL assistants (including Codex)
     if ! create_local_context_dir "$project_path" "$assistant_cli" "$assistant_name"; then

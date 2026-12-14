@@ -61,6 +61,12 @@ _RV_SENT_NAME=""; _RV_SENT_PID=""      # the plan sentinel: one watch-mode conta
 _RV_SENT_PROJECT=""                     # the project it serves, for the end-of-session verdict summary
 
 _rv_say()  { if declare -f print_status  >/dev/null 2>&1; then print_status  "$*"; else echo "==> $*"; fi; }
+# Plan 460 R11: progress shown only at the debug level (the slow steps keep _rv_say).
+_rv_say_debug() {
+    if declare -f print_status_debug >/dev/null 2>&1; then print_status_debug "$*"
+    elif declare -f nyia_log_debug >/dev/null 2>&1; then nyia_log_debug "==> $*"
+    elif [[ "${NYIA_LOG_LEVEL_EFFECTIVE:-}" == debug ]]; then echo "==> $*" >&2; fi
+}
 # ALWAYS stderr. Code review MF-3 (2026-10-08): print_warning writes to STDOUT, and reviewer_validate_set
 # is captured with $(…) — so a de-dup warning became fifteen bogus "reviewers" and the launch died on
 # `nyia-⚠️`. The unit test missed it because print_warning is undefined under bats.
@@ -131,7 +137,7 @@ _rv_lookup() {   # <cli> <pairs>
 # uses, and Plan 439's screen watcher), which an installed runtime does not carry and so cannot
 # vouch for. NOT compared: skills (the host seeds its own copy into the session, which outranks the
 # image's) and the assistant CLI itself.
-readonly REVIEWER_IDENTITY_LIBS="mesh.sh mesh-provenance.sh mesh-commands.sh mesh-plan-gate.sh mesh-sentinel.sh mesh-inbox.sh"
+readonly REVIEWER_IDENTITY_LIBS="mesh.sh mesh-provenance.sh mesh-commands.sh mesh-plan-gate.sh mesh-sentinel.sh mesh-inbox.sh nyia-event.sh"
 readonly REVIEWER_IDENTITY_IMAGE_ONLY="mesh-worker.sh mesh_mcp.py mesh-mcp-config.sh mesh-implement-hook.sh mesh-screen-watch.sh session-config.sh"
 readonly REVIEWER_IDENTITY_IMAGE_DIR="/usr/local/share/nyia"
 
@@ -190,7 +196,7 @@ reviewer_image_identity_check() {
         [[ "$got" == "$want" ]] || stale+=("$name")
     done <<< "$expected"
     if (( ${#stale[@]} == 0 )); then
-        _rv_say "Build identity: the $who image $image carries this host's mesh code"
+        _rv_say_debug "Build identity: the $who image $image carries this host's mesh code"
         return 0
     fi
     _rv_err "the $who image '$image' was not built from the code this nyia is running."
@@ -200,8 +206,11 @@ reviewer_image_identity_check() {
 }
 
 _rv_load_mesh_lib() {
-    declare -f _mesh_mkdir_confined >/dev/null 2>&1 && return 0
     local d="${BASH_SOURCE[0]%/*}"
+    # Plan 438 R10: nyia_host_event picks its sink with nyia_host_run_dir (exclusions-cache-utils.sh). A launch
+    # has it already (host-git.sh loads it); this covers a launcher sourced on its own. Missing = no events.
+    declare -f nyia_host_run_dir >/dev/null 2>&1 || { [[ -f "$d/exclusions-cache-utils.sh" ]] && source "$d/exclusions-cache-utils.sh"; } 2>/dev/null || true
+    declare -f _mesh_mkdir_confined >/dev/null 2>&1 && return 0
     # shellcheck disable=SC1090
     { [[ -f "$d/mesh.sh" ]] && source "$d/mesh.sh"; } \
         || { [[ -f "$HOME/.local/lib/nyiakeeper/mesh.sh" ]] && source "$HOME/.local/lib/nyiakeeper/mesh.sh"; } \
@@ -257,10 +266,10 @@ reviewer_resolve_screen_models() {   # <project> <main assistant> <reviewer...>
 # $5 max-minutes for peers ("" = the worker's default), $6 strict (true/false), $7.. reviewers.
 reviewer_launch_peers() {
     local principal="$1" project="$2" image="$3" wrapper_dir="$4" max_min="$5" strict="$6"; shift 6
-    local reviewers=("$@") rv i name img wrapper mesh_dir pid
+    local reviewers=("$@") rv i name img wrapper pid
     command -v docker >/dev/null 2>&1 || { _rv_err "reviewer launcher: docker not found"; return 1; }
     # Load mesh.sh in THIS shell: the provisioning below runs in a command substitution, so a lib it
-    # sources there is gone when it returns — and mesh_log_decision below would silently be skipped.
+    # sources there is gone when it returns — and nyia_host_event below would silently be skipped.
     _rv_load_mesh_lib || return 1
     # Plan 369a: the spool lives in the Nyia home, split by role; every container launched from here
     # (peers, then the session) mounts only its own part. Exported so the wrappers inherit it.
@@ -270,7 +279,6 @@ reviewer_launch_peers() {
     rm -f "$root/session.ended"      # a previous session's end must not make this one look stopped
     # The request records persist across sessions: the teardown summary lists only the newer ones.
     _rv_write_spool_marker "$root" session.started
-    mesh_dir="$root/log/session"
     _RV_RUNDIR=$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/nyia-mesh-run.XXXXXX") \
         || { _rv_err "reviewer launcher: cannot create the run dir"; return 1; }
     chmod 0700 "$_RV_RUNDIR"
@@ -334,9 +342,12 @@ reviewer_launch_peers() {
     done
     _rv_wait_ready
     local n_req=${#reviewers[@]} n_ok=${#_RV_STARTED[@]}
-    _rv_say "Reviewers requested=[${reviewers[*]}] started=[${_RV_STARTED[*]:-}]"
-    if declare -f mesh_log_decision >/dev/null 2>&1; then
-        mesh_log_decision "$mesh_dir" "-" "launcher: reviewers requested=[${reviewers[*]}] started=[${_RV_STARTED[*]:-}]" || true
+    _rv_say_debug "Reviewers requested=[${reviewers[*]}] started=[${_RV_STARTED[*]:-}]"
+    # Plan 438 R10: the launcher's own lines go to the host-only events log (never into a spool
+    # directory a container can write); a failure to record never changes the launch.
+    if declare -f nyia_host_event >/dev/null 2>&1; then
+        nyia_host_event "$project" INFO mesh.launcher.reviewers "launcher: reviewers requested=[${reviewers[*]}] started=[${_RV_STARTED[*]:-}]" \
+            component=mesh "project=${project##*/}" || true
     fi
     for rv in "${_RV_FAILED[@]:-}"; do
         [[ -n "$rv" ]] || continue
@@ -358,16 +369,20 @@ reviewer_launch_peers() {
 # Plan 432 R9: never a silent non-working reviewer. On a host that blocks Codex's sandbox (strategy bwrap)
 # a codex reviewer still reviews (it gets the plan text on stdin and needs no command), but any command
 # it tries fails: say so when it attaches. The review itself is then marked reviewer-command-blocked.
+_rv_load_command_policy() {
+    declare -F nyia_codex_reviewer_commands_blocked >/dev/null 2>&1 && return 0
+    local _cp="$(dirname "${BASH_SOURCE[0]}")/command-policy.sh"
+    [[ -f "$_cp" ]] || _cp="$HOME/.local/lib/nyiakeeper/command-policy.sh"
+    # shellcheck disable=SC1090
+    [[ -f "$_cp" ]] && source "$_cp" 2>/dev/null
+    declare -F nyia_codex_reviewer_commands_blocked >/dev/null 2>&1
+}
+
 _rv_codex_attach_notice() {   # <project>
-    if ! declare -F nyia_codex_reviewer_commands_blocked >/dev/null 2>&1; then
-        local _cp="$(dirname "${BASH_SOURCE[0]}")/command-policy.sh"
-        [[ -f "$_cp" ]] || _cp="$HOME/.local/lib/nyiakeeper/command-policy.sh"
-        # shellcheck disable=SC1090
-        [[ -f "$_cp" ]] && source "$_cp" 2>/dev/null
-    fi
-    declare -F nyia_codex_reviewer_commands_blocked >/dev/null 2>&1 || return 0
+    _rv_load_command_policy || return 0
     nyia_codex_reviewer_commands_blocked "${1-}" || return 0
-    _rv_warn "codex reviewer: text-only on this host. It reviews the plan text it is sent and works without commands; a command it tries is blocked (the host blocks Codex's sandbox), and that review is marked reviewer-command-blocked. To let it run commands: $(nyia_codex_profile_load_cmd)"
+    _rv_warn "codex reviewer: text-only on this host. It reviews the plan text it is sent and works without commands; a command it tries is blocked (the host blocks Codex's sandbox), and that review is marked reviewer-command-blocked. To let it run commands, install Nyia's AppArmor profile once (needs root, run by you):"
+    nyia_codex_print_profile_fix    # Plan 460 R5: the commands themselves, not a pointer
 }
 
 _rv_on_signal() {   # <SIGNAME>
@@ -436,8 +451,8 @@ reviewer_launch_sentinel() {   # <project> <principal CLI> <reviewers that came 
         sleep "${REVIEWER_POLL_SECONDS:-1}"
     done
     if reviewer_spool_sentinel_ready "$root" "$since" "$MPG_POLICY_ID" "$MPG_MODEL_SHA256"; then
-        _rv_say "Plan sentinel ready (policy $MPG_POLICY_ID)"
-        declare -f mesh_log_decision >/dev/null 2>&1 && { mesh_log_decision "$root/log/session" "-" "launcher: plan sentinel attached" || true; }
+        _rv_say_debug "Plan sentinel ready (policy $MPG_POLICY_ID)"
+        declare -f nyia_host_event >/dev/null 2>&1 && { nyia_host_event "$project" INFO mesh.launcher.sentinel_attached "launcher: plan sentinel attached" component=mesh "project=${project##*/}" || true; }
         return 0
     fi
     _rv_err "the plan sentinel did not come up$( (( t == -1 )) && echo ' (its container exited)')"
@@ -558,16 +573,16 @@ reviewer_launch_screens() {
         img=$(_rv_lookup "$r" "${REVIEWER_IMAGE_OVERRIDES:-}")
         _RV_SCREEN_FLAVOR=$(_rv_lookup "$r" "${REVIEWER_FLAVOR_OVERRIDES:-}")
         [[ -n "$img" || -n "$_RV_SCREEN_FLAVOR" ]] || img=$(reviewer_peer_image "$principal" "$r" "$image")
-        _rv_say "Launching the plan screen of $r (judged by $r's supplier, no project mount)"
+        _rv_say_debug "Launching the plan screen of $r (judged by $r's supplier, no project mount)"
         _rv_start_screen "plan:$r" "$r" "$project" "$wrapper_dir" "$img" "$root" "${reviewers[*]}" "$principal" "$sid" \
             || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
     done
     _RV_SCREEN_FLAVOR=""          # the session's --image is followed; otherwise its CLI's default image
-    _rv_say "Launching the review screen (judged by $principal's supplier$([[ "$mode" == pass ]] && echo ': none, mode pass'), no project mount)"
+    _rv_say_debug "Launching the review screen (judged by $principal's supplier$([[ "$mode" == pass ]] && echo ': none, mode pass'), no project mount)"
     _rv_start_screen "$mode" "$principal" "$project" "$wrapper_dir" "$image" "$root" "${reviewers[*]}" "$principal" "$sid" \
         || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
     _rv_wait_screens "$root" "$since" "$principal" || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
-    declare -f mesh_log_decision >/dev/null 2>&1 && { mesh_log_decision "$root/log/session" "-" "launcher: screens attached (plan: ${reviewers[*]}, review: $mode)" || true; }
+    declare -f nyia_host_event >/dev/null 2>&1 && { nyia_host_event "$project" INFO mesh.launcher.screens_attached "launcher: screens attached (plan: ${reviewers[*]}, review: $mode)" component=mesh "project=${project##*/}" || true; }
     return 0
 }
 
@@ -588,7 +603,10 @@ _rv_wait_screens() {   # <root> <since> <principal>
             read -r st cause rest <<< "$(reviewer_spool_screen_state "$root" "$kind" "$rv")"
             if [[ "$st" == down ]]; then
                 _rv_err "the $kind screen${rv:+ of $rv} is down ($cause)"
-                [[ "$cause" == screen-unsafe ]] && _rv_err "  a codex screen starts only when codex's sandbox runs its commands with no network; on this host it does not. Load Nyia's AppArmor profile once (see the codex attach notice), then relaunch."
+                if [[ "$cause" == screen-unsafe ]]; then
+                    _rv_err "  a codex screen starts only when codex's sandbox runs its commands with no network; on this host it does not. Install Nyia's AppArmor profile once (needs root, run by you), then relaunch:"
+                    _rv_load_command_policy && nyia_codex_print_profile_fix   # Plan 460 R5: the commands here too
+                fi
                 docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>/dev/null | grep -v "^$SPOOL_WHY_MARK " | sed 's/^/    /' >&2 || true
                 return 1
             fi
@@ -601,7 +619,7 @@ _rv_wait_screens() {   # <root> <since> <principal>
             fi
             pending=1
         done
-        (( pending == 0 )) && { _rv_say "Screens ready (${#_RV_SCREENS[@]})"; return 0; }
+        (( pending == 0 )) && { _rv_say_debug "Screens ready (${#_RV_SCREENS[@]})"; return 0; }
         (( $(date +%s) < deadline )) || { _rv_err "screens: not ready after ${REVIEWER_SCREEN_READY_SECONDS}s"; return 1; }
         sleep "${REVIEWER_POLL_SECONDS:-1}"
     done
@@ -620,7 +638,7 @@ _rv_teardown_screens() {
             kept=1; _rv_err "screen container kept (its reasons are not stored yet; the next launch or nyia mesh why collects it): $name"
         fi
     done
-    _rv_say "Screens torn down (${#_RV_SCREENS[@]})"
+    _rv_say_debug "Screens torn down (${#_RV_SCREENS[@]})"
     [[ -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] && { reviewer_spool_summary "$NYIA_MESH_SPOOL_ROOT" >&2 || true; }
     _RV_SCREENS=(); _RV_SCREEN_ROLES=()
     return "$kept"
@@ -678,7 +696,7 @@ reviewer_teardown() {
         _rv_container_running "$_RV_SENT_NAME" && { docker stop -t 2 "$_RV_SENT_NAME" >/dev/null 2>&1 || true; }
         _rv_container_exists "$_RV_SENT_NAME" && { docker rm -f "$_RV_SENT_NAME" >/dev/null 2>&1 || true; }
         _rv_container_exists "$_RV_SENT_NAME" && { _rv_err "the plan sentinel container is still present after teardown: $_RV_SENT_NAME"; failed=1; present=1; }
-        _rv_say "Plan sentinel torn down"
+        _rv_say_debug "Plan sentinel torn down"
         # What the sentinel decided, from the records only it can write (Plan 369b).
         [[ -n "${NYIA_MESH_SPOOL_ROOT:-}" ]] && { reviewer_spool_summary "$NYIA_MESH_SPOOL_ROOT" >&2 || true; }
         # Plan 420: its model died during the session (the TUI owns the terminal until now).
@@ -715,7 +733,7 @@ reviewer_teardown() {
         for i in "${!_RV_NAMES[@]}"; do
             _rv_container_exists "${_RV_NAMES[$i]}" && { _rv_err "reviewer peer container still present after teardown: ${_RV_NAMES[$i]}"; failed=1; present=1; }
         done
-        _rv_say "Reviewer peers torn down (${#_RV_NAMES[@]})"
+        _rv_say_debug "Reviewer peers torn down (${#_RV_NAMES[@]})"
     fi
     (( present == 0 )) && _rv_mark_session_ended "${NYIA_MESH_SPOOL_ROOT:-}"
     # Keep the per-peer logs unless EVERY peer both came up and ended cleanly. An interrupted launch

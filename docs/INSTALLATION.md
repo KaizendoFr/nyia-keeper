@@ -7,6 +7,7 @@ Nyia Keeper needs **Docker** and **git**. Pick your platform below, then head to
 
 - **Docker** — Docker Engine (Linux) or Docker Desktop (macOS / Windows).
 - **git** — your projects must be git repositories (the assistant works on a branch).
+- **jq** and **flock** (util-linux) — the machine logs are written with them (`apt install jq util-linux`).
 - **bash** — Linux/macOS ship it; on Windows use WSL2.
 
 ## Linux

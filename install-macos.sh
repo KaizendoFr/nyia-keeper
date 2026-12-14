@@ -24,7 +24,7 @@ PUBLIC_REPO="KaizendoFr/nyia-keeper"
 TARBALL_NAME="nyiakeeper-runtime.tar.gz"
 MIN_MACOS_VERSION="13"
 # Replaced at build time by preprocess-runtime.sh (same pattern as install.sh)
-RELEASE_TAG="v0.1.0-beta.23"
+RELEASE_TAG="v0.1.0-beta.24"
 
 # --- Version / Channel resolution ---
 #
@@ -666,6 +666,10 @@ main() {
             wait_for_docker
             ;;
     esac
+
+    # jq and flock are prerequisites (Plan 438): the machine logs are written with them.
+    command -v jq >/dev/null 2>&1 || fail "jq is required: install it (e.g. brew install jq)"
+    command -v flock >/dev/null 2>&1 || fail "flock is required: install it (e.g. brew install flock)"
 
     echo ""
     echo "Checking for modern Bash..."

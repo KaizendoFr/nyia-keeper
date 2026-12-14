@@ -435,6 +435,22 @@ nyia_host_run_dir() {
     return 1
 }
 
+# nyia_host_sink_is_exposed <events dir> <dir>... — 0 when any <dir> equals, contains or lies inside the
+# host events dir (<host run dir>/events, Plan 438 R10). Resolved paths, links followed; an unresolvable
+# path counts as exposed (fail closed). One caller, owner decision D-20261214-101500-mf1b: nyia_host_event
+# writes nothing while a directory it was given is, contains or lies inside it. (The launch refusal is
+# nyia_host_sink_launch_guard in lib/mount-exclusions.sh, which compares the paths itself.)
+nyia_host_sink_is_exposed() {
+    local sink="$1" d
+    shift
+    for d in "$@"; do
+        [[ -n "$d" ]] || continue
+        _nyia_path_is_inside "$sink" "$d" && return 0
+        _nyia_path_is_inside "$d" "$sink" && return 0
+    done
+    return 1
+}
+
 # _exclusion_name_is_safe <rel_path> — 0 when the path can be cached and bind-mounted.
 # The cache is line- and comma-separated and ':' splits a docker -v spec, so a control
 # char (newline, CR, ...), ',' or ':' is unsafe (N10: a newline injected a cache line).

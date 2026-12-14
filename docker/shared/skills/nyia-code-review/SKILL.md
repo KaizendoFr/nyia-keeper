@@ -339,7 +339,8 @@ Under `/nyia-flow`, do NOT set any Status here: the flow writes its round file f
 ## H) Key Rules
 
 - **Read the actual code** — never review from memory or plan description alone
-- **Run tests if possible** — `bats tests/bats/test_*.bats` for this project
+- **Run tests if possible** — the test files the diff touches or exercises, not the whole suite: a
+  full run belongs once before a merge, and never while another full run is using the machine
 - **Compare against plan** — the plan is the spec, review against it
 - **One pass, not three** — don't re-review the same code multiple times in one session. Exception:
   under `/nyia-flow` each round (section I) reviews the NEW diff after that round's fixes
@@ -365,7 +366,9 @@ Under `/nyia-flow`, do NOT set any Status here: the flow writes its round file f
    judge a nitpick (style, an optional best practice) you may decline with a one-line reason: nitpicks
    never block. Declined items go to the next round's prompt with their reasons, so the reviewer can
    drop or keep them. Commit the fixes (one conventional commit per round, specific files, never push),
-   then the next round reviews the NEW diff (the H exception).
+   then the next round reviews the NEW diff (the H exception). A fix round runs the affected test
+   files only (the ones changed, and the ones that exercise the changed code); the full suite runs
+   once, on the commit of the round that passes, and never while another full run is in progress.
 5. **Convergence (owner rule, R2), per exchange:**
    - up to **3** rounds; PASS ends the exchange;
    - a **4th** round only when an open must-fix is `critical` (its fix changes security posture or

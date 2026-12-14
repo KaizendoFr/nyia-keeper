@@ -113,6 +113,7 @@ prefixed **`nyia-`** — type `/nyia-` to list them. Any other slash command is 
 | **nyia-share** | `/nyia-share` | Promote / demote plans between private and team-shared |
 | **nyia-whatsup** | `/nyia-whatsup` | Team news — read what changed since your last session, or publish an entry |
 | **nyia-overlay** | `/nyia-overlay` | Customize the assistant's Docker image with extra packages or tools |
+| **nyia-to-web** | `/nyia-to-web` | Continue the terminal work in the web UI of a `--web` launch (saves the state, opens a new chat with a handover) |
 
 Skills are invoked as slash commands within your assistant session.
 

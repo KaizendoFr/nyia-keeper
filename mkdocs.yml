@@ -64,6 +64,7 @@ nav:
       - Workspace Mode: WORKSPACE.md
       - Team Sharing: TEAM_SHARING.md
       - Add-ons (host scripts): ADDONS.md
+      - Web UI (nyia-claude --web): WEB_UI.md
       - Share a workspace with your team: SHARE_WORKSPACE.md
       - Output style and accessibility: OUTPUT_STYLE.md
       - Talk-to-me rules (copy them): TALK_TO_ME_RULES.md

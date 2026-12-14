@@ -910,8 +910,11 @@ _nyia_launch_try_reserve() {
 # _nyia_launch_reserved <dir> — this launch owns <dir>/<id>.status; say where it is.
 _nyia_launch_reserved() {
     NYIA_LAUNCH_STATUS_FILE="$1/$NYIA_LAUNCH_ID.status"
-    echo "Nyia launch id: $NYIA_LAUNCH_ID" >&2
-    echo "Nyia launch audit: $NYIA_LAUNCH_STATUS_FILE" >&2
+    # Plan 460 R10: details at debug; the no-audit warning below (with the id) stays at every level.
+    if declare -f nyia_log_debug >/dev/null 2>&1; then
+        nyia_log_debug "Nyia launch id: $NYIA_LAUNCH_ID"
+        nyia_log_debug "Nyia launch audit: $NYIA_LAUNCH_STATUS_FILE"
+    fi
 }
 
 # _nyia_launch_reserve_given <dir|""> — a caller-given id asked for an audit: no audit = no launch.

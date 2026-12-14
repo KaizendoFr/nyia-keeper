@@ -20,7 +20,6 @@ Complete reference for all CLI flags and their interactions.
 | `--list-agents` | Agent | - | - | List available agent personas |
 | `--rag` | RAG | Ollama | - | Enable codebase search |
 | `--rag-verbose` | RAG | `--rag` | - | Debug RAG indexing |
-| `--rag-model <name>` | RAG | `--rag` | - | Override embedding model |
 | `--login` | Auth | - | - | Authenticate assistant |
 | `--force` | Auth | `--login` | - | Bypass auth checks |
 | `--set-api-key` | Auth | - | - | Set API key (OpenCode) |
@@ -32,9 +31,14 @@ Complete reference for all CLI flags and their interactions.
 | `--shell` | System | - | - | Interactive bash shell |
 | `--mcp-auth` | Auth | - | - | OAuth an MCP server (OpenCode, Linux only) |
 | `--check-requirements` | System | - | - | Verify system requirements |
+| `--reviewer <cli>` | Review | - | - | Attach a second assistant (`codex` or `claude`) that reviews your plans and code — see [AUTOREVIEW.md](AUTOREVIEW.md) |
+| `--reviewer-image <ref>` | Review | `--reviewer` | - | Image for the preceding `--reviewer` |
+| `--reviewer-flavor <name>` | Review | `--reviewer` | - | Flavor for the preceding `--reviewer` |
+| `--reviewer-strict` | Review | `--reviewer` | - | Abort unless every `--reviewer` comes up |
 | `--disable-exclusions` | System | - | - | Disable mount exclusions |
 | `--codex-sandbox <s>` | Config | - | - | Codex's own sandbox in safe mode for this launch: `auto` (default), `bwrap` or `apparmor` (needs Nyia's AppArmor profile, loaded once with sudo) — see [CONFIGURATION.md](CONFIGURATION.md#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox) |
 | `--hide` | Config | - | - | Keep Nyia's ignore rules in `.git/info/exclude` for this launch (`hide_footprint=local`) |
+| `--web` | System | - | - | `nyia-claude` only: start T3 Code (a web UI, downloaded once from the vendor and checked against a pinned sha256) in the container beside the claude terminal session (T3 stops when claude exits). Needs a current image (session-config 7; rebuild or update), and `--command-mode full` and the default network mode; T3 listens on 127.0.0.1 only and prints a one-time pairing URL |
 | `--force-old-image` | System | - | - | UNSAFE, this launch only: start an image whose `org.nyia.session-config` label is below what this Nyia needs |
 | `--skip-checks` | System | - | - | Skip startup checks |
 | `--verbose, -v` | Output | - | - | Verbose output: same as log level `debug` (see `log_level` in [Configuration](CONFIGURATION.md#log-level-log_level)) |
@@ -145,11 +149,9 @@ Choose which Docker image to run.
 
 **Precedence**: `--image` > `--flavor` > default
 
-With `--reviewer`, the two screens run from the assistants' own images: the plan screen from the
-reviewer's image, the review screen from the session's image. `--reviewer` no longer starts or pulls
-the local plan sentinel (Shieldstral), so it needs no extra image and no extra RAM for a local model.
-Only `nyia mesh gate` uses that image: `ghcr.io/kaizendofr/nyiakeeper-sentinel:v<your version>`
-(~2.3 GB, amd64 with AVX2), or `NYIA_SENTINEL_IMAGE=<image>` (never pulled).
+With `--reviewer`, the two safety checks run from the assistants' own images: the plan check from the
+reviewer's image, the review check from the session's image. `--reviewer` needs no extra image and no
+extra RAM for a local model.
 
 **Available flavors**:
 - `python` - pytest, black, mypy, ruff, isort, ipython
@@ -191,7 +193,9 @@ Semantic code search using local embeddings. Requires Ollama.
 |------|-------------|
 | `--rag` | Enable RAG codebase search (the MCP server is given to the assistant for this session only: no `.mcp.json`, no project or global config file is written) |
 | `--rag-verbose` | Enable verbose debug logging for RAG indexing |
-| `--rag-model <name>` | Override embedding model (default: `nomic-embed-text`) |
+
+The embedding model is the config key `rag_model` (default: `nomic-embed-text`), for example
+`nyia config global rag_model=nomic-embed-text`.
 
 **Requirements**: Ollama must be installed and running locally.
 
@@ -480,7 +484,7 @@ Multiple accounts per assistant, and optional per-profile content. See
 | `nyia profile create <name> --persona [--from tech\|non-tech\|empty]` | Create an isolated persona with its own content, seeded once |
 | `nyia config global auth_profile=<name>` | Make a profile the default for every command (global scope only) |
 
-The model of the mesh screens of one supplier is the key `screen_model`, global scope only and per
+The model of the auto-review safety checks of one supplier is the key `screen_model`, global scope only and per
 assistant: `nyia config global codex screen_model=<model id>` (or `default`: the account's default
 model; empty: the built-in small model). `nyia config project ... screen_model=...` is refused. A model
 outside the measured lists is used and its verdicts are marked `calibrated=0`. See
@@ -529,24 +533,11 @@ Nyia's running containers, on the host. Not a Docker CLI: for logs, use `docker 
   `docker restart` itself failed and the outcome is unknown (check with `nyia ps`).
 - Values from Docker (names, labels, images) are printed escaped.
 
-### Review mesh (`nyia mesh`)
+### Auto-review (`--reviewer`)
 
-Host commands for a `--reviewer` session's review mesh. They run on the host, in the project directory
-(or with `--path`). See [AUTOREVIEW.md](AUTOREVIEW.md).
-
-| Command | Description |
-|---------|-------------|
-| `nyia mesh status` | The screens, the attached reviewers, and the verdict and flag words per review request, with the line `reason: nyia mesh why <task id>` |
-| `nyia mesh why <task id>` | The reason of a screen's verdict: verdict, severity, categories, rationale and detector, for both hops (plan and review), and the model line: `model=` (asked for), `selected=` / `answered=` (when the CLI says it), `fallback=1` (the fall back to the account's default model was used), `calibrated=0` (an identity outside the measured lists: the verdict is used and marked; a count line ends the output) |
-| `nyia mesh why --plan <N>` / `--last` | The same, for the requests of plan N, or for the latest request |
-| `nyia mesh why ... --all` | Also the reasons of abandoned attempts, marked "not committed" |
-| `nyia mesh log [N]` | The last N lines of each writer's decision log |
-| `nyia mesh verify <plan>` | Per round, whether the published bytes are the bytes the reviewer signed |
-| `nyia mesh gate <plan>` / `gate-verify <plan>` | The local plan sentinel (Shieldstral), by hand. Not part of the review flow |
-
-- **The reason is for you only.** `nyia mesh why` reads a store on the host that no container mounts.
-  No agent can read it: a skill can only print the command for you.
-- Text from the screens is printed through a printable-ASCII filter, as in `nyia mesh log`.
+Start a session with `--reviewer codex` (or `claude`); see [AUTOREVIEW.md](AUTOREVIEW.md). When a safety
+check blocks or flags a plan or a review, the reason stays on your machine: run `nyia mesh why <task id>`
+on the host, in the project directory. No agent can read it.
 
 ### Plan tracking (`nyia plans` / `nyia todo`) {#plan-tracking}
 
@@ -591,6 +582,7 @@ System-level operations.
 | `--check-requirements` | Verify Docker and system requirements: Git, Docker, project permissions, disk space, and, when codex is in the launch (main assistant or `--reviewer`), whether codex can use its sandbox on this host (Plan 442; see [Configuration](CONFIGURATION.md#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox)). Takes the launch's own `--reviewer`, `--command-mode` and `--codex-sandbox` |
 | `--disable-exclusions` | Disable mount exclusions (mount everything) |
 | `--hide` | Hide Nyia's footprint for this launch: ignore rules go to `.git/info/exclude`, not `.gitignore` (see [Configuration](CONFIGURATION.md#hiding-nyias-footprint-hide_footprint)) |
+| `--web` | `nyia-claude` only: start T3 Code (web UI) beside the claude terminal session (needs an image with session-config 7). `--command-mode full` and the default network mode are required in this version; loopback only, one-time pairing URL printed by T3 |
 | `--skip-checks` | Skip startup requirement checks |
 | `--force-old-image` | UNSAFE, this launch only: start an image older than this Nyia needs (its `org.nyia.session-config` label is too low). It prints every guard the image lacks: below 3 the placeholder guard does not run, so placeholder commits are **not** blocked; below 4 workspace members lose their git protection. A command-line flag only: no config file can set it. An image with no valid label is still refused. The real fix is the rebuild command the refusal prints. |
 
@@ -617,7 +609,6 @@ Errors and security notices print at every level. See [Configuration](CONFIGURAT
 | `--no-cache` | `--build`* or `--build-custom-image` | Cache bypass applies to builds |
 | `--base-image` | `--build-custom-image` | Base image override applies to custom builds |
 | `--rag-verbose` | `--rag` | Verbose mode for RAG |
-| `--rag-model` | `--rag` | Model selection for RAG |
 | `--force` | `--login` | Force applies to login |
 
 ### Precedence Rules
@@ -642,8 +633,8 @@ nyia-claude
 # Work branch from specific base
 nyia-claude --work-branch feature/x --create --base-branch develop
 
-# RAG with custom model
-nyia-claude --rag --rag-model nomic-embed-text --verbose
+# RAG with verbose output (the model is the rag_model config key)
+nyia-claude --rag --verbose
 
 # Flavor with prompt
 nyia-claude --flavor python

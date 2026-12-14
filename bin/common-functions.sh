@@ -76,6 +76,20 @@ if ! source "$_nyia_ad_lib" 2>/dev/null; then
     nyia_addon_recheck() { return 1; }
 fi
 
+# Plan 459: the --web helpers (T3 Code). The alias check runs on EVERY launch, so a missing library
+# disables sessions here too (a plain launch with a writable mount over the cached T3 could alter it).
+_nyia_web_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/web-launch.sh"
+[[ -f "$_nyia_web_lib" ]] || _nyia_web_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/nyiakeeper/web-launch.sh"
+# shellcheck source=/dev/null
+if ! source "$_nyia_web_lib" 2>/dev/null; then
+    echo "Nyia Keeper: $_nyia_web_lib is missing; sessions are disabled. Reinstall Nyia Keeper." >&2
+    nyia_web_alias_check() { return 1; }
+    nyia_web_gate() { return 1; }
+    nyia_web_gate_early() { return 1; }
+    nyia_web_image_ok() { return 1; }
+    nyia_web_cli_ok() { return 1; }
+fi
+
 # Plan 418: missing library = no session (a session would otherwise see every project's state).
 _nyia_ps_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/project-state.sh"
 [[ -f "$_nyia_ps_lib" ]] || _nyia_ps_lib="$(dirname "${BASH_SOURCE[0]}")/../lib/nyiakeeper/project-state.sh"
@@ -2656,6 +2670,20 @@ print_status() {
     _nyia_fmt_status "$1"; printf '\n'
 }
 
+# Plan 460 R12: forward the host's effective level to the container as NYIA_LOG_LEVEL. Only one of the three
+# names ever crosses (validated here); anything else sends critical. Appends to the caller's docker_env_args.
+nyia_forward_log_level() {
+    local lvl="${NYIA_LOG_LEVEL_EFFECTIVE-}"
+    case "$lvl" in critical|warning|debug) ;; *) lvl=critical ;; esac
+    docker_env_args+=(-e "NYIA_LOG_LEVEL=$lvl")
+}
+
+# Plan 460 R10: a progress line moved to the debug level, exact text kept (Plan 453 R17). stderr, as every
+# nyia_log_* line.
+print_status_debug() {
+    nyia_log_debug "$(_nyia_fmt_status "$1")"
+}
+
 print_success() {
     printf '\033[0;32m✅ %s\033[0m\n' "$1"
 }
@@ -2751,7 +2779,22 @@ check_git_repository() {
     return 0
 }
 
+# Plan 438 R15: jq and flock are prerequisites (the machine logs must not skip themselves, and their lock
+# is flock). Checked first by the launch preflight, before docker or any container work. rc 1 = refuse.
+check_machine_log_prerequisites() {
+    if ! command -v jq >/dev/null 2>&1; then
+        print_error "jq is required: install it (e.g. apt install jq)"
+        return 1
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+        print_error "flock is required: install it (e.g. apt install util-linux)"
+        return 1
+    fi
+    return 0
+}
+
 check_docker_available() {
+    check_machine_log_prerequisites || return 1
     # Steer WSL1 users (Plan 291). This is the real launch preflight (called by
     # check_requirements_fast → run_assistant), so a WSL1 user sees an actionable WSL2 message
     # before the opaque Docker failure. Non-fatal; real WSL2 / native Linux / macOS are
@@ -2880,7 +2923,7 @@ check_requirements_fast() {
     local workspace_mode="${2:-false}"
     local exit_code=0
 
-    print_status "Checking system requirements..."
+    print_status_debug "Checking system requirements..."
 
     # Plan 442 R5: the codex prerequisite comes first, so a launch that would be refused later stops
     # here before any docker call (the Docker probe below is one). $3 = detail: --check-requirements,
@@ -2922,6 +2965,7 @@ _check_codex_prerequisite() {
     declare -F nyia_codex_requirement_check >/dev/null 2>&1 || return 0
     mode=$(get_effective_command_mode "${ASSISTANT_CLI:-}" "$project" 2>/dev/null) || mode=""
     nyia_codex_requirement_check "${ASSISTANT_CLI:-}" "$project" "$mode" "${MESH_REVIEWERS:-}" "$detail" || rc=$?
+    _NYIA_CODEX_REQ_RC=$rc      # Plan 460 R6: check_requirements_full does not say "all satisfied" after 1 or 2
     (( rc != 1 ))
 }
 
@@ -2933,11 +2977,14 @@ check_requirements_full() {
     local exit_code=0
 
     print_status "Running comprehensive requirements check..."
+    _NYIA_CODEX_REQ_RC=0
 
     # Run fast checks first (now includes the Docker daemon reachability check, Plan 294)
     check_requirements_fast "$project_path" "$workspace_mode" detail || exit_code=1
 
-    if [[ $exit_code -eq 0 ]]; then
+    if [[ $exit_code -eq 0 && "${_NYIA_CODEX_REQ_RC:-0}" == 2 ]]; then
+        print_warning "Requirements: codex sandbox needs action (see above)"
+    elif [[ $exit_code -eq 0 ]]; then
         print_success "All requirements satisfied ✓"
     else
         print_error "Requirements check failed"
@@ -2965,7 +3012,9 @@ show_requirements_check() {
     local result=$?
     
     echo ""
-    if [[ $result -eq 0 ]]; then
+    if [[ $result -eq 0 && "${_NYIA_CODEX_REQ_RC:-0}" == 2 ]]; then
+        echo "⚠️  Codex needs the action above before it can run commands; the other checks passed."
+    elif [[ $result -eq 0 ]]; then
         echo "🎉 Ready to use AI assistants!"
     else
         echo "❌ Please fix the requirements above before proceeding"
@@ -3689,7 +3738,7 @@ generate_assistant_prompts() {
     local assistant_cli="$2"
     local project_path="$3"
     
-    print_status "Generating prompts for $assistant_name"
+    print_status_debug "Generating prompts for $assistant_name"
     
     # Get correct prompt filename for this assistant
     local prompt_filename=$(get_prompt_filename "$assistant_cli")
@@ -5574,6 +5623,7 @@ run_debug_shell() {
     if [[ "${NYIA_DEBUG:-false}" == "true" ]]; then
         docker_env_args+=(-e NYIA_DEBUG=true)
     fi
+    nyia_forward_log_level   # Plan 460 R12
 
     # Pass workspace mode to container (for RAG disable, exclusions status)
     if [[ "$WORKSPACE_MODE" == "true" ]]; then
@@ -5733,6 +5783,14 @@ run_debug_shell() {
 
     # Plan 393 R9: the debug shell runs the same image contract check as a session
     if ! nyia_image_session_capability "$full_image_name" "$NYIA_SESSION_CONFIG_REQUIRED" "$assistant_cli"; then
+        cleanup_env_file
+        _nyia_cutoff_unlock
+        return 1
+    fi
+
+    # Plan 459 R12: no writable mount of this launch may contain the cached T3 folder or the web state.
+    if ! nyia_web_alias_check "$(get_nyiakeeper_home)" "${VOLUME_ARGS[@]}" -v "$project_data_dir:/data:rw" \
+            "${NYIA_CFG_MOUNT_ARGS[@]}"; then
         cleanup_env_file
         _nyia_cutoff_unlock
         return 1
@@ -6149,6 +6207,22 @@ run_docker_container() {
         return 1
     fi
 
+    # Plan 459: --web is refused here, before anything is downloaded or created: wrong assistant, a
+    # network mode that is not the host loopback, or a mode the pinned T3 cannot enforce.
+    local _web_on=false
+    if [[ "${WEB_MODE:-false}" == "true" ]]; then
+        _web_on=true
+        if [[ "${WORKSPACE_MODE:-false}" == "true" ]]; then
+            print_error "--web does not support workspace launches in this version"
+            cleanup_env_file
+            return 1
+        fi
+        if ! nyia_web_gate "$assistant_cli" "${NYIA_COMMAND_MODE:-safe}"; then
+            cleanup_env_file
+            return 1
+        fi
+    fi
+
     # Under restrict-local, launch the egress-hardened image variant (Plan 280b/283).
     # FAIL-CLOSED at every gate: pull the variant (end users), then verify it is a
     # GENUINE hardened image by IDENTITY (label + entrypoint, not the -egress tag), and
@@ -6273,6 +6347,7 @@ run_docker_container() {
     if [[ "${NYIA_DEBUG:-false}" == "true" ]]; then
         docker_env_args+=(-e NYIA_DEBUG=true)
     fi
+    nyia_forward_log_level   # Plan 460 R12
 
     # Pass workspace mode to container (for RAG disable, exclusions status)
     if [[ "$WORKSPACE_MODE" == "true" ]]; then
@@ -6579,11 +6654,51 @@ run_docker_container() {
         fi
     fi
 
+    # Plan 459 R12: no writable mount of THIS launch (plain launches too) may contain the cached T3 folder or
+    # the web state; then, for --web only, the T3 folder, state dir and policy are prepared and checked.
+    local _web_home _web_hash
+    _web_home="$(get_nyiakeeper_home)"
+    if ! nyia_web_alias_check "$_web_home" "${VOLUME_ARGS[@]}" -v "$project_data_dir:/data:$_data_mode" \
+            "${NYIA_CFG_MOUNT_ARGS[@]}" "${_spool_args[@]}"; then
+        cleanup_env_file
+        _nyia_cutoff_unlock
+        return 1
+    fi
+    local -a _web_run_args=()
+    if [[ "$_web_on" == "true" ]]; then
+        # An image below the web contract would ignore NYIA_WEB and start claude without the UI: refuse first.
+        if ! nyia_web_image_ok "$full_image_name"; then
+            cleanup_env_file
+            _nyia_cutoff_unlock
+            return 1
+        fi
+        _web_hash="$(get_project_hash "$project_path")"
+        if ! nyia_web_prepare "$_web_home" "$_web_hash" "${NYIA_COMMAND_MODE:-safe}" "$container_path" "" "$assistant_cli" \
+           || ! _nyia_web_between_hook \
+           || ! nyia_web_recheck "$_web_home" "$_web_hash"; then
+            nyia_web_cleanup
+            cleanup_env_file
+            _nyia_cutoff_unlock
+            return 1
+        fi
+        # The alias check again, now that the web mounts exist (they must not sit under a writable mount).
+        if ! nyia_web_alias_check "$_web_home" "${VOLUME_ARGS[@]}" -v "$project_data_dir:/data:$_data_mode" \
+                "${NYIA_CFG_MOUNT_ARGS[@]}" "${_spool_args[@]}"; then
+            nyia_web_cleanup; cleanup_env_file; _nyia_cutoff_unlock
+            return 1
+        fi
+        _web_run_args=("${NYIA_WEB_RUN_ARGS[@]}")
+        print_status "Web UI: T3 Code ${NYIA_WEB_T3_VERSION} on http://127.0.0.1:${NYIA_WEB_PORT} (this computer only). The one-time pairing URL is printed above the ${assistant_cli} prompt."
+        print_info "--web runs the normal start-up and the ${assistant_cli} terminal session; T3 runs beside it in the same container and stops when ${assistant_cli} exits."
+        print_info "Not signed in yet? Run a plain nyia-${assistant_cli} once and sign in, then start --web again."
+    fi
+
     # Plan 373 R3-MF1: Docker resolves each bind source now; re-check them all (fail closed).
     if ! nyia_recheck_mount_sources "$project_data_dir" "$global_config_dir" \
        || ! nyia_pc_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir" \
        || ! nyia_ps_recheck "$global_config_dir" "$project_data_dir" "$global_config_dir" \
        || ! nyia_addon_recheck "$project_path" "$project_data_dir" "$global_config_dir"; then
+        [[ "$_web_on" == "true" ]] && nyia_web_cleanup
         cleanup_env_file
         _nyia_cutoff_unlock
         return 1
@@ -6611,10 +6726,12 @@ run_docker_container() {
         -v "$project_data_dir":/data:"$_data_mode" \
         "${NYIA_CFG_MOUNT_ARGS[@]}" \
         "${_spool_args[@]}" \
+        "${_web_run_args[@]}" \
         "${docker_env_args[@]}" \
         "${NYIA_LABEL_ARGS[@]}" \
         --name "$container_name" \
         "$full_image_name" "${final_args[@]}" <&"${_mesh_stdin_fd:-0}" || _drc=$?
+    [[ "$_web_on" == "true" ]] && nyia_web_cleanup
     declare -F nyia_gh_lock_release >/dev/null 2>&1 && nyia_gh_lock_release
     # Plan 409 R2: the secrets go right after docker run returns, before any session-end check.
     nyia_env_file_cleanup || true
@@ -7504,7 +7621,7 @@ run_assistant() {
             fi
         fi
     else
-        print_success "Image found: $full_image_name"
+        nyia_log_debug "$(printf '\033[0;32m✅ %s\033[0m' "Image found: $full_image_name")"   # Plan 460 R10
     fi
 
     # Generate container name. Plan 313f: the --reviewer launcher pins each PEER's name through a
@@ -7530,12 +7647,28 @@ run_assistant() {
 
     # Show execution context
     local current_branch=$(get_current_branch "$project_path")
-    print_status "Starting $assistant_name for project: $(basename "$project_path")"
-    print_status "Branch: $(nyia_show_config_text "$current_branch")"
-    print_status "Using image: $full_image_name"
-    print_status "Project hash: $project_hash"
-    print_status "Assistant config: $global_config_dir"
-    print_status "Running as user: $(id -u):$(id -g) (mapped to node in container)"
+    print_status_debug "Starting $assistant_name for project: $(basename "$project_path")"
+    print_status_debug "Branch: $(nyia_show_config_text "$current_branch")"
+    print_status_debug "Using image: $full_image_name"
+    print_status_debug "Project hash: $project_hash"
+    print_status_debug "Assistant config: $global_config_dir"
+    print_status_debug "Running as user: $(id -u):$(id -g) (mapped to node in container)"
+
+    # Plan 459: the part of the --web gate that needs no resolved setting (assistant, pin, host tools,
+    # workspace, image label) runs BEFORE the branch step, so a refused --web does not leave a work branch
+    # behind. The refusals that need the trust gate (network mode, command mode, restrict-local) and the
+    # alias, download and port steps still come later, in run_docker_container.
+    if [[ "${WEB_MODE:-false}" == "true" && "$shell_mode" != "true" ]]; then
+        if [[ "${WORKSPACE_MODE:-false}" == "true" ]]; then
+            print_error "--web does not support workspace launches in this version"
+            return 1
+        fi
+        nyia_web_gate_early "$assistant_cli" || return 1
+        # An image below the web contract would start claude without the UI (the most common refusal, until
+        # the image is rebuilt): refused here, too, with the image this launch resolved. run_docker_container
+        # checks the image that really runs once more.
+        nyia_web_image_ok "$full_image_name" || return 1
+    fi
 
     # Handle branch creation/switching before running container.
     # OWNER-3 (Plan 375): a repo Nyia will not run git in skips this; the launch gate warned.
@@ -7745,8 +7878,8 @@ run_assistant() {
         run_debug_shell "$full_image_name" "$project_path" "$project_data_dir" "$global_config_dir" "$container_name" "$config_dir_name" "$assistant_cli"
     elif [[ -z "$prompt" ]]; then
         # Interactive mode (no prompt provided)
-        print_status "Starting interactive session..."
-        print_status "🎯 ${assistant_name} auth & theme saved globally (setup once, use everywhere!)"
+        print_status_debug "Starting interactive session..."
+        print_status_debug "🎯 ${assistant_name} auth & theme saved globally (setup once, use everywhere!)"
 
         # Plan 313f: --reviewer launches the peers FIRST (after the branch logic above, so they land on
         # the same work branch), gates on their readiness, then hands the principal the TTY. The peers

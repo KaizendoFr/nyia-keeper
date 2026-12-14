@@ -124,9 +124,28 @@ mesh_cmd_log() {
         _mesh_err "mesh log: decisions.log is a symlink - refusing to print what it points to"; return 1
     fi
     [[ -f "$log" ]] || { echo "no decisions yet"; return 0; }
+    _mesh_require_jq || return 1
+    # Plan 438 R12: ONE jq pass over the tailed lines, one row per line. New shape:
+    # `<timestamp> <severity> <event_name> <task_id|-> <body>`; old shape {ts,id,event}: `<ts> - - <id> <event>`;
+    # anything else (not JSON, an array, an object of neither shape, a recognized shape whose field is not a
+    # string) prints the ORIGINAL line. `. as $raw` keeps it: a `catch` alone would print jq's error text.
+    # Every control character of a field is replaced BEFORE joining, so an embedded newline cannot make a
+    # second row; the display allowlist below then applies to the whole row.
+    local prog='
+      def clean: gsub("[\u0000-\u001f\u007f]"; " ");
+      . as $raw
+      | (try fromjson catch null) as $j
+      | if ($j | type) == "object"
+           and ([$j.timestamp, $j.severity_text, $j.event_name, $j.body] | all(type == "string"))
+        then ($j.attributes | if type == "object" then .["nyia.task_id"] else null end
+              | if type == "string" and length > 0 then . else "-" end) as $tid
+             | [$j.timestamp, $j.severity_text, $j.event_name, $tid, $j.body] | map(clean) | join(" ")
+        elif ($j | type) == "object" and ([$j.ts, $j.id, $j.event] | all(type == "string"))
+        then [$j.ts, "-", "-", $j.id, $j.event] | map(clean) | join(" ")
+        else $raw end'
     while IFS= read -r line; do
         printf '%s\n' "$(_mesh_display_field "$line" 400)"
-    done < <(_mesh_tail_regular_file "$log" "$n")
+    done < <(_mesh_tail_regular_file "$log" "$n" | jq -R -r "$prog")
 }
 
 # --- Plan 369: the host's view of the SPLIT spool (<nyia home>/mesh/<project key>) ------------------

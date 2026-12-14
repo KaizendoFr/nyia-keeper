@@ -17,7 +17,7 @@ _nyia() {
     _init_completion || return
 
     # Top-level subcommands
-    local commands="config exclusions workspace addon protected-config mesh profile git-history plans todo update list status ps restart clean completions rollback logo help"
+    local commands="config exclusions workspace addon protected-config profile git-history plans todo update list status ps restart clean completions rollback logo help"
 
     # Global flags
     local global_flags="--help --verbose --version --path"
@@ -49,16 +49,6 @@ _nyia() {
                         fi
                         ;;
                 esac
-            fi
-            ;;
-        mesh)
-            # Plan 313a: cross-assistant review mesh (host-side conveniences only).
-            if [[ "$cword" -eq 2 ]]; then
-                COMPREPLY=($(compgen -W "post status log why verify gate gate-verify help" -- "$cur"))
-            elif [[ "$cword" -ge 3 && "${words[2]}" == "why" ]]; then
-                COMPREPLY=($(compgen -W "--plan --last --all" -- "$cur"))
-            elif [[ "$cword" -eq 3 && "${words[2]}" == "gate-verify" ]]; then
-                COMPREPLY=($(compgen -W "--canonical" -- "$cur"))
             fi
             ;;
         exclusions)
@@ -146,9 +136,6 @@ _nyia_assistant() {
         --reviewer-strict
         --reviewer-image
         --reviewer-flavor
-        --mesh-worker
-        --mesh-max-tasks
-        --mesh-max-minutes
         --mcp-auth
         --image
         --profile
@@ -167,6 +154,7 @@ _nyia_assistant() {
         --launch-id
         --disable-exclusions
         --hide
+        --web
         --force-old-image
         --skip-checks
         --rag --rag-verbose

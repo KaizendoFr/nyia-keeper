@@ -21,7 +21,6 @@ _nyia() {
         'workspace:Multi-repository workspace of this project (init, edit, status)'
         'addon:Host add-ons: list, show and run team and own scripts'
         'protected-config:Config files of an assistant that are read-only in sessions'
-        'mesh:Cross-assistant review mesh (post, status, log)'
         'profile:Manage per-assistant auth profiles'
         'git-history:Manage the git-history cutoff'
         'plans:Plan tracking (migrate, status, decisions, backfill)'
@@ -76,26 +75,6 @@ _nyia() {
                         compadd -- --yes log_level=critical log_level=warning log_level=debug
                         ;;
                 esac
-            fi
-            ;;
-        mesh)
-            # Plan 313a: cross-assistant review mesh (host-side conveniences only).
-            if (( CURRENT == 3 )); then
-                local -a mesh_cmds=(
-                    'post:Create a review task envelope'
-                    'status:Show mesh tasks and their state'
-                    'log:Tail the mesh decision log'
-                    'why:Show why a plan or a review was flagged or stopped (host only)'
-                    'verify:Check what a reviewer actually signed'
-                    'gate:Score a plan with the local plan sentinel (Shieldstral)'
-                    'gate-verify:Check a plan against its recorded sentinel verdict'
-                    'help:Show mesh help'
-                )
-                _describe 'mesh command' mesh_cmds
-            elif (( CURRENT >= 4 )) && [[ "${words[3]}" == why ]]; then
-                compadd -- --plan --last --all
-            elif (( CURRENT == 4 )) && [[ "${words[3]}" == gate-verify ]]; then
-                compadd -- --canonical
             fi
             ;;
         exclusions)
@@ -216,13 +195,10 @@ _nyia_assistant() {
         '--login:Authenticate using the assistant container'
         '--force:Force operation (with --login)'
         '--shell:Start interactive bash shell in container'
-        '--reviewer:Launch a headless reviewer peer (codex|claude) with this session'
+        '--reviewer:Attach a second assistant that reviews your plans and code (codex|claude)'
         '--reviewer-strict:Abort unless every --reviewer peer comes up'
         '--reviewer-image:Image for the preceding --reviewer (same meaning as --image)'
         '--reviewer-flavor:Flavor for the preceding --reviewer (same meaning as --flavor)'
-        '--mesh-worker:Run headless as a cross-assistant mesh reviewer'
-        '--mesh-max-tasks:Stop a mesh worker after n tasks'
-        '--mesh-max-minutes:Stop a mesh worker after n minutes'
         '--mcp-auth:Authenticate an OAuth MCP server (opencode, native Linux only)'
         '--image:Select specific Docker image'
         '--profile:Named auth profile (multiple accounts per assistant)'
@@ -246,6 +222,7 @@ _nyia_assistant() {
         '--launch-id:Name this launch audit file (session-end/<id>.status)'
         '--disable-exclusions:Disable mount exclusions for this session'
         '--hide:Keep Nyia ignore rules in .git/info/exclude for this launch (hide_footprint=local)'
+        '--web:Start T3 Code (web UI) on this launch; claude and opencodev2 only, loopback only'
         '--force-old-image:UNSAFE - start an image older than this Nyia needs, this launch only'
         '--skip-checks:Skip automatic requirements checking'
         '--rag:Enable RAG codebase search'

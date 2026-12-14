@@ -1237,6 +1237,8 @@ _nyia_ws_show_for_approval() {
         echo "  $(_nyia_ws_mode_label "$i") $REPLY" >&2
     done
     (( ${#_WS_P_REPOS[@]} > 0 )) || echo "  (no repositories)" >&2
+    # Plan 460 R1: claude sessions mark these repositories trusted in Claude's settings (no prompt per launch).
+    (( ${#_WS_P_REPOS[@]} == 0 )) || echo "  Claude will also trust these repositories (saved in Claude's global settings)." >&2
     # Shown explicitly: the template's own directive lines are not listed below.
     (( ${#_WS_P_REPOS[@]} == 0 )) || echo "  consolidated=$_WS_P_CONSOLIDATED" >&2
     _nyia_ws_show_other_lines "$2"

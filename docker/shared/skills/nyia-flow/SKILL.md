@@ -298,7 +298,9 @@ Status write in code review (deferred-status mode).
    Status: PASS → `Done`; FAIL or MALFORMED → `Active`. The round file is always written before the
    Status change. The flow never sets Ready.
 4. **Fix loop** (Active + FAIL or MALFORMED): code-review I.4 (apply must-fix items, decline a
-   nitpick with its reason, one commit per round, never push), then the next round (G.1).
+   nitpick with its reason, one commit per round, never push), then the next round (G.1). Tests in a
+   fix round: the affected files only; one full suite on the commit of the PASS round; never two full
+   suites at once (implement-plan D). Reviewer prompts say: do not run the full suite.
 5. **Bounds (R2, per exchange)**: at most 3 rounds; a 4th only when round 3 has an open item tagged
    `critical`. After the last round with an open must-fix: arbitration once (code-review I.5), saved
    to `CR/arbitration.md` BEFORE the final round file; then `CR/round-<k>-final.md` (k = the last round)

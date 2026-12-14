@@ -73,7 +73,7 @@ output shows one of:
 
 | Message | Cause | Fix |
 |---|---|---|
-| `bwrap: Failed to make / slave: Permission denied` | Docker's default AppArmor profile (no user namespace mounts) | load Nyia's profile once: `sudo apparmor_parser -r ~/.local/docker/codex/apparmor/nyia-codex-userns`, then relaunch (`codex_sandbox=auto` uses it) |
+| `bwrap: Failed to make / slave: Permission denied` | Docker's default AppArmor profile (no user namespace mounts) | install Nyia's profile once with the two lines that `nyia-codex --check-requirements` prints (a no-clobber copy to `/etc/apparmor.d/`, then a load checked against Nyia's sha256; see CONFIGURATION.md, "Codex on hosts that restrict user namespaces"), then relaunch (`codex_sandbox=auto` uses it) |
 | `bwrap: No permissions to create new namespace` | Docker's default seccomp filter (a custom launch without Nyia's seccomp relaxation) | launch through `nyia-codex`, which relaxes seccomp for Codex's sandbox |
 | `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` | AppArmor `unconfined`: the host's `unprivileged_userns` profile drops the capabilities | same as the first row: Nyia's profile |
 

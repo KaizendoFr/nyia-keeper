@@ -237,10 +237,49 @@ setup_explanation_files() {
     _write_stub_source "$NYIA_STUB_DIR/README.md" "$(_excluded_dir_explanation)" || return 1
 }
 
+# nyia_host_sink_launch_guard <mounted_dir>... — 1 (one line on stderr) when a directory this launch
+# mounts equals or lies inside the events dir of ANY run-dir candidate (<run dir>/events): a session mounted
+# there could write the host log. A project that CONTAINS it (a session at $HOME or at the Nyia home) is NOT
+# refused: owner decision D-20261214-193000-mf1a, a known limit (docs/MESH.md, Machine logs); the Plan 369a
+# gate already refuses $HOME and the Nyia home. Narrow on purpose: only the events dirs are guarded, the
+# wider "project inside the host run dir" case is not. No config key; it runs before any `docker run`.
+nyia_host_sink_launch_guard() {
+    local c d ev r
+    local -a mounted=()
+    # A mounted directory that cannot be resolved is refused with its own, true reason (fail closed).
+    for d in "$@"; do
+        [[ -n "$d" ]] || continue
+        if ! r="$(_nyia_canonical_path "$d")"; then
+            echo "Nyia Keeper: refusing to launch: cannot resolve the mounted directory $(nyia_show_config_text "$d")" >&2
+            return 1
+        fi
+        mounted+=("$r")
+    done
+    # EVERY run-dir candidate's events folder is tested, not only the one this launch resolves to: an older
+    # log may sit in a fallback candidate (owner decision D-20261214-101500-mf1b, round 2 review). Each
+    # candidate is resolved once. One that cannot be resolved (a parent this user cannot enter, such as
+    # ~/.cache at mode 000) is skipped: refusing here would give a false reason for every launch, and a
+    # mounted directory reached by the same path could not have resolved above. Known limit: a mounted
+    # directory that reaches that folder by ANOTHER path (a link around the locked folder) is not detected;
+    # only the user can build that on their own host, and the host writer skips such a candidate too.
+    while IFS= read -r c; do
+        ev="$(_nyia_canonical_path "$c/events")" || continue
+        for r in ${mounted[@]+"${mounted[@]}"}; do
+            if [[ "$r" == "$ev" || "$r" == "${ev%/}/"* ]]; then
+                echo "Nyia Keeper: refusing to launch: a mounted directory is or lies inside the host log folder $(nyia_show_config_text "$c/events"); start the session elsewhere" >&2
+                return 1
+            fi
+        done
+    done < <(_nyia_run_dir_candidates)
+    return 0
+}
+
 # _stub_setup_or_fail <mounted_dir>... — setup_explanation_files (stub sources outside
 # every mounted dir), or an empty VOLUME_ARGS + error (fail closed: without a safe
 # placeholder nothing may be mounted).
 _stub_setup_or_fail() {
+    # Plan 438 R10 (owner decision D-20261214-101500-mf1b): never mount the host events log folder.
+    nyia_host_sink_launch_guard "$@" || { VOLUME_ARGS=(); return 1; }
     if ! setup_explanation_files "$@"; then
         VOLUME_ARGS=()
         echo "Nyia Keeper: cannot create the exclusion placeholders safely; refusing to mount the project" >&2

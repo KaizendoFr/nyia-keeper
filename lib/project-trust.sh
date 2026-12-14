@@ -29,6 +29,9 @@ _NYIA_PROJECT_TRUST_LOADED=1
 
 declare -f nyia_trust_record_check >/dev/null 2>&1 \
     || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
+# Plan 438 R10: the machine-log helper (trust events). Absent = events are skipped, the launch never depends on it.
+declare -f nyia_host_event >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/nyia-event.sh" 2>/dev/null || true
 declare -f nyia_show_config_text >/dev/null 2>&1 \
     || nyia_show_config_text() { [[ -z "$1" ]] || printf '%s' '(unprintable value)'; }
 
@@ -435,11 +438,28 @@ nyia_pt_settings_rels() {
     printf '%s\n' .nyiakeeper/private/config/nyia.conf .nyiakeeper/nyia.conf .nyiakeeper/shared/config/nyia.conf
 }
 
-# _nyia_pt_notice <path> <line> — one notice per file per process.
+# _nyia_pt_event <event_name> <project> <path> — ALSO record the notice as one machine-log event in the
+# host events log (Plan 438 R10). The body is a FIXED sentence: the stderr notice shows the project's
+# config values, so its text is never reused. Attributes: the project directory's base name and the path
+# relative to the project. Never fatal, never changes the launch.
+_nyia_pt_event() {
+    local rel="${3#"$2"/}" body
+    declare -f nyia_host_event >/dev/null 2>&1 || return 0
+    case "$1" in
+        trust.file.unsafe) body="a project file was ignored: it is a link, a second hard link, oversized or unreadable" ;;
+        *)                 body="a project setting or file was not used: it is not approved on this host" ;;
+    esac
+    nyia_host_event "$2" WARN "$1" "$body" component=trust "project=${2##*/}" "file=$rel" 2>/dev/null || true
+}
+
+# _nyia_pt_notice <path> <line> [<event_name> <project>] — one notice per file per process; with an event
+# name and the project, the notice is also recorded as an event (once per notice, like the notice).
 _nyia_pt_notice() {
     [[ -n "${_NYIA_PT_NOTICED[$1]+x}" ]] && return 0
     _NYIA_PT_NOTICED[$1]=1
     _nyia_pt_say "$2"
+    [[ -n "${3:-}" && -n "${4:-}" ]] && _nyia_pt_event "$3" "$4" "$1"
+    return 0
 }
 
 # _nyia_pt_list_w <W> <assistant> — the prompt's list: each entry with the host value it overrides.
@@ -520,7 +540,7 @@ _nyia_pt_gate_settings_file() {
         fi
     elif [[ "$state" == unapproved ]]; then
         state=refused
-        _nyia_pt_notice "$path" "ignoring $(nyia_show_config_text "$(tr '\n' ' ' <<< "$w")")from $shown: not approved on this host, the host values apply (launch in a terminal to approve)"
+        _nyia_pt_notice "$path" "ignoring $(nyia_show_config_text "$(tr '\n' ' ' <<< "$w")")from $shown: not approved on this host, the host values apply (launch in a terminal to approve)" trust.config.ignored "$project"
     elif [[ "$state" == approved ]]; then
         _nyia_pt_say "using $(nyia_show_config_text "$(tr '\n' ' ' <<< "$w")")from $shown (approved on this host)"
     fi
@@ -640,7 +660,7 @@ nyia_pt_effective_allowlist() {
         path="$project/$rel"
         rc=0; _nyia_pt_read_under "$project" "$rel" || rc=$?
         (( rc == 2 )) && continue
-        (( rc == 0 )) || { _nyia_pt_notice "$path" "ignoring $(nyia_show_config_text "$rel"): a link, a second hard link, oversized or unreadable"; continue; }
+        (( rc == 0 )) || { _nyia_pt_notice "$path" "ignoring $(nyia_show_config_text "$rel"): a link, a second hard link, oversized or unreadable" trust.file.unsafe "$project"; continue; }
         text="$REPLY"
         local mine
         mine="$(_nyia_pt_allow_canon "$text" "$path")" || return 1
@@ -658,7 +678,7 @@ nyia_pt_effective_allowlist() {
                 _NYIA_PT_NOTICED[$path]=1
             fi
         elif [[ "$state" == unapproved ]]; then
-            _nyia_pt_notice "$path" "ignoring the entries of $(nyia_show_config_text "$rel") that the global list lacks: not approved on this host (launch in a terminal to approve)"
+            _nyia_pt_notice "$path" "ignoring the entries of $(nyia_show_config_text "$rel") that the global list lacks: not approved on this host (launch in a terminal to approve)" trust.config.ignored "$project"
         fi
         [[ "$state" == unapproved ]] && continue
         out+="${out:+$'\n'}$mine"
@@ -766,7 +786,7 @@ nyia_pt_gate_exclusions() {
             else
                 effective="$(grep -v '^!' <<< "$n")"
             fi
-            [[ "$mode" == check ]] || _nyia_pt_notice "$base/$rel" "not using the '!' lines, removed or moved lines of $shown: not approved on this host, the previous approved content (or the plain patterns) apply (launch in a terminal to approve)"
+            [[ "$mode" == check ]] || _nyia_pt_notice "$base/$rel" "not using the '!' lines, removed or moved lines of $shown: not approved on this host, the previous approved content (or the plain patterns) apply (launch in a terminal to approve)" trust.config.ignored "$base"
         fi
     fi
     if [[ "$approve" == true && "$mode" != check ]]; then
@@ -921,7 +941,7 @@ nyia_pt_gate_role() {
     [[ "$mode" == check ]] && return 1
     shown="$(nyia_show_config_text "$rel")"
     if ! _nyia_pt_can_ask; then
-        _nyia_pt_notice "$project/$rel" "not using the project role file $shown: not approved on this host (launch in a terminal to approve it)"
+        _nyia_pt_notice "$project/$rel" "not using the project role file $shown: not approved on this host (launch in a terminal to approve it)" trust.config.ignored "$project"
         return 1
     fi
     _nyia_pt_say "the project role file $shown is not approved on this host. A container session can write it, and it sets the role of your next sessions in this project."

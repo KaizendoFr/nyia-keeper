@@ -10,6 +10,7 @@ Nyia Keeper runs your AI coding assistants inside Docker containers. To use it y
 | **Docker** (running) | Assistants run in containers | `docker info` |
 | **Your user in the `docker` group** (Linux) | So Nyia can talk to the Docker daemon without `sudo` | `docker run --rm hello-world` |
 | **Git** | To install the runtime and to give AI agents a safety net (work branches, diffs) | `git --version` |
+| **jq** and **flock** (util-linux) | The machine logs are written with them; the installers and the launcher stop without them | `jq --version`, `flock --version` |
 | **A Git repository** | AI agents modify files — Git lets you review and undo | `git rev-parse --git-dir` |
 
 If Docker can't be reached, Nyia fails fast with a clear message **before** it tries to pull an
@@ -27,11 +28,13 @@ image — so a permission problem no longer looks like "image not found".
    docker run --rm hello-world   # verify
    ```
 4. **Install Git:** `sudo apt install git` (Debian/Ubuntu) · `sudo dnf install git` (Fedora/RHEL).
+5. **Install jq and flock:** `sudo apt install jq util-linux` (Debian/Ubuntu) · `sudo dnf install jq util-linux` (Fedora/RHEL).
 
 ## macOS
 
 - Install **Docker Desktop** (or Colima) and make sure it's running.
 - Git ships with the Xcode command-line tools: `xcode-select --install`, or `brew install git`.
+- Install jq and flock: `brew install jq flock`.
 - See [macOS setup](MACOS_SETUP.md) for details.
 
 ## Windows / WSL2

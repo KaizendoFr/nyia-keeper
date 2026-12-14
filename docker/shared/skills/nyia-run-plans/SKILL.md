@@ -62,7 +62,8 @@ For each parallel batch:
 3. Wait for all subagents in the batch to complete
 4. Present results — NEVER auto-merge without explicit user approval
 5. On approval: merge each worktree branch, resolve conflicts if any
-6. Run verification (tests, checks) once per batch
+6. Run verification (tests, checks) once per batch. Subagents run only the test files their plan
+   affects; the full suite runs once, here, after the merges, and never two full suites at once
 
 ### Subagent model (every launch names one)
 

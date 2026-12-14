@@ -820,8 +820,59 @@ nyia_codex_profile_path() {
     echo "$HOME/.local/docker/codex/apparmor/$NYIA_CODEX_APPARMOR_PROFILE"
 }
 
-# The exact line the user runs once. Nyia never runs sudo (Out of Scope).
-nyia_codex_profile_load_cmd() { printf 'sudo apparmor_parser -r %q\n' "$(nyia_codex_profile_path)"; }
+# Plan 460 R4b: the sha256 of the shipped profile file. A bats drift guard fails when the file changes
+# without this value. The fix lines are printed only when the file still has these bytes.
+readonly NYIA_CODEX_PROFILE_SHA256="b895d2830bdfb4b527e48a65869b06fbe55188c579b0415dd78c061dac286787"
+readonly NYIA_CODEX_PROFILE_SYSTEM_PATH="/etc/apparmor.d/$NYIA_CODEX_APPARMOR_PROFILE"
+
+# _nyia_in_git_work_tree <file> — the file lies under a directory holding a .git entry (a dev checkout).
+# Pure bash on purpose: running git in a container-writable checkout reads its .git/config on the host.
+_nyia_in_git_work_tree() {
+    local d
+    d=$(dirname -- "${1-}")
+    while [[ -n "$d" && "$d" != / && "$d" != . ]]; do
+        [[ -e "$d/.git" || -L "$d/.git" ]] && return 0
+        d=$(dirname -- "$d")
+    done
+    return 1
+}
+
+# nyia_codex_profile_fix_lines [indent] — Plan 460 R4/R4b: the copy-paste fix, on stdout. Nyia never runs
+# sudo (owner decision D-20261210-150000-5956): it only prints. Line 1 copies with no-clobber into
+# /etc/apparmor.d (loaded at boot); line 2 loads ONLY when that root-owned copy has Nyia's sha256.
+nyia_codex_profile_fix_lines() {
+    local in="${1-    }" src actual dst="$NYIA_CODEX_PROFILE_SYSTEM_PATH" sum="$NYIA_CODEX_PROFILE_SHA256"
+    src=$(nyia_codex_profile_path)
+    actual=$({ sha256sum < "$src"; } 2>/dev/null | cut -d' ' -f1) || actual=""   # braces: no shell error leaks
+    if [[ "$actual" != "$sum" ]]; then
+        printf '%s\n' "${in}Nyia's AppArmor profile was modified: do not copy it ($(printf '%q' "$src"))." \
+                      "${in}Expected sha256 $sum, found ${actual:-none (unreadable)}. Reinstall Nyia to get the original file."
+        return 0
+    fi
+    # Review S1 (+ round 2 zsh note): each command is alone on its line, its label on the line before, so a
+    # pasted line runs as printed in bash and in zsh (no interactivecomments needed).
+    printf '%sLine 1:\n%s  sudo cp -n %q %q\n' "$in" "$in" "$src" "$dst"
+    printf "%sLine 2:\n%s  echo '%s  %s' | sha256sum -c && sudo apparmor_parser -r %q\n" "$in" "$in" "$sum" "$dst" "$dst"
+    printf '%s\n' "${in}A profile loaded only with apparmor_parser from another path is gone after a reboot; line 1 keeps it in /etc/apparmor.d/, loaded at boot." \
+                  "${in}If line 2 reports FAILED, $dst is not Nyia's profile: remove or replace it yourself (it would load at the next boot), then run lines 1 and 2 again." \
+                  "${in}sha256 of Nyia's profile (to compare yourself): $sum"
+}
+
+# nyia_codex_profile_dev_note — the dev-checkout line (R4b), or nothing outside a checkout.
+nyia_codex_profile_dev_note() {
+    _nyia_in_git_work_tree "$(nyia_codex_profile_path)" || return 0
+    echo "    This file is in your checkout, which AI sessions can edit: check git diff and git log on it before copying."
+}
+
+# nyia_codex_print_profile_fix [indent] — the fix block on stderr; the dev note in yellow on a terminal,
+# never red and never stopping anything.
+nyia_codex_print_profile_fix() {
+    local note
+    nyia_codex_profile_fix_lines "${1-    }" >&2
+    note=$(nyia_codex_profile_dev_note)
+    [[ -n "$note" ]] || return 0
+    if [[ -t 2 ]]; then printf '\033[33m%s\033[0m\n' "$note" >&2; else printf '%s\n' "$note" >&2; fi
+}
 
 # resolve_codex_sandbox_strategy <project> <host state> <profile state>
 # Prints "<effective>\t<requested>\t<source>". Notices (project value ignored, invalid value) on stderr.
@@ -889,9 +940,13 @@ _nyia_red_lines() {
     done
 }
 
-_nyia_codex_blocked_fix_lines() {
-    printf '%s\n' "  Fix 1 (keeps Codex's sandbox): load Nyia's AppArmor profile once, then relaunch:  $(nyia_codex_profile_load_cmd)" \
-                  "  Fix 2 (no Codex sandbox; the Nyia container stays around the session):  --command-mode full"
+# _nyia_codex_print_blocked_fixes — Fix 1 (the profile, R4) and Fix 2 with the boundary it changes (R6),
+# on stderr, after a red header line.
+_nyia_codex_print_blocked_fixes() {
+    echo "  Fix 1 (keeps Codex's sandbox): install Nyia's AppArmor profile once (needs root, run by you), then relaunch:" >&2
+    nyia_codex_print_profile_fix
+    printf '%s\n' "  Fix 2: --command-mode full. Fix 2 is not a sandbox repair: it switches Codex to a different command policy." \
+                  "  Codex then runs commands with no sandbox of its own and no per-command approval; only the Nyia container limits it." >&2
 }
 
 # nyia_codex_sandbox_prepare <assistant> <project> <mode> — at launch, before `docker run`.
@@ -912,20 +967,28 @@ nyia_codex_sandbox_prepare() {
     IFS=$'\t' read -r eff req src < <(resolve_codex_sandbox_strategy "$project" "$host" "$prof")
     if [[ "$eff" == apparmor && "$prof" == absent ]]; then
         echo "Nyia Keeper: codex_sandbox=apparmor (source: $(nyia_show_config_text "$src")), but the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is not loaded. Nothing was launched." >&2
-        echo "  Load it once (needs root), then relaunch:  $(nyia_codex_profile_load_cmd)" >&2
+        echo "  Install it once (needs root, run by you), then relaunch:" >&2
+        nyia_codex_print_profile_fix
         echo "  Or use --codex-sandbox auto (Codex's sandbox then needs an open host)." >&2
         return 1
     fi
     [[ "$eff" == apparmor && "$prof" == unknown ]] \
         && echo "Nyia Keeper: cannot check whether the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is loaded (no readable AppArmor interface here); Docker refuses to start the container if it is not." >&2
     [[ "$req" == auto && "$eff" == apparmor ]] && note=", auto: host restricts user namespaces"
-    echo "Codex sandbox: $eff (source: $(nyia_show_config_text "$src")$note)" >&2
     NYIA_CODEX_SANDBOX_STRATEGY="$eff"
+    # Plan 460 R11: the strategy line is a detail (debug), except when auto chose apparmor (the user should
+    # know the profile is in use); a blocked sandbox prints its red lines below anyway.
+    local sbline="Codex sandbox: $eff (source: $(nyia_show_config_text "$src")$note)"
+    if [[ -n "$note" ]] || ! declare -f nyia_log_debug >/dev/null 2>&1; then
+        echo "$sbline" >&2
+    else
+        nyia_log_debug "$sbline"
+    fi
     if nyia_codex_commands_blocked codex "$( (( peer )) && echo safe || echo "$mode")" "$eff" "$host"; then
         NYIA_CODEX_SANDBOX_BLOCKED=1
         (( peer )) && return 0      # a reviewer: R9's attach line and review cause, not the session lines
-        local -a fix; mapfile -t fix < <(_nyia_codex_blocked_fix_lines)
-        _nyia_red_lines "Nyia Keeper: Codex cannot run commands on this host in safe mode: the host blocks Codex's sandbox ($NYIA_USERNS_SYSCTL_NAME=$( [[ "$host" == restricted ]] && echo 1 || echo unreadable))." "${fix[@]}"
+        _nyia_red_lines "Nyia Keeper: Codex cannot run commands on this host in safe mode: the host blocks Codex's sandbox ($NYIA_USERNS_SYSCTL_NAME=$( [[ "$host" == restricted ]] && echo 1 || echo unreadable))."
+        _nyia_codex_print_blocked_fixes
     fi
     return 0
 }
@@ -951,8 +1014,8 @@ nyia_codex_sandbox_security_args() {
 nyia_codex_sandbox_close_notice() {
     [[ "${NYIA_CODEX_SANDBOX_BLOCKED:-0}" == 1 ]] || return 0
     [[ "${NYIA_MESH_PEER:-}" == 1 || "${MESH_WORKER:-}" == true ]] && return 0
-    local -a fix; mapfile -t fix < <(_nyia_codex_blocked_fix_lines)
-    _nyia_red_lines "Nyia Keeper: Codex could not run commands in this session: the host blocks Codex's sandbox in safe mode." "${fix[@]}"
+    _nyia_red_lines "Nyia Keeper: Codex could not run commands in this session: the host blocks Codex's sandbox in safe mode."
+    _nyia_codex_print_blocked_fixes
 }
 
 # === CODEX PREREQUISITE IN THE REQUIREMENTS CHECK (Plan 442 R5-R7) ===
@@ -1016,9 +1079,22 @@ nyia_codex_requirement_check() {
         return 0
     fi
     if [[ "$host" == unknown ]]; then _nyia_codex_req_warn_host "$way"; return 2; fi     # rule 8
-    if [[ "$way" == S ]]; then _nyia_codex_req_fail_blocked "$req" "$prof" "$src"; return 1; fi   # rule 9
-    echo "Codex prerequisite: warning. Codex will run no command in this session on this host (the host blocks its sandbox); the fixes are printed in red when the session starts." >&2
-    return 2
+    if [[ "$way" == S ]]; then                                                           # rule 9
+        _nyia_codex_req_fail_blocked "$req" "$prof" "$src"
+        # Plan 460 R7b: codex is also the main CLI in safe mode: way S decides, one line says the rest.
+        [[ "$a" == codex && "$mode" != full ]] && echo "  The codex session itself would also run no command in safe mode." >&2
+        return 1
+    fi
+    _nyia_codex_req_error_way_p; return 2
+}
+
+# Plan 460 R6, way P: a plain codex session in safe mode on a restricted host. The launch goes on (rc 2).
+_nyia_codex_req_error_way_p() {
+    local l="Codex prerequisite: ERROR. This host blocks Codex's sandbox ($NYIA_USERNS_SYSCTL_NAME=1): in safe mode Codex will run no command."
+    if [[ -t 2 ]]; then printf '\033[31m%s\033[0m\n' "$l" >&2; else printf '%s\n' "$l" >&2; fi   # red on a terminal (R6)
+    printf '%s\n' "  Nyia's AppArmor profile lets Codex's sandbox create its user namespace inside the container, and nothing else." \
+                  "  What it changes on your host: docs/CONFIGURATION.md, section \"Codex on hosts that restrict user namespaces\"." >&2
+    _nyia_codex_print_blocked_fixes
 }
 
 _nyia_codex_req_ok() {   # <effective strategy>
@@ -1030,7 +1106,8 @@ _nyia_codex_req_ok() {   # <effective strategy>
 }
 
 _nyia_codex_req_check_by_hand() {
-    printf '%s\n' "  Check by hand: run  sudo aa-status  and look for $NYIA_CODEX_APPARMOR_PROFILE. If it is not listed, load it once (needs root):  $(nyia_codex_profile_load_cmd)"
+    echo "  Check by hand: run  sudo aa-status  and look for $NYIA_CODEX_APPARMOR_PROFILE. If it is not listed, install it once (needs root, run by you):" >&2
+    nyia_codex_print_profile_fix
 }
 
 # Rule 4: apparmor asked for, profile absent. Says nothing about a blocked sandbox (false on an open host);
@@ -1038,7 +1115,8 @@ _nyia_codex_req_check_by_hand() {
 _nyia_codex_req_fail_profile() {   # <source> <host state>
     {
         echo "Codex prerequisite: FAIL. codex_sandbox=apparmor (set by: $(_nyia_codex_src_words "${1-}")), but the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is not loaded, so Docker would refuse the codex container."
-        echo "  Load it once (needs root), then relaunch:  $(nyia_codex_profile_load_cmd)"
+        echo "  Install it once (needs root, run by you), then relaunch:"
+        nyia_codex_print_profile_fix
         [[ "${2-}" == open ]] && echo "  Or use --codex-sandbox auto: this host does not restrict user namespaces, so Codex's sandbox needs no profile here."
     } >&2
 }
@@ -1063,10 +1141,11 @@ _nyia_codex_req_fail_blocked() {   # <requested> <profile state> <source>
         echo "Codex prerequisite: FAIL. This host blocks the sandbox that Codex needs ($NYIA_USERNS_SYSCTL_NAME=1). A codex screen proves that sandbox when it starts, so this launch would be refused later."
         case "${1-}:${2-}" in
             bwrap:loaded) echo "  Fix: change $set to auto or apparmor (the profile is already loaded)." ;;
-            bwrap:absent) echo "  Fix: change $set to auto or apparmor, AND load Nyia's AppArmor profile once (needs root):  $(nyia_codex_profile_load_cmd)" ;;
+            bwrap:absent) echo "  Fix: change $set to auto or apparmor, AND install Nyia's AppArmor profile once (needs root, run by you):"
+                          nyia_codex_print_profile_fix ;;
             bwrap:*)      echo "  Fix: change $set to apparmor."; _nyia_codex_req_check_by_hand ;;
-            *:absent)     echo "  Fix: load Nyia's AppArmor profile once (needs root), then relaunch:  $(nyia_codex_profile_load_cmd)"
-                          echo "  To keep it after a reboot, copy the file to /etc/apparmor.d/:  sudo cp $(printf '%q' "$(nyia_codex_profile_path)") /etc/apparmor.d/" ;;
+            *:absent)     echo "  Fix: install Nyia's AppArmor profile once (needs root, run by you), then relaunch:"
+                          nyia_codex_print_profile_fix ;;
             *)            echo "  Nyia cannot read the list of loaded AppArmor profiles on this host, so codex_sandbox=auto cannot choose the profile."
                           _nyia_codex_req_check_by_hand
                           echo "  Then launch with --codex-sandbox apparmor." ;;

@@ -197,8 +197,10 @@ mesh_inbox_take() {   # <spool root> <reviewer> <id> <stage dir> <base = project
 # Record, then publish the status (record-before-act). $1 log dir, $2 root, $3 reviewer, $4 id,
 # $5 state, $6 cause, $7 audit text.
 _mib_finish() {
-    _mesh_audit "$1" "$4" "$7" || return 1
-    mesh_status_write "$2" "$3" "$4" "$5" "$6" || _mesh_audit "$1" "$4" "worker: status write FAILED ($5/$6)" || true
+    local sev=INFO
+    [[ "$5" == done ]] || sev=WARN
+    _mesh_audit "$1" "$4" "$sev" mesh.task.finished "$7" || return 1
+    mesh_status_write "$2" "$3" "$4" "$5" "$6" || _mesh_audit "$1" "$4" ERROR mesh.task.status_write_failed "worker: status write FAILED ($5/$6)" || true
 }
 
 # Serve ONE acked entry from <stage>. The bytes reviewed and signed are the entry's (MIB_SNAP/MIB_SHA).
@@ -223,11 +225,11 @@ _mib_serve_one() {
     # Plan 439 R15: handed back through the outbox, never written into the project. The status
     # `screening` says the review now waits for the review screen.
     if round=$(mesh_write_review_outbox "$MIB_ENV" "$result" "$base" "$MIB_SHA" "${_MESH_RESULT_SHA:-}" "$root"); then
-        _mesh_audit "$log" "$id" "worker: served -> screening (round ${round%%$'\n'*} handed to the review screen)" || return 1
+        _mesh_audit "$log" "$id" INFO mesh.task.served "worker: served -> screening (round ${round%%$'\n'*} handed to the review screen)" || return 1
         # Plan 432 R9: delivered, but never as a clean review when a command it tried was blocked.
         if [[ "$a" == codex ]] && mesh_codex_command_blocked "$result" "${_MESH_SERVE_ERR:-}"; then
             cause=reviewer-command-blocked
-            _mesh_audit "$log" "$id" "worker: the review tried a command the host blocked (cause=$cause)" || return 1
+            _mesh_audit "$log" "$id" WARN mesh.task.command_blocked "worker: the review tried a command the host blocked (cause=$cause)" || return 1
         fi
         mesh_status_write "$root" "$a" "$id" screening "$cause" || true
     else
@@ -260,14 +262,14 @@ _mib_handle() {   # <assistant> <base> <root> <log dir> <id> <budget>
     # at once and burn every task slot (code review S4) - stop instead.
     if ! mesh_inbox_ack "$root" "$a" "$id"; then
         if [[ -e "$root/acks/$a/$id" || -L "$root/acks/$a/$id" ]]; then
-            _mesh_audit "$log" "$id" "worker: already acked - skipped"; return $?
+            _mesh_audit "$log" "$id" INFO mesh.task.already_acked "worker: already acked - skipped"; return $?
         fi
-        _mesh_audit "$log" "$id" "worker: ack FAILED (acks/ not writable?) - stopping" || true
+        _mesh_audit "$log" "$id" ERROR mesh.task.ack_failed "worker: ack FAILED (acks/ not writable?) - stopping" || true
         _MIB_STOP=error; return 1
     fi
     stage=$(_mesh_stage_dir "$base") || { _mib_finish "$log" "$root" "$a" "$id" failed internal "worker: no private stage dir"; return $?; }
     if mesh_inbox_take "$root" "$a" "$id" "$stage" "$base"; then
-        _mesh_audit "$log" "$id" "worker: took plan $MIB_PLAN sha $MIB_SHA from $MIB_FROM" || rc=1
+        _mesh_audit "$log" "$id" INFO mesh.task.taken "worker: took plan $MIB_PLAN sha $MIB_SHA from $MIB_FROM" || rc=1
         (( rc )) || _mib_serve_one "$a" "$base" "$root" "$log" "$id" "$stage" "$budget" || rc=1
     else
         _mib_finish "$log" "$root" "$a" "$id" refused "${MIB_CAUSE:-internal}" "worker: entry refused (${MIB_CAUSE:-internal})" || rc=1
@@ -295,16 +297,16 @@ mesh_inbox_worker_run() {   # <assistant> <base> <root> <log dir> <run number>
     _mib_attached && (( max_min < 1 )) && max_min=1
     start=$(_mesh_now); last=$start
     mesh_worker_status_write "$root" "$a" up none || true
-    _mesh_audit "$log" "-" "worker($a): start max_tasks=$max_tasks max_min=$max_min idle=${idle_s}s run=$n" \
+    _mesh_audit "$log" "-" INFO mesh.worker.start "worker($a): start max_tasks=$max_tasks max_min=$max_min idle=${idle_s}s run=$n" \
         || { _MIB_EXIT_WHY=audit-broken; return 1; }
     while true; do
         [[ -z "${_MESH_AUDIT_BROKEN:-}" ]] || break      # never work untraced (313g R10 cl.3)
         now=$(_mesh_now)
         mesh_worker_status_write "$root" "$a" up none || true
-        (( processed >= max_tasks )) && { why=max-tasks; _mesh_audit "$log" "-" "worker: max-tasks reached"; break; }
-        (( now - start >= max_min * 60 )) && { why=max-minutes; _mesh_audit "$log" "-" "worker: max-minutes reached"; break; }
+        (( processed >= max_tasks )) && { why=max-tasks; _mesh_audit "$log" "-" INFO mesh.worker.stop "worker: max-tasks reached"; break; }
+        (( now - start >= max_min * 60 )) && { why=max-minutes; _mesh_audit "$log" "-" INFO mesh.worker.stop "worker: max-minutes reached"; break; }
         if ! id=$(mesh_inbox_next "$root" "$a"); then
-            (( now - last >= idle_s )) && { why=idle; _mesh_audit "$log" "-" "worker: idle drained"; break; }
+            (( now - last >= idle_s )) && { why=idle; _mesh_audit "$log" "-" INFO mesh.worker.stop "worker: idle drained"; break; }
             _mesh_sleep "$poll_s"; continue
         fi
         processed=$((processed + 1)); last=$(_mesh_now)
@@ -314,8 +316,7 @@ mesh_inbox_worker_run() {   # <assistant> <base> <root> <log dir> <run number>
     done
     _MIB_EXIT_WHY="${why:-error}"
     [[ -z "${_MESH_AUDIT_BROKEN:-}" ]] || _MIB_EXIT_WHY=audit-broken
-    mesh_rotate_log "$log" || true
-    _mesh_audit "$log" "-" "worker($a): exit processed=$processed why=$_MIB_EXIT_WHY run=$n" || true
+    _mesh_audit "$log" "-" INFO mesh.worker.exit "worker($a): exit processed=$processed why=$_MIB_EXIT_WHY run=$n" || true
     [[ -z "${_MESH_AUDIT_BROKEN:-}" ]] || { _MIB_EXIT_WHY=audit-broken; _mesh_err "mesh worker: this run was UNAUDITABLE"; return 1; }
     case "$_MIB_EXIT_WHY" in idle|max-tasks|max-minutes) return 0 ;; esac
     return 1
@@ -352,10 +353,10 @@ mesh_inbox_worker_loop() {
         if (( rc != 0 )) || ! _mib_attached; then _mib_worker_end "$root" "$a" "$_MIB_EXIT_WHY"; return "$rc"; fi
         fast=$(_mib_fast_streak "$fast" "$t0")
         if (( fast >= MIB_FAST_RUNS_MAX )); then
-            _mesh_audit "$log" "-" "worker($a): $fast runs in a row ended within ${MIB_FAST_RUN_SECONDS}s - stopping (restart-loop)" || true
+            _mesh_audit "$log" "-" ERROR mesh.worker.restart_loop "worker($a): $fast runs in a row ended within ${MIB_FAST_RUN_SECONDS}s - stopping (restart-loop)" || true
             _mib_worker_end "$root" "$a" restart-loop; return 1
         fi
-        _mesh_audit "$log" "-" "worker($a): run $n ended ($_MIB_EXIT_WHY), starting run $((n + 1))" \
+        _mesh_audit "$log" "-" INFO mesh.worker.restart "worker($a): run $n ended ($_MIB_EXIT_WHY), starting run $((n + 1))" \
             || { _mib_worker_end "$root" "$a" audit-broken; return 1; }
         _mesh_sleep "$MIB_RESTART_PAUSE_SECONDS"
         n=$((n + 1))

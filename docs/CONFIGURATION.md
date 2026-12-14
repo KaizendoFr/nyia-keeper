@@ -35,6 +35,9 @@ nyia config global  [assistant] key=value   # write global scope
 | `codex_sandbox` | `NYIA_CODEX_SANDBOX` | `auto` \| `bwrap` \| `apparmor` | **global scope only**: Codex's own sandbox in safe mode — see [Codex on hosts that restrict user namespaces](#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox). Also `--codex-sandbox` for one launch |
 | `role` | `NYIA_ROLE` | role name: lower-case letters, digits and `-`, a letter first, 32 characters at most | the role of the sessions: `dev` (default), `devops`, `sysadmin`, `dba`, `general` or your own role file. Reads project global > global > `dev`; `--role <name>` wins for one launch; an empty value removes the choice. The value only names a file: a project role file needs your approval on each host. A name with no usable file gives one warning and `dev`. See [Roles](ROLES.md) |
 | `screen_model` | `NYIA_SCREEN_MODEL` | a model id or alias (letters, digits, `.` `_` `:` `-`, 64 characters at most), `default`, or empty | **global scope only, per assistant** (`nyia config global claude screen_model=<id>`, `nyia config global codex screen_model=<id>`): the model of the first call of every mesh screen made with that supplier. Empty = the built-in small model (claude `haiku`, codex `gpt-6-luna`); `default` = the account's default model. A project file that names it is ignored with one notice at launch. A value of another shape stops a `--reviewer` launch. A model outside the measured lists is used, and its verdicts are marked `calibrated=0` in `nyia mesh why` |
+| `network_egress_policy` | `NYIA_NETWORK_EGRESS_POLICY` | `off` \| `restrict-local` | LAN egress restriction of the container, Linux only; default `off`. A project value that lowers your global `restrict-local` needs your approval (see "Project values that weaken a session") |
+| `git_history_cutoff` | `NYIA_GIT_HISTORY_CUTOFF` | a date `YYYY-MM-DD` or a tag (never a commit SHA) | limits the git history the assistant sees; unset = full history. Reviewed with `nyia git-history` |
+| `addons_enabled` | `NYIA_ADDONS_ENABLED` | `true` \| `false` | host add-ons usable, default `false`; a project value needs your approval |
 | `auth_profile` | `NYIA_AUTH_PROFILE` | profile-name slug | **global scope only**; selects the active profile — a separate account; content is inherited from your default unless the profile is a persona — see [Profiles](PROFILES.md). Also settable per-command with `--profile <name>` |
 
 **Host-only, hand-edited:** `NYIA_EXCLUSIONS_DEEP_SCAN=true` in the global `~/.config/nyiakeeper/config/nyia.conf` makes every launch also search inside dependency directories for exclusions (see [Mount Exclusions](MOUNT_EXCLUSIONS.md), "Deep scan"). It is not a `nyia config` key and no project tier is read for it: a session can write the project files.
@@ -63,7 +66,10 @@ personas and prompt overlays, never config values.)
 ### Log level (`log_level`)
 
 Plan 453. How much the **host launcher** prints. It does not change what the launcher decides, only what it
-shows. Container output (entrypoints, hooks, MCP servers) is not covered yet.
+shows. Since Plan 460 the host forwards the effective level to the container as `NYIA_LOG_LEVEL`, and the
+container's start-up lines follow it: the Git Status block (printed once), the work-branch lines and the
+`[SKILLS]`/`[AGENTS]` notices appear at `debug` only. Errors and warnings in the container are unchanged.
+Hooks and MCP servers are not covered yet.
 
 | Level | Prints |
 |---|---|
@@ -79,7 +85,7 @@ never read for this key: it is committed, and a teammate or a repo could lower t
 warnings. `-v` and `NYIA_DEBUG=true` also switch on the diagnostics printed before the project trust gate; a
 `log_level` from a project or global file applies after the trust gate. `NYIA_DEBUG=true` together with
 `NYIA_LOG_LEVEL=critical` gives `debug`; the container still gets `NYIA_DEBUG` only when it is `true`, exactly
-as before.
+as before, and always gets `NYIA_LOG_LEVEL` set to one of the three names.
 
 An invalid value (in a file or in `NYIA_LOG_LEVEL`) gives `critical` and one fixed warning that never repeats
 the value. An empty `NYIA_LOG_LEVEL` counts as unset. `nyia config project|global log_level=<bad>` is
@@ -89,8 +95,10 @@ refused.
 directory missing, creating: ..." appears at `warning` and `debug`; the image-selection line "Image selection:
 Using ..." and the auto-initialized-exclusions line appear at `debug` only, and only when debug comes from
 `-v`, `NYIA_DEBUG=true` or `NYIA_LOG_LEVEL=debug`: they print before the config files are read, so
-`log_level=debug` in a file does not show them. Every other (legacy) message still
-prints at every level until it is moved. `nyia config list` shows the effective level and its source.
+`log_level=debug` in a file does not show them. Plan 460 moved the launch progress lines (image found,
+project, branch, image, project hash, config dir, user, "Starting interactive session", the launch id and
+audit path, the reviewer and screen progress, the `Codex sandbox:` line unless auto chose `apparmor`) to
+`debug`. Every other (legacy) message still prints at every level until it is moved. `nyia config list` shows the effective level and its source.
 
 ### Codex on hosts that restrict user namespaces (`codex_sandbox`)
 
@@ -102,16 +110,22 @@ says so with a red line when the session starts and again when it ends, each wit
 |---|---|
 | `auto` (default) | `apparmor` when the host restricts user namespaces **and** Nyia's profile is loaded; otherwise `bwrap` |
 | `bwrap` | today's arguments: `seccomp=unconfined` only. Codex's sandbox works on an open host only |
-| `apparmor` | also `--security-opt apparmor=nyia-codex-userns`. The launch stops, with the exact `sudo` line, when the profile is not loaded |
+| `apparmor` | also `--security-opt apparmor=nyia-codex-userns`. The launch stops, with the exact `sudo` lines, when the profile is not loaded |
 
-Fix once (needs root; Nyia never runs `sudo` for you):
+Fix once (needs root; Nyia never runs `sudo` for you). `nyia-codex --check-requirements` prints these two
+lines with the exact path of your install, without launching anything:
 
 ```bash
-sudo apparmor_parser -r ~/.local/docker/codex/apparmor/nyia-codex-userns
+sudo cp -n ~/.local/docker/codex/apparmor/nyia-codex-userns /etc/apparmor.d/nyia-codex-userns
+echo '<sha256 printed by Nyia>  /etc/apparmor.d/nyia-codex-userns' | sha256sum -c && sudo apparmor_parser -r /etc/apparmor.d/nyia-codex-userns
 ```
 
-The launch prints the exact path for your install. Load it again after a reboot unless you also copy the file to
-`/etc/apparmor.d/`. With the profile loaded, `auto` picks it up by itself and the launch says
+Line 1 copies the profile into `/etc/apparmor.d/`, which the system loads at every boot, and never overwrites a
+file already there. Line 2 loads it now, and only when the copy in `/etc/apparmor.d/` has the sha256 of Nyia's
+profile (Nyia stores it, and refuses to print line 1 when its own file was modified). If line 2 reports
+`FAILED`, the file in `/etc/apparmor.d/` is not Nyia's profile: remove or replace it yourself. A profile loaded
+with `apparmor_parser -r` from another path is gone after a reboot. In a dev checkout, Nyia adds a line: the file
+is in your checkout, which AI sessions can edit, so check `git diff` and `git log` on it first. With the profile loaded, `auto` picks it up by itself and the launch says
 `Codex sandbox: apparmor (source: default, auto: host restricts user namespaces)`.
 
 Tiers: `--codex-sandbox` > `NYIA_CODEX_SANDBOX` in the launch environment > global `codex.conf` > global
@@ -194,8 +208,8 @@ AppArmor is the Linux security module that Ubuntu uses to confine programs. Load
   screens) run without Docker's default seccomp filter (the list of system calls a container may use), with or
   without the profile; so does a codex debug shell (`--shell`), in every mode. A codex session in `full` mode keeps
   Docker's filter. This is true since Plan 432: codex's sandbox needs those calls.
-- **How long it lasts.** A profile loaded with `apparmor_parser -r` stays until the next reboot. To keep it, copy
-  the file to `/etc/apparmor.d/`. To remove it now: `sudo apparmor_parser -R <the same file>`; and delete the
+- **How long it lasts.** A profile loaded with `apparmor_parser -r` from another path stays until the next reboot;
+  the two lines above copy it to `/etc/apparmor.d/` first, so it is loaded at every boot. To remove it now: `sudo apparmor_parser -R <the same file>`; and delete the
   copy in `/etc/apparmor.d/` if you made one.
 
 ### Project values that weaken a session need your approval (Plan 388)

@@ -59,6 +59,7 @@ MESH_REVIEWER_IMAGES=""      # space-separated <cli>=<image> pairs (--reviewer-i
 MESH_REVIEWER_FLAVORS=""     # space-separated <cli>=<flavor> pairs (--reviewer-flavor)
 MESH_LAST_REVIEWER=""        # the --reviewer the next --reviewer-image/--reviewer-flavor binds to
 export SHELL_MODE="false"
+export WEB_MODE="false"   # Plan 459: --web (T3 Code web UI, nyia-claude and nyia-opencodev2)
 export SET_API_KEY="false"
 export SETUP_MODE="false"
 export LIST_IMAGES="false"
@@ -238,6 +239,7 @@ get_assistant_arg_desc() {
         "--mcp-auth") echo "Authenticate an OAuth MCP server (opencode, native Linux only)" ;;
         "--set-api-key") echo "Helper to set OpenAI API key for team plan users" ;;
         "--disable-exclusions") echo "Disable mount exclusions for this session" ;;
+        "--web") echo "Start T3 Code (web UI) beside the session; claude and opencodev2 only, loopback only (Plans 459, 463)" ;;
         "--hide") echo "Keep Nyia's ignore rules out of the tracked .gitignore for this launch (hide_footprint=local)" ;;
         "--force-old-image") echo "Start an image older than this Nyia needs, for this launch only (UNSAFE: names the missing guards)" ;;
         "--prompt,-p") echo "Explicit user prompt (deprecated flag, use interactive mode)" ;;
@@ -254,7 +256,7 @@ get_assistant_arg_desc() {
 
 # Get all assistant arguments (for iteration)
 get_assistant_args() {
-    echo "--image --profile --role --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --launch-id --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --force-old-image --agent --list-agents --list-skills --rag --rag-verbose"
+    echo "--image --profile --role --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --launch-id --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --web --force-old-image --agent --list-agents --list-skills --rag --rag-verbose"
 }
 
 # Get description for dispatcher arguments
@@ -269,7 +271,7 @@ get_dispatcher_arg_desc() {
         "workspace") echo "This project's multi-repository workspace (init, edit, status)" ;;
         "addon") echo "Host add-ons: list, show and run team and own scripts on this machine" ;;
         "protected-config") echo "Which config files of an assistant are read-only in sessions, and where to edit them" ;;
-        "mesh") echo "Cross-assistant review mesh (post, status, log)" ;;
+        "mesh") echo "Internal review plumbing used by auto-review (not listed in help, Plan 460)" ;;
         "profile") echo "Manage profiles: list, create (auth-only account, or --persona for its own content)" ;;
         "plans") echo "Manage the plan store: migrate flat plans to per-plan directories, show layout" ;;
         "todo") echo "Print the generated plan inventory (--write to refresh .nyiakeeper/todo.md)" ;;
@@ -284,7 +286,7 @@ get_dispatcher_arg_desc() {
 
 # Get all dispatcher arguments (for iteration)
 get_dispatcher_args() {
-    echo "config list status ps restart exclusions workspace addon protected-config mesh profile plans todo git-history update rollback completions logo"
+    echo "config list status ps restart exclusions workspace addon protected-config profile plans todo git-history update rollback completions logo"
 }
 
 # === HELP SYSTEM ===
@@ -311,6 +313,7 @@ Assistant Access (use direct commands):
   nyia-claude                                    # Start Claude session
   nyia-codex                                     # Start Codex session
   nyia-opencode                                 # Start OpenCode session
+  nyia-vibe                                      # Start Vibe session
 
 Global Options:
 EOF
@@ -441,6 +444,8 @@ EOF
 Operations:
   --shell                  # Interactive bash in container
   --login                  # Authenticate assistant
+  --force                  # With --login: bypass the authentication check
+  --prompt, -p <text>      # Start the session with this first prompt
   --mcp-auth [name]        # OAuth an MCP server (opencode, native Linux only)
   --status                 # Show current config & overlays
 Branch Strategy (default: work on current branch):
@@ -483,32 +488,24 @@ Flavors:
 
 Power User:
   --build-custom-image     # Build custom image with overlays
+  --egress                 # Build the egress-hardened variant (with --build-custom-image)
   --no-cache               # Force rebuild without cache
 EOF
 
-    # Plan 313a: the mesh flags are PARSED (see the --mesh-worker case) and each has a description in
-    # get_assistant_arg_desc, but they were never listed here — so `--help` never showed them. That is
-    # the same defect ccac9ee fixed for --mcp-auth, and it is worse than cosmetic: a flag that works
-    # and cannot be discovered is indistinguishable from one that does not exist. TESTBOOK-mesh.md
-    # used `--help | grep mesh-worker` as its "am I on a dev build?" probe, which could never pass.
+    # Plan 460 R9a: the auto-review flags only. The --mesh-* flags stay parsed (the reviewer launcher and
+    # the dev tools use them; get_assistant_arg_desc keeps their text) but are internal plumbing (Plan 457
+    # owner decision), so --help does not list them. The reviewer names are the REVIEWER_V1_SET of
+    # lib/reviewer-launcher.sh; tests/bats/test_help_doc_coherence.bats checks they agree.
     cat << EOF
 
-Mesh / auto-review:
-  --reviewer <nyia-cli>    # Launch a headless reviewer peer with this session, e.g. --reviewer nyia-codex
-                           #   (nyia-codex | nyia-claude; the bare name works too; repeatable; Plan 313f)
+Auto-review:
+  --reviewer <cli>         # Attach a second assistant that reviews your plans and code: codex | claude
+                           #   (nyia-codex works too; repeatable). See docs/AUTOREVIEW.md
   --reviewer-image <ref>   # Image for the PRECEDING --reviewer (same meaning as --image)
   --reviewer-flavor <name> # Flavor for the PRECEDING --reviewer (same meaning as --flavor, custom flavors included)
                            #   Default: the reviewer's own default image; if you pass --image for the
                            #   session, the reviewer follows it (nyiakeeper/claude:X -> nyiakeeper/codex:X)
-  --reviewer-strict        # Abort unless every --reviewer peer comes up (default: strict only when N=1)
-                           #   Every --reviewer session also starts two kinds of SCREEN (no project
-                           #   mount, one tool-less call of the CLI per document): each reviewer's
-                           #   supplier screens the plans sent to it, this session's supplier screens
-                           #   the reviews that come back. No screens, no session. A reason is never
-                           #   shown to an agent: nyia mesh why (host only).
-  --mesh-worker            # Run headless as a cross-assistant mesh reviewer (Plan 313a)
-  --mesh-max-tasks <n>     # Stop after n tasks (bounds one worker run)
-  --mesh-max-minutes <n>   # Stop after n minutes (bounds one worker run; --reviewer passes it to peers)
+  --reviewer-strict        # Abort unless every --reviewer comes up (default: strict only when there is one)
 EOF
 
     # Add prompt customization help
@@ -519,12 +516,14 @@ EOF
 Configuration:
   --disable-exclusions     # Disable mount exclusions
   --hide                   # Hide Nyia's footprint: ignore rules in .git/info/exclude (this launch)
+  --web                    # Start T3 Code (web UI) beside the session; nyia-claude or nyia-opencodev2, --command-mode full, loopback only
   --force-old-image        # UNSAFE, this launch only: start an image older than this Nyia needs
                            #   (session-config label too low). It prints the guards the image lacks,
                            #   e.g. below 3 placeholder commits are NOT blocked. Never set by config.
   --image <tag>           # Use specific image
   --profile <name>        # Named profile: separate account (auth-only keeps your content)
   --check-requirements    # Check system requirements
+  --skip-checks           # Skip the automatic requirements check at launch
   --setup                 # Interactive setup (OpenCode)
   --set-api-key           # Helper to set API key
 
@@ -538,6 +537,7 @@ EOF
 
 Global Options:
   --help, -h              # Show this help
+  --version, -V           # Show installed version and exit
   --verbose, -v           # Verbose output (log_level debug)
   --path <dir>           # Work on different project
 
@@ -845,6 +845,10 @@ parse_assistant_args() {
                 export NYIA_HIDE_FOOTPRINT_CLI="local"
                 shift
                 ;;
+            --web)
+                export WEB_MODE="true"
+                shift
+                ;;
             --force-old-image)
                 NYIA_FORCE_OLD_IMAGE_CLI="true"
                 shift
@@ -1074,6 +1078,7 @@ parse_args() {
     MESH_REVIEWERS=""; MESH_REVIEWER_STRICT="false"
     MESH_REVIEWER_IMAGES=""; MESH_REVIEWER_FLAVORS=""; MESH_LAST_REVIEWER=""
     export SHELL_MODE="false"
+    export WEB_MODE="false"
     export SET_API_KEY="false"
     export SETUP_MODE="false"
     export LIST_FLAVORS="false"
@@ -1148,6 +1153,32 @@ validate_args() {
         fi
     fi
     
+    # Plan 459: --web is a plain interactive launch with another front end. Nothing that replaces the
+    # session (a prompt, a shell, a login, a build, a reviewer peer) can share it.
+    if [[ "${WEB_MODE:-false}" == "true" ]]; then
+        local _web_conflict=""
+        [[ "$SHELL_MODE" == "true" ]] && _web_conflict="--shell"
+        [[ -n "$USER_PROMPT" ]] && _web_conflict="--prompt"
+        [[ "$LOGIN_ONLY" == "true" ]] && _web_conflict="--login"
+        [[ "${BUILD_IMAGE:-false}" == "true" ]] && _web_conflict="--build"
+        [[ "${BUILD_CUSTOM_IMAGE:-false}" == "true" ]] && _web_conflict="--build-custom-image"
+        [[ "$MESH_WORKER" == "true" ]] && _web_conflict="--mesh-worker"
+        [[ -n "$MESH_REVIEWERS" ]] && _web_conflict="--reviewer"
+        [[ "${MCP_AUTH_MODE:-false}" == "true" ]] && _web_conflict="--mcp-auth"
+        [[ "$SET_API_KEY" == "true" ]] && _web_conflict="--set-api-key"
+        [[ "$SETUP_MODE" == "true" ]] && _web_conflict="--setup"
+        # Flags that shape the claude TERMINAL session only: T3 starts its own claude from the policy, which
+        # carries neither the persona nor the RAG server, so the UI would silently lack them. Refused, never
+        # ignored. (--base-branch without --work-branch ran in the container's start-up, which --web now runs
+        # like a plain launch: it is no longer refused.)
+        [[ -n "${NYIA_AGENT:-}" ]] && _web_conflict="--agent"
+        [[ "${ENABLE_RAG:-false}" == "true" ]] && _web_conflict="--rag"
+        if [[ -n "$_web_conflict" ]]; then
+            echo "Error: --web cannot be combined with $_web_conflict" >&2
+            exit 1
+        fi
+    fi
+
     # Validate dev mode (only with build)
     if [[ "$DEV_MODE" == "true" && "$BUILD_IMAGE" != "true" ]]; then
         echo "Error: --dev can only be used with --build" >&2
