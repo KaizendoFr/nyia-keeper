@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
 # Copyright (c) 2024 Nyia Keeper Contributors
 
-# `nyia ps` and `nyia restart` (Plan 421). Host only: plain `docker ps` / `docker inspect` /
+# `nyia ps`, `nyia web` and `nyia restart` (Plans 421, 459). Host only: plain `docker ps` / `docker inspect` /
 # `docker restart`, nothing runs in a container. Sourced by BOTH dispatchers (bin/nyia and the
 # generated runtime nyia), after common-functions.sh.
 #
@@ -295,6 +295,37 @@ nyia_ps() {
     done
 }
 
+# nyia_web_list — the running --web sessions with their address (no secret: an unpaired browser gets T3's empty
+# page). Selected by the owner label and org.nyia.web=<port>, which the launcher sets (lib/web-launch.sh).
+nyia_web_list() {
+    _NYIA_PS_CMD=web
+    command -v docker >/dev/null 2>&1 || { _ps_err "docker not found"; return 1; }
+    _ps_need_libs || return 1
+    local rows id port now i w=7 p
+    local -a c_proj=() c_asst=() c_url=() c_up=()
+    rows="$(docker ps --no-trunc --filter "label=org.nyia.owner=nyia-keeper" --filter "label=org.nyia.web" \
+        --format '{{.ID}} {{.Label "org.nyia.web"}}' 2>/dev/null)" \
+        || { _ps_err "cannot list containers (docker ps failed; is the Docker daemon running?)"; return 1; }
+    now="$(date +%s)"
+    while read -r id port; do
+        [[ "$id" =~ ^[0-9a-f]{64}$ && "$port" =~ ^[1-9][0-9]{3,4}$ ]] && (( port <= 65535 )) || continue
+        _ps_inspect "$id" || continue                    # it ended meanwhile
+        p="$(_ps_show "${PS_PROJECT:-?}")"
+        c_proj+=("$p"); (( ${#p} > w )) && w=${#p}
+        c_asst+=("$(_ps_show "$(_ps_assistant_word)")")
+        c_url+=("http://127.0.0.1:$port"); c_up+=("$(_ps_uptime "$PS_STARTED" "$now")")
+    done <<< "$rows"
+    if (( ${#c_proj[@]} == 0 )); then
+        echo "No web UI is running. Start one in a project: nyia-claude --web --command-mode full"
+        return 0
+    fi
+    printf "%-22s  %-${w}s  %-10s  %s\n" ADDRESS PROJECT ASSISTANT UPTIME
+    for i in "${!c_proj[@]}"; do
+        printf "%-22s  %-${w}s  %-10s  %s\n" "${c_url[$i]}" "${c_proj[$i]}" "${c_asst[$i]}" "${c_up[$i]}"
+    done
+    echo "Open an address in the browser you paired with that project. A new browser needs the link printed when the session started (once, 5 minutes): restart the session to get a new one."
+}
+
 # nyia_restart <name|id> — R3b, in this order: (1) inspect once, keep the full ID; (2) owner exactly
 # nyia-keeper and role exactly sentinel-watch; (3) the container's image ID = the sentinel image ID
 # this host would launch; (4) `docker restart <ID>`, never the name. 1 = nothing restarted, 2 = the
@@ -359,6 +390,7 @@ Nyia Keeper containers
 
 Usage:
   nyia ps                      List Nyia's running containers
+  nyia web                     List the running web UIs (--web sessions) and their address
   nyia restart <name|ID>       Restart a plan sentinel (watch mode); every other role is refused
 
 Columns of nyia ps:
@@ -377,6 +409,14 @@ handle_ps_command() {
         help|--help|-h) ps_help; return 0 ;;
         "") nyia_ps ;;
         *) _NYIA_PS_CMD=ps; _ps_err "takes no arguments (see nyia ps --help)"; return 1 ;;
+    esac
+}
+
+handle_web_command() {
+    case "${1:-}" in
+        help|--help|-h) ps_help; return 0 ;;
+        "") nyia_web_list ;;
+        *) _NYIA_PS_CMD=web; _ps_err "takes no arguments (see nyia web --help)"; return 1 ;;
     esac
 }
 

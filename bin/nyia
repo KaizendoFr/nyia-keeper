@@ -462,7 +462,7 @@ case "${1:-help}" in
         handle_todo_command "$@"
         exit $?
         ;;
-    ps|restart)
+    ps|web|restart)
         # Nyia's containers (Plan 421): list them; restart only the plan sentinel. Handler lives in
         # the shipped lib, shared with bin/nyia.
         _psc_cmd="$1"; shift
@@ -592,6 +592,7 @@ case "${1:-help}" in
         echo "  nyia list                   # List available assistants"
         echo "  nyia status                 # Show system status and information"
         echo "  nyia ps                     # List Nyia's running containers"
+        echo "  nyia web                    # List the running web UIs and their address"
         echo "  nyia restart <name|ID>      # Restart a plan sentinel (other roles are refused)"
         echo "  nyia config <command>       # Configure system settings"
         echo "  nyia clean                  # Clean old Docker images"

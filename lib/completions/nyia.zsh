@@ -29,6 +29,7 @@ _nyia() {
         'list:List all available assistants'
         'status:Show global Nyia Keeper status'
         'ps:List Nyia running containers'
+        'web:List the running web UIs and their address'
         'restart:Restart a plan sentinel container'
         'clean:Clean up old development images'
         'completions:Generate shell auto-completion scripts (bash, zsh)'

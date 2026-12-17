@@ -549,9 +549,24 @@ nyia_web_alias_check() {
 # ---- port (R4) --------------------------------------------------------------------------------------
 _nyia_web_port_busy() { ( exec 3<>"/dev/tcp/127.0.0.1/$1" ) 2>/dev/null; }
 
+# nyia_web_fixed_port <project hash> - the same port at every launch of a project (owner 2026-12-17): T3's browser
+# cookie is named after the port, so a paired browser stays paired for its 30 days (measured on T3 0.1.16, real
+# Chromium). Computed, never stored. 20000-32767 stays below Linux's outgoing range (32768 and up).
+nyia_web_fixed_port() {
+    local crc _rest
+    read -r crc _rest < <(printf '%s' "${1:-}" | cksum) || return 1
+    [[ "$crc" =~ ^[0-9]{1,10}$ ]] || return 1
+    printf '%s' $(( 20000 + crc % 12768 ))
+}
+
+# nyia_web_pick_port [project hash] - the project's fixed port when it is free, else a random one, with one line.
 nyia_web_pick_port() {
     local i p
     NYIA_WEB_PORT=""
+    if [[ -n "${1:-}" ]] && p=$(nyia_web_fixed_port "$1"); then
+        if ! _nyia_web_port_busy "$p"; then NYIA_WEB_PORT="$p"; return 0; fi
+        _nyia_web_info "Web UI: this project's usual address, http://127.0.0.1:$p, is already in use (another web session of this project, or another program). This launch uses another address: pair again with its link."
+    fi
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
         p=$((20000 + RANDOM % 30000))
         if ! _nyia_web_port_busy "$p"; then NYIA_WEB_PORT="$p"; return 0; fi
@@ -663,7 +678,7 @@ nyia_web_prepare() {
     chmod 0600 -- "$pol"
     # Plan 463 R4: the written file is read back; a policy without the prompt or the hosted-model block never runs.
     nyia_web_policy_verify "$pol" "$cli" "$prompt" "$model" "$ws" "$@" || { nyia_web_cleanup; return 1; }
-    nyia_web_pick_port || { nyia_web_cleanup; return 1; }
+    nyia_web_pick_port "$hash" || { nyia_web_cleanup; return 1; }
     NYIA_WEB_RUN_ARGS=(
         --log-driver none
         -v "$NYIA_WEB_T3_DIR:$NYIA_WEB_C_T3_DIR:ro"
@@ -674,6 +689,7 @@ nyia_web_prepare() {
         -e T3CODE_NO_BROWSER=1
         -e NYIA_WEB=1
         -e "NYIA_WEB_PORT=$NYIA_WEB_PORT"
+        --label "org.nyia.web=$NYIA_WEB_PORT"            # `nyia web` lists the running ones by it
     )
     # The project path reaches the entrypoint as NYIA_PROJECT_PATH (set by run_docker_container for every
     # launch, the same $cpath); the state dir and the T3 binary are fixed constants in the entrypoint.

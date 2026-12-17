@@ -504,13 +504,14 @@ its own. See [Workspace Mode](WORKSPACE.md) for the conf format and the approval
 
 `nyia --path <dir> workspace <command>` works too; two different `--path` values are refused.
 
-### Containers (`nyia ps` / `nyia restart`)
+### Containers (`nyia ps` / `nyia web` / `nyia restart`)
 
 Nyia's running containers, on the host. Not a Docker CLI: for logs, use `docker logs <ID>`.
 
 | Command | Description |
 |---------|-------------|
 | `nyia ps` | List Nyia's running containers: ID, name, role, assistant, Docker state, health, uptime, image, project |
+| `nyia web` | List the running web UIs (`--web` sessions): address, project, assistant, uptime |
 | `nyia restart <name\|ID>` | Restart a plan sentinel (role `sentinel-watch`). Every other role is refused |
 
 - **Which containers.** Those labelled `org.nyia.owner=nyia-keeper`, plus those whose name starts with

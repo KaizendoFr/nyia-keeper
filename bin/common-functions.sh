@@ -6742,7 +6742,7 @@ run_docker_container() {
             return 1
         fi
         _web_run_args=("${NYIA_WEB_RUN_ARGS[@]}")
-        print_status "Web UI: T3 Code ${NYIA_WEB_T3_VERSION} on http://127.0.0.1:${NYIA_WEB_PORT} (this computer only). The one-time pairing URL is printed above the ${assistant_cli} prompt."
+        print_status "Web UI: T3 Code ${NYIA_WEB_T3_VERSION} on http://127.0.0.1:${NYIA_WEB_PORT} (this computer only; \`nyia web\` shows it again). A browser you already paired opens that address directly. For a new browser, a one-time pairing link is printed next."
         print_info "--web runs the normal start-up and the ${assistant_cli} terminal session; T3 runs beside it in the same container and stops when ${assistant_cli} exits."
         print_info "Not signed in yet? Run a plain nyia-${assistant_cli} once and sign in, then start --web again."
     fi

@@ -1306,7 +1306,7 @@ _maybe_offer_channel_rollback() {
         read -r answer || answer=""
         if [[ "$answer" =~ ^[Yy]$ ]]; then
             _write_update_cache "$pointer" "$current"
-            perform_update "$pointer" "$channel"
+            if perform_update "$pointer" "$channel"; then _stop_after_launch_update; fi
             return 0
         fi
         if ! printf '%s\n' "$pointer" > "$marker" 2>/dev/null; then
@@ -1320,6 +1320,14 @@ _maybe_offer_channel_rollback() {
     fi
     echo "   Install it with:  nyia update install ${pointer}" >&2
     return 0
+}
+
+# After an update at launch the running shell still holds the OLD code, and its files were just replaced: going on
+# would start one session of the old version (owner 2026-12-17). Stop here; the next run is the new version.
+_stop_after_launch_update() {
+    release_update_lock
+    echo "Nyia Keeper was updated. Run the same command again to start the new version." >&2
+    exit 0
 }
 
 check_for_updates_if_due() {
@@ -1395,7 +1403,7 @@ check_for_updates_if_due() {
             # User accepted — write cache so throttle window starts now
             _write_update_cache "$latest_version" "$current_version"
             # Pass the installed channel so perform_update preserves channel state.
-            perform_update "$latest_version" "$installed_channel"
+            if perform_update "$latest_version" "$installed_channel"; then _stop_after_launch_update; fi
         else
             # User declined — write only the check timestamp so throttle prevents
             # per-command spam, but don't cache version info. Re-prompts after interval.

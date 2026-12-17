@@ -266,6 +266,7 @@ get_dispatcher_arg_desc() {
         "list") echo "List available assistants (add --compact for one-line output)" ;;
         "status") echo "Show global Nyia Keeper status" ;;
         "ps") echo "List Nyia's running containers (role, health, uptime)" ;;
+        "web") echo "List the running web UIs (--web sessions) and their address" ;;
         "restart") echo "Restart a plan sentinel container (other roles are refused)" ;;
         "exclusions") echo "Manage mount exclusions for security" ;;
         "workspace") echo "This project's multi-repository workspace (init, edit, status)" ;;
@@ -286,7 +287,7 @@ get_dispatcher_arg_desc() {
 
 # Get all dispatcher arguments (for iteration)
 get_dispatcher_args() {
-    echo "config list status ps restart exclusions workspace addon protected-config profile plans todo git-history update rollback completions logo"
+    echo "config list status ps web restart exclusions workspace addon protected-config profile plans todo git-history update rollback completions logo"
 }
 
 # === HELP SYSTEM ===
@@ -603,7 +604,7 @@ parse_dispatcher_args() {
             exclusion)  COMMAND="exclusions";  shift; REMAINING_ARGS=("$@"); return 0 ;;   # singular aliases → canonical (334)
             plan)       COMMAND="plans";       shift; REMAINING_ARGS=("$@"); return 0 ;;
             completion) COMMAND="completions"; shift; REMAINING_ARGS=("$@"); return 0 ;;
-            config|list|status|ps|restart|clean|exclusions|workspace|addon|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
+            config|list|status|ps|web|restart|clean|exclusions|workspace|addon|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
                 COMMAND="$1"
                 shift
                 REMAINING_ARGS=("$@")

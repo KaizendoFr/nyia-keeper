@@ -17,9 +17,14 @@ OpenCode V2 (`nyia-opencodev2`) is in the Nyia Keeper dev checkout only: an inst
 2. Start the web launch: `nyia-claude --web --command-mode full`
 3. The terminal prints the line `Pairing URL: http://127.0.0.1:<port>/pair#token=...`. Open that address once in your
    browser: it ties that browser to this session. The project is already added in the UI.
-   With `nyia-opencodev2 --web` the launch then waits for Enter: OpenCode's terminal screen takes the whole
-   window and would hide that line. It starts by itself after 10 minutes.
+   The launch then waits for Enter, because the assistant's terminal screen takes the whole window and would
+   hide that line. The link works once, for 5 minutes; after 5 minutes the assistant starts by itself.
 4. The claude terminal session runs in the same terminal. When it ends, the container stops and T3 with it.
+
+**Next time, no link is needed.** Each project has its own fixed address, `http://127.0.0.1:<port>`, and the browser
+you paired stays paired for 30 days. Start the web launch, press Enter, then open that address (or your bookmark).
+`nyia web` on the host lists the running web UIs with their address; `/nyia-to-web` in the terminal session shows it too.
+When the address is already in use, the launch says so and uses another one: pair again with the link it prints.
 
 ## What you need to know
 
@@ -61,6 +66,10 @@ The other way works directly: a web chat is listed by `claude --resume` in a pla
 - Browsers do not separate cookies by port: after pairing, any other web server on `127.0.0.1` that this browser
   visits receives T3's session cookie. If you run local web servers you do not trust, use a separate browser
   profile for the web UI.
+- **Start the web launch first, then open the bookmark.** While a project's web UI is stopped, another program on this
+  computer (a process in another Nyia container too) could listen on its fixed address and receive the cookie of your
+  paired browser, then use it on that project's web UI later. To cancel every pairing of a project: close its web
+  launches and delete its state folder (line 9 above; this also deletes T3's own chat list for the project).
 - A lost pairing URL cannot be made again: end the launch and start it again.
 - The pairing data sits in T3's state folder, which processes in the container can read (same box, same user).
 - Your chats are claude's own sessions: a web chat can be resumed later with `claude --resume` in a plain launch.
