@@ -190,7 +190,7 @@ reviewer_image_identity_check() {
     expected=$(_rv_host_identity_lines) || return 1
     while read -r want name; do paths+=("$REVIEWER_IDENTITY_IMAGE_DIR/$name"); done <<< "$expected"
     NYIA_LABEL_ARGS=(); declare -F nyia_container_label_args >/dev/null 2>&1 && nyia_container_label_args helper   # Plan 421
-    answer=$(docker run --rm --network none ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} --entrypoint sha256sum "$image" "${paths[@]}" 2>/dev/null) || true
+    answer=$(docker run --rm --network none $(nyia_local_only_pull_args 2>/dev/null) ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} --entrypoint sha256sum "$image" "${paths[@]}" 2>/dev/null) || true
     while read -r want name; do
         got=$(awk -v path="$REVIEWER_IDENTITY_IMAGE_DIR/$name" '$2 == path || $2 == "*" path { print $1; exit }' <<< "$answer")
         [[ "$got" == "$want" ]] || stale+=("$name")

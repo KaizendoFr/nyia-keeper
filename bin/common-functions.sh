@@ -3281,7 +3281,7 @@ NYIA_ROLE_NAME=""            # the role
 NYIA_ROLE_SOURCE=""          # where its file came from: built-in | global | project
 NYIA_ROLE_FILE=""            # the verified host-private copy of that file (what the composer appends)
 NYIA_ROLE_PROJECT=""         # the project it was resolved for
-NYIA_ROLE_SELECTED_BY=""     # --role | project config | global config | default
+NYIA_ROLE_SELECTED_BY=""     # --role | project config | project shared config | global config | default
 NYIA_ROLE_SKIPPED=""         # the role name whose project file was left out as not approved ("" = none)
 
 # _nyia_role_global_dir — the user's own roles: <Nyia home>/roles (~/.config/nyiakeeper/roles).
@@ -3368,7 +3368,8 @@ _nyia_role_print_names() {
 }
 
 # nyia_role_resolve <project> [launch|check] — the role of a session (R14): the selector, then the lookup.
-#   Selector, first match wins: --role > project config `role` > global config `role` > dev.
+#   Selector, first match wins: --role > project config `role` > project shared config `role` > global
+#   config `role` > dev.
 #   Lookup for that name (R6):  project file (approved) > global file > built-in file.
 # Sets NYIA_ROLE_NAME, NYIA_ROLE_SOURCE, NYIA_ROLE_FILE (the verified host-private copy, kept until
 # nyia_role_cleanup), NYIA_ROLE_PROJECT and NYIA_ROLE_SELECTED_BY; prints "<name><TAB><source>".
@@ -3402,6 +3403,7 @@ nyia_role_resolve() {
         name="${r%%$'\t'*}"; label="${r#*$'\t'}"
         case "$label" in
             project-global*) by="project config" ;;
+            project-shared*) by="project shared config" ;;   # Plan 437 R15
             global*)         by="global config" ;;
             *)               name="" ;;
         esac
@@ -3478,10 +3480,55 @@ nyia_role_launch_prepare() {
     fi
     if [[ "$NYIA_ROLE_NAME" == "${NYIA_DEFAULT_ROLE:-dev}" && "$NYIA_ROLE_SOURCE" == "built-in" ]]; then
         print_verbose "Role: $NYIA_ROLE_NAME ($NYIA_ROLE_SOURCE)"
+    elif [[ "$NYIA_ROLE_SELECTED_BY" == "project shared config" ]]; then
+        # Plan 437 R15: a name that came from the committed file says so (a teammate's commit can change it).
+        print_status "Role: $NYIA_ROLE_NAME ($NYIA_ROLE_SOURCE, project shared config)"
     else
         print_status "Role: $NYIA_ROLE_NAME ($NYIA_ROLE_SOURCE)"
     fi
     return 0
+}
+
+# === FLAVOR DEFAULT (Plan 437) ===
+NYIA_FLAVOR_DEFAULT_SOURCE=""   # project config | project shared config | global config, when FLAVOR came from nyia.conf
+
+# nyia_apply_flavor_default <project> — once, right after the command line is parsed and before any code
+# reads FLAVOR: when no --flavor and no --image was typed, FLAVOR takes the `flavor` of nyia.conf (project >
+# project shared > global). So every path that reads FLAVOR (launch, --build, --build-custom-image, login,
+# --status) sees it. Not in a reviewer peer: its flavor is --reviewer-flavor, never the project's choice.
+# An invalid value gives ONE warning and no flavor: the next file is not tried, and the value is not echoed
+# (it comes from an untrusted file). Never fails the launch.
+nyia_apply_flavor_default() {
+    local project="${1:-}" r val label by
+    NYIA_FLAVOR_DEFAULT_SOURCE=""
+    [[ -z "${FLAVOR:-}" && -z "${DOCKER_IMAGE:-}" ]] || return 0
+    # A typed --base-image (dev builds) names the base itself and excludes a flavor: the key stays out.
+    [[ -z "${BASE_IMAGE_OVERRIDE:-}" ]] || return 0
+    [[ "${NYIA_MESH_PEER:-}" != "1" && "${MESH_WORKER:-}" != "true" ]] || return 0
+    _nyia_load_project_trust >/dev/null 2>&1 || return 0
+    declare -f nyia_resolve_flavor_config >/dev/null 2>&1 || return 0
+    r="$(nyia_resolve_flavor_config "$project" 2>/dev/null)" || return 0
+    val="${r%%$'\t'*}"; label="${r#*$'\t'}"
+    [[ -n "$val" ]] || return 0
+    case "$label" in
+        project-global) by="project config" ;;
+        project-shared) by="project shared config" ;;
+        global)         by="global config" ;;
+        *)              return 0 ;;
+    esac
+    if ! nyia_flavor_value_ok "$val"; then
+        print_warning "flavor in the $by is not a flavor name; no flavor is used (nyia-<assistant> --list-flavors)"
+        return 0
+    fi
+    FLAVOR="$val"; export FLAVOR
+    NYIA_FLAVOR_DEFAULT_SOURCE="$by"
+}
+
+# nyia_flavor_default_note — the ONE launch line when the flavor came from nyia.conf (R3). Nothing for a
+# typed --flavor or no flavor. A launch only: --status shows the image instead.
+nyia_flavor_default_note() {
+    [[ -n "${NYIA_FLAVOR_DEFAULT_SOURCE:-}" && -n "${FLAVOR:-}" ]] || return 0
+    print_status "Flavor: $FLAVOR ($NYIA_FLAVOR_DEFAULT_SOURCE)"
 }
 
 # nyia_role_release — the composition is over, or the launch gave up: the copy goes, and the EXIT handler
@@ -5822,6 +5869,7 @@ run_debug_shell() {
         "${NYIA_CFG_MOUNT_ARGS[@]}" \
         "${docker_env_args[@]}" \
         "${NYIA_LABEL_ARGS[@]}" \
+        $(nyia_local_only_pull_args) \
         --name "$container_name" \
         "$full_image_name" "${shell_cmd_args[@]+"${shell_cmd_args[@]}"}"
     declare -F nyia_gh_lock_release >/dev/null 2>&1 && nyia_gh_lock_release
@@ -6212,8 +6260,8 @@ run_docker_container() {
     local _web_on=false
     if [[ "${WEB_MODE:-false}" == "true" ]]; then
         _web_on=true
-        if [[ "${WORKSPACE_MODE:-false}" == "true" ]]; then
-            print_error "--web does not support workspace launches in this version"
+        # Plan 464: the list of assistants lives in lib/web-launch.sh
+        if [[ "${WORKSPACE_MODE:-false}" == "true" ]] && ! nyia_web_workspace_ok "$assistant_cli"; then
             cleanup_env_file
             return 1
         fi
@@ -6673,7 +6721,13 @@ run_docker_container() {
             return 1
         fi
         _web_hash="$(get_project_hash "$project_path")"
+        # Plan 464 R2: the same member list as NYIA_WORKSPACE_REPO_CPATHS of the terminal launch
+        local -a _web_members=()
+        if [[ "${WORKSPACE_MODE:-false}" == "true" && ${#WORKSPACE_REPOS[@]} -gt 0 ]]; then
+            mapfile -t _web_members < <(nyia_workspace_member_cpaths)
+        fi
         if ! nyia_web_prepare "$_web_home" "$_web_hash" "${NYIA_COMMAND_MODE:-safe}" "$container_path" "" "$assistant_cli" \
+                "${WORKSPACE_MODE:-false}" "${_web_members[@]}" \
            || ! _nyia_web_between_hook \
            || ! nyia_web_recheck "$_web_home" "$_web_hash"; then
             nyia_web_cleanup
@@ -6729,6 +6783,7 @@ run_docker_container() {
         "${_web_run_args[@]}" \
         "${docker_env_args[@]}" \
         "${NYIA_LABEL_ARGS[@]}" \
+        $(nyia_local_only_pull_args) \
         --name "$container_name" \
         "$full_image_name" "${final_args[@]}" <&"${_mesh_stdin_fd:-0}" || _drc=$?
     [[ "$_web_on" == "true" ]] && nyia_web_cleanup
@@ -6979,6 +7034,11 @@ login_assistant() {
     fi
     if ! docker image inspect "$full_image_name" >/dev/null 2>&1; then
         print_status "Image not found: $full_image_name"
+        if nyia_selection_is_local_only; then
+            # Plan 437 R4: a custom selection is a local image; it is never fetched.
+            print_error "Custom image not found locally: $full_image_name"
+            exit 1
+        fi
         print_status "Pulling image from registry for login..."
         if ! docker pull "$full_image_name"; then
             print_error "Failed to pull image: $full_image_name"
@@ -7095,6 +7155,7 @@ login_assistant() {
         nyia_container_label_args login "$assistant_cli"   # Plan 421: no project label at login
         docker run -it --rm \
             --entrypoint bash \
+            $(nyia_local_only_pull_args) \
             "${docker_opts[@]}" "${NYIA_LABEL_ARGS[@]}" \
             "$full_image_name"
     else
@@ -7173,6 +7234,7 @@ EOF
             # Run with wrapper script
             nyia_container_label_args login "$assistant_cli"   # Plan 421
             docker run -it --rm \
+                $(nyia_local_only_pull_args) \
                 "${docker_opts[@]}" "${NYIA_LABEL_ARGS[@]}" \
                 -v "$wrapper_script":/tmp/login-wrapper.sh:ro \
                 --entrypoint /tmp/login-wrapper.sh \
@@ -7189,6 +7251,7 @@ EOF
             # Normal login for other assistants
             nyia_container_label_args login "$assistant_cli"   # Plan 421
             docker run -it --rm \
+                $(nyia_local_only_pull_args) \
                 "${docker_opts[@]}" "${NYIA_LABEL_ARGS[@]}" \
                 "$full_image_name" "${login_cmd[@]}"
         fi
@@ -7660,8 +7723,7 @@ run_assistant() {
     # alias, download and port steps still come later, in run_docker_container.
     if [[ "${WEB_MODE:-false}" == "true" && "$shell_mode" != "true" ]]; then
         if [[ "${WORKSPACE_MODE:-false}" == "true" ]]; then
-            print_error "--web does not support workspace launches in this version"
-            return 1
+            nyia_web_workspace_ok "$assistant_cli" || return 1
         fi
         nyia_web_gate_early "$assistant_cli" || return 1
         # An image below the web contract would start claude without the UI (the most common refusal, until
@@ -8049,6 +8111,7 @@ _MESH_SCREEN_FLAGS=(
     "--mount many tmpfs"
     "-e many env"
     "--label many label"
+    "--pull=never once none"
 )
 # The variables a screen may receive (-e NAME=value), and the three only the restrict-local start reads.
 _MESH_SCREEN_ENV_NAMES="NYIA_MESH_SCREEN NYIA_ASSISTANT_CLI NYIA_SCREEN_REVIEWERS NYIA_SCREEN_FROM NYIA_SCREEN_SESSION NYIA_EGRESS_POLICY NYIA_SCREEN_REVIEWER NYIA_MESH_SCREEN_MODEL"
@@ -8231,6 +8294,8 @@ _mesh_screen_argv() {
         SCREEN_ARGV+=(-e "NYIA_MESH_SCREEN_MODEL=$NYIA_MESH_SCREEN_MODEL")
     fi
     nyia_container_label_args "$srole" "$a" "$project" "$reviewer"
+    # Plan 437 R4: the screen runs the session's image; a custom selection is never pulled.
+    nyia_selection_is_local_only && SCREEN_ARGV+=(--pull=never)
     SCREEN_ARGV+=("${NYIA_LABEL_ARGS[@]}" --label "org.nyia.launcher=$NYIA_MESH_SCREEN_LAUNCHER" "$image")
 }
 

@@ -219,8 +219,8 @@ get_assistant_arg_desc() {
         "--egress") echo "Build the egress-hardened variant (use with --build or --build-custom-image)" ;;
         "--image") echo "Select specific Docker image (tag or repo:tag)" ;;
         "--profile") echo "Use a named profile: a separate account that keeps your content (auth-only); personas get their own" ;;
-        "--role") echo "Role of this session: dev (default), devops, sysadmin, dba, general or your own role file (docs/ROLES.md)" ;;
-        "--flavor") echo "Select assistant flavor/variant (e.g., node, python, rust)" ;;
+        "--role") echo "Role of this session: dev (default), devops, sysadmin, dba, general, chief-of-staff or your own role file (docs/ROLES.md)" ;;
+        "--flavor") echo "Select assistant flavor/variant (e.g., node, python, rust). Default from config: nyia config project|global flavor=<name>; this flag wins. custom and <flavor>-custom pick a local image and are never pulled" ;;
         "--list-flavors") echo "List available flavors for this assistant" ;;
         "--no-cache") echo "Force Docker rebuild without cache (use with --build or --build-custom-image)" ;;
         "--status") echo "Show assistant status, configs, and available overlays" ;;
@@ -464,7 +464,7 @@ Skills:
   --list-skills            # List available skills (project, shared, team, global)
 
 Session Role:
-  --role <name>            # Role of this session: dev (default), devops, sysadmin, dba, general,
+  --role <name>            # Role of this session: dev (default), devops, sysadmin, dba, general, chief-of-staff,
                            #   or your own role file (docs/ROLES.md). --status shows the role in use.
                            #   For every launch of a project: nyia config project role=<name>
 
@@ -485,6 +485,8 @@ Flavors:
   --flavor custom          # Select your locally built default-base custom image
   --flavor <base>-custom   # Select a local custom image (e.g. php-custom, php-react-custom)
   --list-flavors           # List available flavors for this assistant
+  Default from config: nyia config project|global flavor=<name> (also .nyiakeeper/shared/config/nyia.conf).
+  Order: --flavor > project > project shared > global. A custom selector is never pulled from a registry.
 
 Power User:
   --build-custom-image     # Build custom image with overlays
@@ -686,7 +688,7 @@ parse_assistant_args() {
                 # config: nyia config project role=<name>.
                 if [[ -z "${2:-}" || "$2" == -* ]]; then
                     echo "Error: --role requires a role name" >&2
-                    echo "Usage: --role <name>   (dev, devops, sysadmin, dba, general, or your own role file)" >&2
+                    echo "Usage: --role <name>   (dev, devops, sysadmin, dba, general, chief-of-staff, or your own role file)" >&2
                     exit 1
                 fi
                 NYIA_ROLE_CLI="$2"
@@ -987,7 +989,7 @@ parse_assistant_args() {
                     echo "  --verbose, -v        Enable verbose output" >&2
                     echo "  --command-mode <m>   Set command mode: safe (default) or full" >&2
                     echo "  --codex-sandbox <s>  Codex's sandbox in safe mode: auto, bwrap, apparmor" >&2
-                    echo "  --role <name>        Role of this session: dev, devops, sysadmin, dba, general" >&2
+                    echo "  --role <name>        Role of this session: dev, devops, sysadmin, dba, general, chief-of-staff" >&2
                     echo "  --help, -h           Show help" >&2
                     
                     echo "" >&2
@@ -1272,10 +1274,24 @@ validate_args() {
         && declare -f is_custom_pseudo_flavor >/dev/null \
         && is_custom_pseudo_flavor "$FLAVOR" >/dev/null 2>&1; then
         echo "Error: --build-custom-image --flavor '$FLAVOR' is not allowed" >&2
+        # Plan 437: the selector may come from nyia.conf, not from the command line; say so, with the way out.
+        if [[ -n "${NYIA_FLAVOR_DEFAULT_SOURCE:-}" ]]; then
+            if [[ "$FLAVOR" == custom ]]; then
+                echo "  (flavor 'custom' was not typed: it comes from the $NYIA_FLAVOR_DEFAULT_SOURCE, see nyia config view; remove it there for the build, then set it back)" >&2
+            else
+                echo "  (flavor '$FLAVOR' was not typed: it comes from the $NYIA_FLAVOR_DEFAULT_SOURCE, see nyia config view; type --flavor ${FLAVOR%-custom} to build)" >&2
+            fi
+        fi
         echo "" >&2
         echo "Custom pseudo-flavors (custom, <base>-custom) are run-time selectors, not build bases." >&2
-        echo "Use a real base flavor to build, then select the result:" >&2
-        echo "  nyia --build-custom-image --flavor ${FLAVOR%-custom}   # build" >&2
+        if [[ "$FLAVOR" == custom ]]; then
+            # bare `custom` has no base flavor: its image is built with no --flavor at all
+            echo "Build with no flavor, then select the result:" >&2
+            echo "  nyia --build-custom-image   # build" >&2
+        else
+            echo "Use a real base flavor to build, then select the result:" >&2
+            echo "  nyia --build-custom-image --flavor ${FLAVOR%-custom}   # build" >&2
+        fi
         echo "  nyia --flavor $FLAVOR   # run the built custom image" >&2
         exit 1
     fi

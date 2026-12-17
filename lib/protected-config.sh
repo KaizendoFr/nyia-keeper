@@ -743,7 +743,7 @@ nyia_pc_version_check() {
         v="$(nyia_safe_read_file "$cache" 2>/dev/null | head -1)"
     else
         NYIA_LABEL_ARGS=(); declare -F nyia_container_label_args >/dev/null 2>&1 && nyia_container_label_args helper "$a"   # Plan 421
-        v="$(docker run --rm --network none ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} --entrypoint "$a" "$img" --version 2>/dev/null | head -1 | tr -d '\r')"
+        v="$(docker run --rm --network none $(nyia_local_only_pull_args 2>/dev/null) ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} --entrypoint "$a" "$img" --version 2>/dev/null | head -1 | tr -d '\r')"
         [[ -n "$v" ]] && printf '%s\n' "$v" | nyia_safe_write_file "$cache" 2>/dev/null
     fi
     [[ "$v" == "$want" ]] && return 0

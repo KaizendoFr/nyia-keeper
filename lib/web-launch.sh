@@ -27,6 +27,10 @@
 # The assignments below are unconditional on purpose: a value in the caller's environment never wins
 # over the pin (a bump is a reviewed commit plus the spike checks; no "latest", no auto-update).
 
+# The no-follow reader of the settings seed. Missing: every read of an existing settings file fails (closed).
+declare -f nyia_safe_read_control_under >/dev/null 2>&1 \
+    || source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
+
 # ---- the pinned release (R3): the ONE place ------------------------------------------------------
 # Plan 463 R7: this record is the whole pin. To go back to 0.1.15 (owner answer R3-MF4: the pin stays 0.1.15
 # and the release goes on when the claude rows fail on 0.1.16), put the three values below back in ONE commit:
@@ -65,6 +69,32 @@ NYIA_WEB_PORT=""
 # block. Everything else of a --web launch is the same mechanism.
 nyia_web_cli_ok() { [[ "$1" == claude || "$1" == opencodev2 ]]; }
 _nyia_web_cli_msg() { echo "--web is available for nyia-claude and nyia-opencodev2 only in this version"; }
+# Plan 464 R1: the assistants whose --web works in a workspace launch. One list, read by both refusal sites; an
+# assistant that is not in it keeps its refusal. Reset here on purpose: the environment never widens it.
+NYIA_WEB_WORKSPACE_CLIS="claude opencodev2"
+nyia_web_workspace_ok() {   # <cli> -> rc 0, or rc 1 with the refusal line
+    case " $NYIA_WEB_WORKSPACE_CLIS " in *" $1 "*) return 0 ;; esac
+    _nyia_web_err "--web does not support workspace launches in this version"
+    return 1
+}
+# Plan 464 R2: a workspace member's container path, by the rule of the claude hook (provider_member_access's
+# caller in docker/claude/claude-hooks.sh). No space and no control character, so each --add-dir= is one word.
+_nyia_web_member_ok() {
+    local -x LC_ALL=C
+    local seg="${1#/workspace-repos/}"
+    [[ "$1" =~ ^/workspace-repos/[A-Za-z0-9._-]+$ && "$seg" != . && "$seg" != .. ]]
+}
+# The launchArgs of a claude web launch: the prompt, one --add-dir per member, the model last (R16 fallback a).
+_nyia_web_claude_args() {   # <prompt> <model> [member...]
+    local args="--append-system-prompt-file=$1" model="$2" m
+    shift 2
+    for m in "$@"; do _nyia_web_member_ok "$m" || return 1; args+=" --add-dir=$m"; done
+    [[ -z "$model" ]] || args+=" --model=$model"
+    printf '%s\n' "$args"
+}
+# The permission a workspace launch gives opencode: the same object as provider_member_access in
+# docker/opencodev2/opencodev2-hooks.sh (image-only; a test compares the two).
+NYIA_WEB_OPENCODE_MEMBER_PERMISSION='{"external_directory":{"/workspace-repos/**":"allow"}}'
 _nyia_web_driver() {
     case "$1" in claude) echo claudeAgent ;; opencodev2) echo opencode ;; *) return 1 ;; esac
 }
@@ -348,19 +378,23 @@ _nyia_web_opencode_config() {
     jq -cn --arg f "$f" '{disabled_providers: ["opencode"], instructions: [$f]}'
 }
 
-# _nyia_web_instance_json <cli> <prompt> <model> -> {"<driver>": {...}} on stdout, built with jq.
-# claude: the launch arguments (prompt file, optional model); opencode: binaryPath and environment only
-# (the policy has no launchArgs for opencode), so the prompt and the hosted-model block travel in
-# environment.
+# _nyia_web_instance_json <cli> <prompt> <model> [workspace true|false] [member...] -> {"<driver>": {...}} on
+# stdout, built with jq. claude: the launch arguments (prompt file, members, optional model); opencode:
+# binaryPath and environment only (the policy has no launchArgs for opencode), so the prompt, the hosted-model
+# block and the workspace permission travel in environment.
 _nyia_web_instance_json() {
-    local cli="$1" prompt="$2" model="$3" args cfg
+    local cli="$1" prompt="$2" model="$3" ws="${4:-false}" args cfg
+    shift $(( $# < 4 ? $# : 4 ))
+    [[ "$ws" == true || $# -eq 0 ]] || return 1          # members outside a workspace launch: a caller bug
     case "$cli" in
         claude)
-            args="--append-system-prompt-file=$prompt"
-            [[ -z "$model" ]] || args+=" --model=$model"       # last, so it is the one claude takes (R16 fallback a)
+            args=$(_nyia_web_claude_args "$prompt" "$model" "$@") || return 1
             jq -cn --arg a "$args" '{claudeAgent: {locked: true, launchArgs: $a}}' ;;
         opencodev2)
             cfg=$(_nyia_web_opencode_config "$prompt") || return 1
+            if [[ "$ws" == true ]]; then
+                cfg=$(jq -c --argjson p "$NYIA_WEB_OPENCODE_MEMBER_PERMISSION" '. + {permission: $p}' <<< "$cfg") || return 1
+            fi
             jq -cn --arg b "$NYIA_WEB_OPENCODE_BIN" --arg c "$cfg" \
                 '{opencode: {locked: true, binaryPath: $b, environment: [
                     {name: "OPENCODE_CONFIG_CONTENT", value: $c},
@@ -369,12 +403,14 @@ _nyia_web_instance_json() {
     esac
 }
 
-# nyia_web_policy_json <safe|full> <container path of the prompt file> [model] [cli]  ->  the JSON on stdout.
+# nyia_web_policy_json <safe|full> <container path of the prompt file> [model] [cli] [workspace true|false]
+# [member...]  ->  the JSON on stdout.
 # cli defaults to claude. rc 2 = safe mode with no terminal key (the caller refuses the launch). Every
 # string is checked against a strict pattern first; the instance block is built by jq.
 nyia_web_policy_json() {
-    local mode="$1" prompt="$2" model="${3:-}" cli="${4:-claude}" ceiling term_line="" link_line="" inst driver
+    local mode="$1" prompt="$2" model="${3:-}" cli="${4:-claude}" ws="${5:-false}" ceiling term_line="" link_line="" inst driver
     local -x LC_ALL=C
+    shift $(( $# < 5 ? $# : 5 ))                         # "$@" is the member list from here
     case "$mode" in
         safe) ceiling="approval-required" ;;
         full) ceiling="full-access" ;;
@@ -389,7 +425,7 @@ nyia_web_policy_json() {
         term_line=$(printf '    "%s": false,\n' "${NYIA_WEB_T3_TERMINAL_KEY#limits.}")
     fi
     [[ "$NYIA_WEB_T3_LINKED_KEY" != 1 ]] || link_line=$'    "linkedEnvironments": false,\n'
-    inst=$(_nyia_web_instance_json "$cli" "$prompt" "$model") || return 1
+    inst=$(_nyia_web_instance_json "$cli" "$prompt" "$model" "$ws" "$@") || return 1
     cat <<EOF
 {
   "schemaVersion": 1,
@@ -419,12 +455,17 @@ ${term_line}${link_line}    "maxRuntimeMode": "$ceiling",
 EOF
 }
 
-# nyia_web_policy_verify <policy file> <cli> <prompt path> - reads the written policy back with jq (Plan 463 R4)
+# nyia_web_policy_verify <policy file> <cli> <prompt path> [model] [workspace true|false] [member...]
+# Reads the written policy back with jq (Plan 463 R4)
 # and refuses (rc 1, one line) when it does not hold exactly what this assistant needs. For opencode: the one
 # driver, no launchArgs, the image's binary, and BOTH the config (hosted provider off, the prompt file named)
 # and the auto-update switch in the environment. For claude: the one driver claudeAgent with its prompt file.
+# Plan 464 R4: bound to THIS launch. claude's launchArgs are exactly the words built from the prompt, this
+# launch's members and the model; opencode has exactly the workspace permission in a workspace launch, none else.
 nyia_web_policy_verify() {
-    local f="$1" cli="$2" prompt="$3" driver
+    local f="$1" cli="$2" prompt="$3" model="${4:-}" ws="${5:-false}" driver want perm=null
+    shift $(( $# < 5 ? $# : 5 ))
+    [[ "$ws" == true || $# -eq 0 ]] || { _nyia_web_err "--web: members outside a workspace launch"; return 1; }
     driver=$(_nyia_web_driver "$cli") || return 1
     [[ -f "$f" && ! -L "$f" ]] || { _nyia_web_err "--web: the policy file is missing or a link"; return 1; }
     if ! jq -e --arg d "$driver" '.limits.providers.allowedDrivers == [$d]' "$f" >/dev/null 2>&1; then
@@ -432,20 +473,24 @@ nyia_web_policy_verify() {
     fi
     case "$cli" in
         claude)
-            jq -e --arg p "--append-system-prompt-file=$prompt" '.limits.providers.instances.claudeAgent
-                | .locked == true and (.launchArgs | startswith($p))' "$f" >/dev/null 2>&1 \
-                || { _nyia_web_err "--web: the policy lacks the Nyia prompt for claude"; return 1; } ;;
+            want=$(_nyia_web_claude_args "$prompt" "$model" "$@") \
+                || { _nyia_web_err "--web: unexpected workspace member path"; return 1; }
+            jq -e --arg w "$want" '.limits.providers.instances.claudeAgent
+                | .locked == true and .launchArgs == $w' "$f" >/dev/null 2>&1 \
+                || { _nyia_web_err "--web: the policy does not hold exactly the Nyia prompt and the workspace members for claude"; return 1; } ;;
         opencodev2)
-            jq -e --arg p "$prompt" --arg b "$NYIA_WEB_OPENCODE_BIN" '.limits.providers.instances
+            [[ "$ws" != true ]] || perm="$NYIA_WEB_OPENCODE_MEMBER_PERMISSION"
+            jq -e --arg p "$prompt" --arg b "$NYIA_WEB_OPENCODE_BIN" --argjson perm "$perm" '.limits.providers.instances
                 | (keys == ["opencode"]) and (.opencode as $o
                 | $o.locked == true and $o.binaryPath == $b and ($o | has("launchArgs") | not)
                 and (($o.environment | map(select(.name == "OPENCODE_DISABLE_AUTOUPDATE" and .value == "1")) | length) == 1)
                 and (($o.environment | map(select(.name == "OPENCODE_CONFIG_CONTENT"))) as $c
                      | ($c | length) == 1
                      and ((try ($c[0].value | fromjson) catch null) as $cfg
-                     | ($cfg.disabled_providers | type) == "array" and (($cfg.disabled_providers | index("opencode")) != null)
+                     | (if $perm == null then ($cfg | has("permission") | not) else $cfg.permission == $perm end)
+                     and ($cfg.disabled_providers | type) == "array" and (($cfg.disabled_providers | index("opencode")) != null)
                      and ($cfg.instructions | type) == "array" and (($cfg.instructions | index($p)) != null))))' "$f" >/dev/null 2>&1 \
-                || { _nyia_web_err "--web: the policy lacks the Nyia prompt or the hosted-model block for opencode"; return 1; } ;;
+                || { _nyia_web_err "--web: the policy lacks the Nyia prompt, the hosted-model block or the exact workspace permission for opencode"; return 1; } ;;
     esac
     return 0
 }
@@ -517,21 +562,39 @@ nyia_web_pick_port() {
 
 # ---- the T3 settings seed (Plan 463 R5) ------------------------------------------------------------------
 # T3 enables only codex and claudeAgent by default; the opencode instance must be enabled in
-# <state>/userdata/settings.json. The launcher seeds it on the HOST, before docker run, so no T3 of this launch
-# exists yet (owner decision D-20261214-150000-rdy1, R3-MF1): the file is only ever CREATED, exclusively and
-# 0600. An existing file is never rewritten (no read-merge-move against a running writer): it is checked
-# (a link, a non-regular file or text that is not a JSON object refuses the launch) and, when it does not
-# enable opencode, one line says what to do.
+# <state>/userdata/settings.json. The launcher does it on the HOST, before docker run. No file: it is CREATED,
+# exclusively and 0600. A file that does not enable opencode (T3 wrote it during a `nyia-claude --web` launch of the
+# same project, for example) gets that one key and keeps every other one: opencode is the only provider the policy
+# of this launch allows, so a launch with it off is never useful (owner, 2026-12-16). A link, a non-regular file or
+# text that is not one JSON object refuses the launch.
+# The box can swap the name for a link to a host file between a check and a read, and what is read here is written
+# back into the shared folder: so every read is ONE no-follow open, 1 MiB at most (review 2026-12-16, reproduced).
+_nyia_web_seed_read() { nyia_safe_read_control_under . "$1" 1048576 2>/dev/null; }
+
 _nyia_web_seed_existing() {   # <settings file, relative to the pinned folder> <folder, for the messages>
-    local f="$1" d="$2"
+    local f="$1" d="$2" cur new now tmp
     if [[ -L "$f" || ! -f "$f" ]]; then
         _nyia_web_err "--web: refusing $d/$f (a link or not a regular file)"; return 1
     fi
-    if ! jq -e 'type == "object"' < "$f" >/dev/null 2>&1; then
+    cur=$(_nyia_web_seed_read "$f") || { _nyia_web_err "--web: cannot read $d/$f (a link, a second hard link, over 1 MiB or unreadable)"; return 1; }
+    if ! jq -es 'length == 1 and (.[0] | type) == "object"' <<< "$cur" >/dev/null 2>&1; then
         _nyia_web_err "--web: $d/$f is not a JSON object; fix or remove it and launch again"; return 1
     fi
-    jq -e '.providerInstances.opencode.enabled == true' < "$f" >/dev/null 2>&1 \
-        || _nyia_web_info "T3 settings file $d/$f already exists and is left as it is; if OpenCode is not enabled in T3, enable it in the T3 settings (Providers)."
+    jq -e '.providerInstances.opencode | .enabled == true and .driver == "opencode"' <<< "$cur" >/dev/null 2>&1 && return 0
+    new=$(jq -c '.providerInstances.opencode += {driver: "opencode", enabled: true}' <<< "$cur" 2>/dev/null) && [[ -n "$new" ]] \
+        || { _nyia_web_err "--web: cannot enable OpenCode in $d/$f (unexpected content); fix or remove it and launch again"; return 1; }
+    # The folder is writable from the box. The new file is created and written by ONE exclusive open (no mktemp and
+    # then a second open, which a planted link could redirect), and `mv -T` replaces the name, never follows it.
+    tmp=".settings.nyia.$$.$RANDOM"
+    ( umask 077; set -o noclobber; printf '%s\n' "$new" > "$tmp" ) 2>/dev/null \
+        || { _nyia_web_err "--web: cannot write in $d"; return 1; }
+    # Another web session of this project may have saved a setting meanwhile: keep its change, stop this launch.
+    # Best effort: a save in the instant between this check and the `mv` is lost.
+    if ! now=$(_nyia_web_seed_read "$f") || [[ "$now" != "$cur" ]]; then
+        rm -f -- "$tmp"; _nyia_web_err "--web: $d/$f changed while OpenCode was being enabled; launch again"; return 1
+    fi
+    mv -fT -- "$tmp" "$f" || { rm -f -- "$tmp"; _nyia_web_err "--web: cannot replace $d/$f"; return 1; }
+    _nyia_web_info "OpenCode was off in this project's T3 settings: it is on now."
     return 0
 }
 
@@ -569,16 +632,19 @@ nyia_web_seed_settings() {
 # ---- assembly --------------------------------------------------------------------------------------
 _nyia_web_between_hook() { return 0; }   # a seam for the recheck test
 
-# nyia_web_prepare <home> <project_hash> <mode> <container_path> [model] [cli]
+# nyia_web_prepare <home> <project_hash> <mode> <container_path> [model] [cli] [workspace true|false] [member...]
 # Creates and checks the directories, installs T3, writes the per-launch policy, picks the port, and fills
 # NYIA_WEB_RUN_ARGS. Call it directly (it fills globals, never under `run` or $(...)).
 nyia_web_prepare() {
-    local home="$1" hash="$2" mode="$3" cpath="$4" model="${5:-}" cli="${6:-claude}" base state rc=0 pol prompt
+    local home="$1" hash="$2" mode="$3" cpath="$4" model="${5:-}" cli="${6:-claude}" ws="${7:-false}" base state rc=0 pol prompt m
     local -x LC_ALL=C
+    shift $(( $# < 7 ? $# : 7 ))                         # "$@" is the member list from here
     NYIA_WEB_RUN_ARGS=(); NYIA_WEB_RUN_DIR=""; NYIA_WEB_PORT=""
     [[ "$hash" =~ ^[A-Za-z0-9]{1,64}$ ]] || { _nyia_web_err "--web: unexpected project hash"; return 1; }
     [[ "$cpath" =~ ^/project/[A-Za-z0-9._-]+$ ]] || { _nyia_web_err "--web: unexpected container path"; return 1; }
     nyia_web_cli_ok "$cli" || { _nyia_web_err "$(_nyia_web_cli_msg)"; return 1; }
+    [[ "$ws" != true ]] || nyia_web_workspace_ok "$cli" || return 1
+    for m in "$@"; do _nyia_web_member_ok "$m" || { _nyia_web_err "--web: unexpected workspace member path"; return 1; }; done
     nyia_web_install_and_dirs "$home" "$hash" || return 1
     nyia_web_seed_settings "$home" "$hash" "$cli" || return 1
     base="$home/web/$hash"; state="$base/state"
@@ -588,7 +654,7 @@ nyia_web_prepare() {
     NYIA_WEB_RUN_DIR=$(mktemp -d "$base/run.XXXXXX") || { _nyia_web_err "--web: cannot create the policy folder"; return 1; }
     pol="$NYIA_WEB_RUN_DIR/policy.json"
     prompt="$cpath/$(_nyia_web_prompt_rel "$cli")"
-    ( umask 077; nyia_web_policy_json "$mode" "$prompt" "$model" "$cli" > "$pol" ) || rc=$?
+    ( umask 077; nyia_web_policy_json "$mode" "$prompt" "$model" "$cli" "$ws" "$@" > "$pol" ) || rc=$?
     if [[ "$rc" -ne 0 ]]; then
         nyia_web_cleanup
         _nyia_web_err "--web: could not write the T3 policy (rc $rc)"
@@ -596,7 +662,7 @@ nyia_web_prepare() {
     fi
     chmod 0600 -- "$pol"
     # Plan 463 R4: the written file is read back; a policy without the prompt or the hosted-model block never runs.
-    nyia_web_policy_verify "$pol" "$cli" "$prompt" || { nyia_web_cleanup; return 1; }
+    nyia_web_policy_verify "$pol" "$cli" "$prompt" "$model" "$ws" "$@" || { nyia_web_cleanup; return 1; }
     nyia_web_pick_port || { nyia_web_cleanup; return 1; }
     NYIA_WEB_RUN_ARGS=(
         --log-driver none

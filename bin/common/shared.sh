@@ -1138,6 +1138,25 @@ compute_custom_image_name() {
     echo "${custom_image_name}:latest"
 }
 
+# === LOCAL-ONLY IMAGES (Plan 437 R4) ===
+# A session whose image comes from a custom selector (--flavor custom | <f>-custom, typed or taken from
+# nyia.conf) runs a LOCAL image the host built. Every container Nyia creates from it carries --pull=never,
+# so a tag that disappears between the check and the run fails the run and can never be fetched from a
+# registry. The mark is the SELECTION, not the image name: resolve_flavor_image runs inside $(...), so it
+# cannot set a variable, and a name test would also catch a typed --image of the same name. Official
+# flavors and plain launches are unchanged (they are pulled on first use, as before).
+nyia_selection_is_local_only() {
+    [[ -z "${DOCKER_IMAGE:-}" && -n "${FLAVOR:-}" ]] || return 1
+    is_custom_pseudo_flavor "$FLAVOR" >/dev/null 2>&1
+}
+
+# nyia_local_only_pull_args — print the docker OPTION for a local-only selection, nothing otherwise. Used
+# unquoted before the image argument: `docker run ... $(nyia_local_only_pull_args) ... "$image"`.
+nyia_local_only_pull_args() {
+    if nyia_selection_is_local_only; then printf '%s\n' "--pull=never"; fi
+    return 0
+}
+
 # === CUSTOM IMAGE BASE TRACKING (Plan 339) ===
 # A custom overlay image records the base it was built FROM in two labels, so a launch can
 # tell the user when that base was refreshed underneath it (nyia update, a dev --build).

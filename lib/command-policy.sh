@@ -69,6 +69,7 @@ readonly NYIA_USER_CONFIG_KEYS=(
     "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER"
     "NYIA_CODEX_SANDBOX"
     "NYIA_ROLE"
+    "NYIA_FLAVOR"
     "NYIA_SCREEN_MODEL"
 )
 
@@ -182,6 +183,7 @@ _map_config_key_name() {
         autoreview_second_opinion_after) echo "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER" ;;
         codex_sandbox) echo "NYIA_CODEX_SANDBOX" ;;
         role) echo "NYIA_ROLE" ;;
+        flavor) echo "NYIA_FLAVOR" ;;
         screen_model) echo "NYIA_SCREEN_MODEL" ;;
         NYIA_COMMAND_MODE)  echo "NYIA_COMMAND_MODE" ;;
         NYIA_RAG_MODEL)     echo "NYIA_RAG_MODEL" ;;
@@ -203,6 +205,7 @@ _map_config_key_name() {
         NYIA_AUTOREVIEW_SECOND_OPINION_AFTER) echo "NYIA_AUTOREVIEW_SECOND_OPINION_AFTER" ;;
         NYIA_CODEX_SANDBOX) echo "NYIA_CODEX_SANDBOX" ;;
         NYIA_ROLE) echo "NYIA_ROLE" ;;
+        NYIA_FLAVOR) echo "NYIA_FLAVOR" ;;
         NYIA_SCREEN_MODEL) echo "NYIA_SCREEN_MODEL" ;;
         *)             echo "" ;;
     esac
@@ -390,7 +393,15 @@ validate_config_value() {
             # Plan 436 R8, R15. Empty = unset (the next tier, then dev). Only the name's shape is checked
             # here: the role file is looked up and checked at launch.
             if [[ -n "$value" ]] && ! nyia_role_value_ok "$value"; then
-                echo "Error: Invalid role name. Use lower-case letters, digits and '-' (a letter first, 32 characters at most), such as dev, devops, sysadmin, dba, general." >&2
+                echo "Error: Invalid role name. Use lower-case letters, digits and '-' (a letter first, 32 characters at most), such as dev, devops, sysadmin, dba, general, chief-of-staff." >&2
+                return 1
+            fi
+            ;;
+        NYIA_FLAVOR)
+            # Plan 437 R4. Empty = unset. The write path accepts what --flavor accepts; a refused value
+            # names the flavors that exist.
+            if [[ -n "$value" ]] && ! nyia_flavor_value_ok "$value"; then
+                echo "Error: Invalid flavor. Use a flavor of lib/flavors.list ($(nyia_flavor_names)), custom, or <flavor>-custom. An empty value removes the setting." >&2
                 return 1
             fi
             ;;
@@ -1426,10 +1437,24 @@ read_effective_config_value() {
             if [[ -z "$val" ]]; then
                 _nyia_config_view_line "$NYIA_DEFAULT_ROLE" "default"
             elif nyia_role_value_ok "$val"; then
-                _nyia_config_view_line "$val" "$src"
+                _nyia_config_view_line "$val" "$(_nyia_launch_key_view_source "$src")"
             else
                 # Never echo an invalid value: it can come from a planted project file.
                 echo "(invalid value) (source: $(nyia_show_config_text "$src"); not a role name, $NYIA_DEFAULT_ROLE is used)"
+            fi
+            ;;
+        NYIA_FLAVOR)
+            # Plan 437 R3: the CONFIGURED flavor (a typed --flavor is per launch). Never echoed raw.
+            local result
+            result=$(nyia_resolve_flavor_config "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            if [[ -z "$val" ]]; then
+                _nyia_config_view_line "(none)" "default"
+            elif nyia_flavor_value_ok "$val"; then
+                _nyia_config_view_line "$val" "$(_nyia_launch_key_view_source "$src")"
+            else
+                echo "(invalid value) (source: $(nyia_show_config_text "$src"); not a flavor, no flavor is used)"
             fi
             ;;
         *)
@@ -1566,7 +1591,103 @@ nyia_role_value_ok() {
 # source "default" when neither names one. The name is RAW: the caller checks it (nyia_role_value_ok).
 # --role, the lookup of the role file and its checks belong to the launcher (nyia_role_resolve).
 nyia_resolve_role_config() {
-    _resolve_whatsup_config "NYIA_ROLE" "" "${1:-}"
+    _resolve_launch_key "NYIA_ROLE" "${1:-}"
+}
+
+# === FLAVOR (Plan 437) ===
+
+# _resolve_launch_key <KEY> [project_path] — print "value<TAB>source" for a launch key (role, flavor) from
+# three files, first non-empty wins (R1, R2): project-global (.nyiakeeper/nyia.conf), project-shared
+# (.nyiakeeper/shared/config/nyia.conf, committed), global (user-controlled). "" with source "default" when
+# none sets it. Never the private config file, <assistant>.conf or the environment. The two project files are
+# untrusted: safe parser, no link followed (a link skips that tier). The value is RAW: the caller checks it,
+# and an invalid winning value is NOT skipped for a lower tier. No trust record: both keys are NEUTRAL in
+# the Plan 388 model (nyia_pt_entry has no entry for them).
+_resolve_launch_key() {
+    local key="$1" project_path="${2:-}" value="" source_label="" val f label
+    local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
+    case "$key" in NYIA_ROLE|NYIA_FLAVOR) ;; *) return 1 ;; esac
+
+    if [[ -n "$project_path" ]]; then
+        for label in project-global project-shared; do
+            case "$label" in
+                project-global) f="$project_path/.nyiakeeper/nyia.conf" ;;
+                project-shared) f="$project_path/.nyiakeeper/shared/config/nyia.conf" ;;
+            esac
+            [[ -n "${_NYIA_PT_TEXT[$f]+x}" || -f "$f" ]] || continue
+            val=$(parse_config_file "$f" "$key") && [[ -n "$val" ]] && {
+                value="$val"; source_label="$label"; break
+            }
+            # The safe parser DROPS a line whose value holds $( ` or ${. That must not hand the choice to
+            # the next file, for the flavor and for the role: the winning file named something, and it is
+            # not usable. The placeholder fails both name rules, so every caller treats it as invalid.
+            if _nyia_launch_key_unsafe_line "$f" "$key"; then
+                value="(unsafe value)"; source_label="$label"; break
+            fi
+        done
+    fi
+    if [[ -z "$value" && -f "$config_home/nyia.conf" ]]; then
+        val=$(_source_config_key "$config_home/nyia.conf" "$key") && [[ -n "$val" ]] && {
+            value="$val"; source_label="global"
+        }
+    fi
+    [[ -n "$value" ]] || source_label="default"
+    printf '%s\t%s\n' "$value" "$source_label"
+}
+
+# _nyia_launch_key_view_source <label> — the source name `nyia config view` shows for a launch key. The
+# shared tier gets the name the launch lines use (R15); the older labels stay as they were.
+_nyia_launch_key_view_source() {
+    if [[ "${1-}" == project-shared ]]; then printf '%s' "project shared config"; else printf '%s' "${1-}"; fi
+}
+
+# _nyia_launch_key_unsafe_line <file> <key> — 0 when the (project) file has a KEY= line whose value the safe
+# parser refuses (command substitution, backtick, ${). Same read as the parser: the gate's bytes, else the
+# no-follow reader.
+_nyia_launch_key_unsafe_line() {
+    local f="$1" key="$2" text line
+    if [[ -n "${_NYIA_PT_TEXT[$f]+x}" ]]; then text="${_NYIA_PT_TEXT[$f]}"; else text="$(nyia_safe_read_project_conf "$f" 2>/dev/null)" || return 1; fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ "$line" == "$key="* ]] || continue
+        [[ "${line#*=}" =~ \$\(|\`|\$\{ ]] && return 0
+    done <<<"$text"
+    return 1
+}
+
+# nyia_flavor_names — the flavors of lib/flavors.list on one line, for messages. Empty when no list.
+nyia_flavor_names() {
+    local f names="" n
+    f="$(dirname "${BASH_SOURCE[0]}")/flavors.list"
+    [[ -f "$f" ]] || return 0
+    while IFS='|' read -r n _; do
+        [[ -n "$n" ]] && names+="${names:+, }$n"
+    done < "$f"
+    printf '%s' "$names"
+}
+
+# nyia_flavor_value_ok <value> — what --flavor accepts (validate_flavor, lib/cli-parser.sh), checked WITHOUT
+# the parser library and without printing: the shape first, because a value read from a project file is
+# untrusted text and the list lookup puts it into a grep pattern. LC_ALL=C: under a UTF-8 collating locale
+# [a-z] also matches accented letters. Names: lib/flavors.list, `custom`, or <listed flavor>-custom. With no
+# list file (dev fallback) any shape-valid name is accepted, as validate_flavor does.
+nyia_flavor_value_ok() {
+    local -x LC_ALL=C
+    local v="${1-}" base list
+    [[ "$v" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || return 1
+    list="$(dirname "${BASH_SOURCE[0]}")/flavors.list"
+    [[ -f "$list" ]] || return 0
+    [[ "$v" == custom ]] && return 0
+    grep -q -- "^${v}|" "$list" && return 0
+    [[ "$v" == *-custom ]] || return 1
+    base="${v%-custom}"
+    grep -q -- "^${base}|" "$list"
+}
+
+# nyia_resolve_flavor_config [project_path] — print "name<TAB>source" of the CONFIGURED flavor (same tiers as
+# the role). The name is RAW: the caller checks it with nyia_flavor_value_ok.
+nyia_resolve_flavor_config() {
+    _resolve_launch_key "NYIA_FLAVOR" "${1:-}"
 }
 
 # Simple resolver for NYIA_TEAM_DIR (global-only — team dir is a user preference, not per-project)

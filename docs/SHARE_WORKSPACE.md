@@ -12,6 +12,7 @@ Nyia's ignore rules keep these files committable:
 | Exclusions of the root | `.nyiakeeper/exclusions.conf` |
 | Exclusions and notes per member (consolidated mode) | `.nyiakeeper/projects/<id>/exclusions.conf`, `context.md` |
 | Skills, agents, prompts and plans for the team | `.nyiakeeper/shared/` |
+| The team's launch choices: `flavor=` and `role=` (hand-edited) | `.nyiakeeper/shared/config/nyia.conf` |
 
 What does **not** travel, on purpose:
 
@@ -55,4 +56,7 @@ A member missing on disk stops the launch with `Workspace repo not found: <path>
 ## Known limits
 - Paths are the same for everyone: a teammate with another folder layout edits `workspace.conf` with
   `nyia workspace edit`, and must not commit that change.
-- Launch choices (flavor, `--reviewer`) are not shared yet: each person types them.
+- Launch choices: `flavor` and `role` travel in `.nyiakeeper/shared/config/nyia.conf`; your own
+  `.nyiakeeper/nyia.conf` and `--flavor` / `--role` win over it (see [Configuration](CONFIGURATION.md#launch-defaults-flavor-role)).
+  A role name travels, but a project role file does not: each person needs the role file, or a built-in name.
+  `--reviewer` is not shared yet: each person types it.

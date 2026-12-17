@@ -56,11 +56,11 @@ Rules for a writer (a skill, or a person in an editor):
   `KEY=`, `TOKEN=`, `PASSWORD=` patterns on display, but the file is the record).
 - `Topic`, `Question` and `Decision` are required; `Options` and `Supersedes` are optional.
 - Append; never rewrite or delete an earlier entry. A changed mind is a new entry with `Supersedes:`.
-- Plan autoreview round entries (`Topic: autoreview round <R>`) also carry one line
-  `Critical-req: <ID>=<req>[ <ID>=<req>...]` (Plan 451): each critical item of the round with the requirement it
-  concerns (`R<n>`, several joined by `+`, or `none`), or `Critical-req: none`. An early-split answer is an entry
-  `Topic: autoreview early split R<n>` with `Decision: <a|b|c>: ...` (a split, b drop or simplify, c continue);
-  when the owner must answer, the stop entry says `stopped: early-split R<n>`.
+- The plan autoreview round that sets a plan Ready (`Topic: autoreview round <R>`) has exactly one of these
+  `Decision:` lines, read by the gate of `/nyia-flow` (Plans 446 and 465):
+  `Decision: accepted: converged, Status Ready; open critical: none; reviewed sha256: <64 hex>`, or, at the round
+  limit, `Decision: accepted: round limit, Status Ready; open critical: <n>; reviewed sha256: <64 hex>`.
+  Older logs may hold `Critical-req:` lines and `autoreview early split` entries (Plan 451): nothing reads them now.
 - Before a plan is sent for review, the skill rebuilds the plan's `## Owner decisions` section from the
   `decided-by: user` entries: `- <id>: <Topic> | <first Decision line>` per entry, without `autoreview budget` and
   `nyia-flow base` entries and without an owner entry a later owner entry names in `Supersedes:`. Never write that
@@ -108,6 +108,11 @@ before. Its exact shape is 10 lines: `## Review context`, then these 9 fields, o
 | `Trust model` | free text |
 | `Priorities` | at most 4, ordered: `1 <a>, 2 <b>`, ... (separated by `, `, no other comma) |
 | `Out of frame` | free text: what reviews leave aside |
+
+After the 9 fields the file may hold up to 8 optional lines `Critical here: <one case>` (Plan 465): the project's
+own critical cases, for example `Critical here: a customer file leaves this machine`. They add to the general
+cases (a secret or access exposed, data lost, a plan that cannot be built) and never make one of those a detail.
+A file without them is valid. Blank lines may follow the 9 fields.
 
 A blank value, an unknown, missing or misplaced field, an extra line, or a value outside a closed list makes the
 file invalid. Nyia's own file:

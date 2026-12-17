@@ -62,9 +62,12 @@ _config_show_help() {
     echo "  autoreview_second_opinion_after  Round after which a second opinion runs (0 = off, global only;"
     echo "                   2 to 8; default: the last round; a project can only ask earlier)"
     echo "  codex_sandbox    Codex's own sandbox in safe mode (auto, bwrap or apparmor; global scope only)"
-    echo "  role             Role of the sessions: dev (default), devops, sysadmin, dba, general, or your own"
-    echo "                   role file (docs/ROLES.md). A project value wins over the global one; --role wins"
-    echo "                   for one launch. An empty value removes the choice."
+    echo "  role             Role of the sessions: dev (default), devops, sysadmin, dba, general, chief-of-staff, or your own"
+    echo "                   role file (docs/ROLES.md). Order: --role > project > project shared >"
+    echo "                   global > dev (project shared = .nyiakeeper/shared/config/nyia.conf, committed)."
+    echo "                   An empty value removes the choice."
+    echo "  flavor           Image flavor of the sessions: a name of --list-flavors, custom, or <flavor>-custom."
+    echo "                   Order: --flavor > project > project shared > global. An empty value removes the choice."
     echo "  screen_model     Model of the mesh screens of one assistant (claude or codex; global scope only:"
     echo "                   nyia config global <assistant> screen_model=<id>). A model id or alias, default"
     echo "                   (the account's default model), or empty (the built-in small model). A model outside"
@@ -85,6 +88,7 @@ _config_show_help() {
     echo "  nyia config project hide_footprint=local  # Ignore rules in .git/info/exclude, not .gitignore"
     echo "  nyia config global language=fr            # Replies in French; Nyia files follow"
     echo "  nyia config project role=devops           # Every session of this project is a devops session"
+    echo "  nyia config project flavor=python         # Every session of this project uses the python image"
     echo ""
     echo "Flags:"
     echo "  --yes    Skip confirmation for dangerous changes (non-interactive)"
@@ -189,6 +193,12 @@ _config_handle_write() {
             echo "  nyia config global claude screen_model=$(nyia_show_config_text "$value")" >&2
             exit 1
         fi
+    fi
+
+    # Plan 437 R4: flavor is a launch default of nyia.conf only. An assistant file is read by nothing for it.
+    if [[ "$internal_key" == "NYIA_FLAVOR" && -n "$assistant" ]]; then
+        echo "Error: flavor is not set per assistant: use nyia config $scope flavor=<flavor>" >&2  # 410-safe: scope is project|global
+        exit 1
     fi
 
     # Plan 406: store the table's canonical spelling (FR -> fr, pt-br -> pt-BR), not the input.
@@ -321,6 +331,7 @@ _config_handle_view() {
             NYIA_AUTOREVIEW_SECOND_OPINION_AFTER) short_name="autoreview_second_opinion_after" ;;
             NYIA_CODEX_SANDBOX) short_name="codex_sandbox" ;;
             NYIA_ROLE) short_name="role" ;;
+            NYIA_FLAVOR) short_name="flavor" ;;
             NYIA_SCREEN_MODEL) short_name="screen_model" ;;
             *) short_name="$key" ;;
         esac
@@ -333,7 +344,8 @@ _config_handle_view() {
     echo ""
     echo "Precedence: CLI > project+assistant > project-private > project > project-shared > global+assistant > global > default"
     echo "  (each key reads only the tiers it supports; language: project-private > project > project-shared > global > en;"
-    echo "   docs_language unset follows language)"
+    echo "   docs_language unset follows language;"
+    echo "   role, flavor: project > project-shared > global > default)"
 }
 
 # Handle get: nyia config get <key> — infrastructure paths only (home/config/data).

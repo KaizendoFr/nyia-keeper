@@ -33,7 +33,8 @@ nyia config global  [assistant] key=value   # write global scope
 | `autoreview_max_rounds` | `NYIA_AUTOREVIEW_MAX_ROUNDS` | `2` to `8` | review rounds a plan gets from `/nyia-plan-autoreview` IN TOTAL, across runs (counted from its round files), default `3`; the owner grants more with a `decided-by: user` entry `Topic: autoreview budget` (`Decision: grant <n> rounds`). There is no extra round (Plan 446). A project value can only lower it; reads project global > global > default |
 | `autoreview_second_opinion_after` | `NYIA_AUTOREVIEW_SECOND_OPINION_AFTER` | `0` or `2` to `8` | the round after which autoreview asks a second opinion (a subagent on another model); default: the last round. `0` = off, **global only** (a project `0` is refused by `nyia config project` and ignored at launch). A project value can only ask earlier |
 | `codex_sandbox` | `NYIA_CODEX_SANDBOX` | `auto` \| `bwrap` \| `apparmor` | **global scope only**: Codex's own sandbox in safe mode — see [Codex on hosts that restrict user namespaces](#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox). Also `--codex-sandbox` for one launch |
-| `role` | `NYIA_ROLE` | role name: lower-case letters, digits and `-`, a letter first, 32 characters at most | the role of the sessions: `dev` (default), `devops`, `sysadmin`, `dba`, `general` or your own role file. Reads project global > global > `dev`; `--role <name>` wins for one launch; an empty value removes the choice. The value only names a file: a project role file needs your approval on each host. A name with no usable file gives one warning and `dev`. See [Roles](ROLES.md) |
+| `role` | `NYIA_ROLE` | role name: lower-case letters, digits and `-`, a letter first, 32 characters at most | the role of the sessions: `dev` (default), `devops`, `sysadmin`, `dba`, `general`, `chief-of-staff` or your own role file. Reads project global > project shared > global > `dev` (the table in "Launch defaults" below); `--role <name>` wins for one launch; an empty value removes the choice. The value only names a file: a project role file needs your approval on each host. A name with no usable file gives one warning and `dev`. See [Roles](ROLES.md) |
+| `flavor` | `NYIA_FLAVOR` | a flavor of `--list-flavors` (python, php, node, ...), `custom`, or `<flavor>-custom`; empty removes it | the image flavor of the sessions, so `nyia-claude` alone does what `nyia-claude --flavor python` does. Reads the same tiers as `role` ("Launch defaults" below); `--flavor <name>` wins for one launch. `nyia config project\|global flavor=<name>`; per-assistant files are not read. A value in a file that is not a flavor name gives one warning and no flavor (the next file is not tried). A launch that takes its flavor from a file prints `Flavor: python (project config)`. `custom` and `<flavor>-custom` select a local image you built; it is never pulled — see "Launch defaults" |
 | `screen_model` | `NYIA_SCREEN_MODEL` | a model id or alias (letters, digits, `.` `_` `:` `-`, 64 characters at most), `default`, or empty | **global scope only, per assistant** (`nyia config global claude screen_model=<id>`, `nyia config global codex screen_model=<id>`): the model of the first call of every mesh screen made with that supplier. Empty = the built-in small model (claude `haiku`, codex `gpt-6-luna`); `default` = the account's default model. A project file that names it is ignored with one notice at launch. A value of another shape stops a `--reviewer` launch. A model outside the measured lists is used, and its verdicts are marked `calibrated=0` in `nyia mesh why` |
 | `network_egress_policy` | `NYIA_NETWORK_EGRESS_POLICY` | `off` \| `restrict-local` | LAN egress restriction of the container, Linux only; default `off`. A project value that lowers your global `restrict-local` needs your approval (see "Project values that weaken a session") |
 | `git_history_cutoff` | `NYIA_GIT_HISTORY_CUTOFF` | a date `YYYY-MM-DD` or a tag (never a commit SHA) | limits the git history the assistant sees; unset = full history. Reviewed with `nyia git-history` |
@@ -50,7 +51,7 @@ nyia config global  [assistant] key=value   # write global scope
 5. Global + assistant — `~/.config/nyiakeeper/config/<assistant>.conf`
 6. Global — `~/.config/nyiakeeper/config/nyia.conf` *(written by `nyia config global`)*
 
-Each key reads only the tiers it supports. `command_mode` and `rag_model` read all of them. Most other scoped
+Each key reads only the tiers it supports. `command_mode` and `rag_model` read all of them. `role` and `flavor` read project global > project shared > global ("Launch defaults" below). Most other scoped
 keys (`output_emoji`, `auto_branch`, `whatsup_*`, ...) read project global > global > default.
 `log_level` reads env > project private > project global > global > default (never project shared).
 
@@ -62,6 +63,49 @@ English name, never the value itself.
 
 (The former team tier — `$NYIA_TEAM_DIR/config/` — was removed in Plan 328a: a team directory carries skills,
 personas and prompt overlays, never config values.)
+
+### Launch defaults (`flavor`, `role`)
+
+Plan 437. A project carries its usual launch choices, so a short command does what a long one did. Two keys
+work this way today. Each reads three `nyia.conf` files, and a flag typed on the command line always wins:
+
+| Order | Where | `role` | `flavor` |
+|---|---|---|---|
+| 1 | the flag | `--role <name>` | `--flavor <name>` |
+| 2 | project config `.nyiakeeper/nyia.conf` (yours: git ignores it) | `role=` | `flavor=` |
+| 3 | project shared config `.nyiakeeper/shared/config/nyia.conf` (committed: the team's value) | `role=` | `flavor=` |
+| 4 | global config `~/.config/nyiakeeper/config/nyia.conf` | `role=` | `flavor=` |
+| 5 | nothing set | `dev` | no flavor |
+
+- With no key set and no shared file, a launch is exactly what it was before. One exception, by design: a
+  typed custom selector (`--flavor custom`, `--flavor <flavor>-custom`) starts its containers with
+  `--pull=never` (below), also with no key set.
+- The shared file is hand-edited, like every key there (`nyia config` writes the project and global files).
+  It gives a role **name** only: the role file is looked up as before (project file, approved on each host,
+  then global file, then built-in), and a project role file is not committed, so a shared name suits the
+  built-in roles and a role file each teammate has. A name with no usable file gives one warning and `dev`.
+- A value read from a file is untrusted text. For `flavor` it must be 1 to 64 characters: lower-case ASCII
+  letters, digits and `-`, a letter or digit first, and then a flavor of `--list-flavors` or a custom selector.
+  Otherwise there is one warning that names the file's scope (never the value) and **no flavor** for that
+  launch. The value of one file is never replaced by the next file's. `flavor` is **not** read from
+  `<assistant>.conf`, from the private config file, or from the environment.
+- Not applied: with `--image`, and in a `--reviewer` peer (its flavor is `--reviewer-flavor`).
+- It is applied before the command line is checked, so `--build`, `--build-custom-image`, `--login` and
+  `--status` see the configured flavor like a typed one. `--status` shows the image it selects and prints no
+  `Flavor:` line.
+- The flavor key needs no approval: a flavor only changes which tools the image holds; mounts and policy stay.
+  A session can still write it into the project file, and a teammate can commit it, so the launch prints the
+  source: `Flavor: python (project shared config)`. `role` prints `Role: devops (built-in, project shared
+  config)` when its name came from the shared file.
+- `nyia config view` shows both keys with the source.
+
+**Custom selectors are local only.** A custom selector (`custom`, `<flavor>-custom`), typed or from the
+config, names an image **you** built (`--build-custom-image`) under a fixed `nyiakeeper/<assistant>...-custom`
+name. Every container Nyia creates from that image (the session, `--shell`, `--login`, the helper
+checks, and a `--reviewer` screen or peer whose own flavor is a custom selector) carries `--pull=never`: a
+tag that vanished makes the run fail; it is never fetched from a registry. A reviewer that runs its
+official image is unchanged. A configured selector behaves exactly like the typed one (same image name, same
+check that the image exists, same errors and hints). Official flavors are pulled on first use, as before.
 
 ### Log level (`log_level`)
 

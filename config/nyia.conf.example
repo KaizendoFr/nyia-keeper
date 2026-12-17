@@ -52,3 +52,14 @@ NYIA_PROTECTED_BRANCHES=""
 #                            kickoff | never (default: never)
 NYIA_WHATSUP_ENABLED="false"
 NYIA_WHATSUP_AUTO_READ="never"   # kickoff | never
+
+# === LAUNCH DEFAULTS (flavor, role) ===
+# Short launch commands: the value a launch takes when you type no flag. Order, first one set wins:
+#   --flavor / --role  >  project .nyiakeeper/nyia.conf  >  project shared .nyiakeeper/shared/config/nyia.conf
+#   (committed, the team's value)  >  this file  >  none (role: dev).
+# flavor: a name of `nyia-<assistant> --list-flavors`, `custom` or `<flavor>-custom` (a local image you built;
+# it is never pulled). Also: `nyia config project flavor=python` or `nyia config global flavor=python`.
+# role: see docs/ROLES.md. Also: `nyia config global role=devops`.
+# A launch that takes its flavor from a file prints one line: `Flavor: python (global config)`.
+# NYIA_FLAVOR="python"
+# NYIA_ROLE="dev"

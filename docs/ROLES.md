@@ -14,10 +14,11 @@ A role changes prompt text only. It changes no mount, no exclusion, no network r
 | `sysadmin` | Hosts, services, packages, users, storage. |
 | `dba` | Schemas, queries, backup and restore, access rights. |
 | `general` | A person who does not work in software: documents, notes, tables, plain language. |
+| `chief-of-staff` | Your day: tasks, ideas, priorities, follow-up. See [Chief of staff](CHIEF_OF_STAFF.md). |
 
 `devops`, `sysadmin` and `dba` add the rules of their trade: dry-run first, a rollback plan, change
-windows, backups before a risky change, least privilege, no secrets in output. `general` holds no
-development rule at all.
+windows, backups before a risky change, least privilege, no secrets in output. `general` and
+`chief-of-staff` hold no development rule at all.
 
 ## Choose a role
 
@@ -33,12 +34,14 @@ The first one that is set wins:
 |---|---|---|
 | 1 | `--role <name>` | one launch; a driver that runs several roles on one project |
 | 2 | project config (`.nyiakeeper/nyia.conf`) | the role of a project |
-| 3 | global config | your own default |
-| 4 | `dev` | nothing is set |
+| 3 | project shared config (`.nyiakeeper/shared/config/nyia.conf`, committed) | the team's role name; a role file is not committed, so use a built-in name or a file each teammate has |
+| 4 | global config | your own default |
+| 5 | `dev` | nothing is set |
 
-- `nyia-<assistant> --status` shows the role a launch would use, and where its file comes from.
+- `nyia-<assistant> --status` shows the role a launch would use, where its file comes from, and which
+  of these selected it (`Selected by: project shared config`).
 - `nyia config view` shows the configured role.
-- A launch with another role than the built-in `dev` prints one line: `Role: dba (built-in)`.
+- A launch with another role than the built-in `dev` prints one line: `Role: dba (built-in)`; a name that came from the shared file also says so: `Role: dba (built-in, project shared config)`.
 - An empty value removes a choice: `nyia config project role=`.
 - `--role` applies to the session it is typed for. A `--reviewer` peer takes its role from the config.
 

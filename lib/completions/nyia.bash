@@ -174,7 +174,7 @@ _nyia_assistant() {
             ;;
         --role)
             # The built-in roles; your own role files are not listed here
-            COMPREPLY=($(compgen -W "dev devops sysadmin dba general" -- "$cur"))
+            COMPREPLY=($(compgen -W "dev devops sysadmin dba general chief-of-staff" -- "$cur"))
             return
             ;;
         --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id)

@@ -9,12 +9,16 @@ normal assistant container, beside the terminal session. You use it in a browser
 | OpenCode V2 (`nyia-opencodev2`) | works (see "OpenCode V2" below) |
 | codex, vibe, OpenCode V1 | not supported |
 
+OpenCode V2 (`nyia-opencodev2`) is in the Nyia Keeper dev checkout only: an installed release does not have this command yet.
+
 ## Start
 
 1. Sign in once with a plain launch: `nyia-claude`, sign in at the terminal, then exit.
 2. Start the web launch: `nyia-claude --web --command-mode full`
 3. The terminal prints the line `Pairing URL: http://127.0.0.1:<port>/pair#token=...`. Open that address once in your
    browser: it ties that browser to this session. The project is already added in the UI.
+   With `nyia-opencodev2 --web` the launch then waits for Enter: OpenCode's terminal screen takes the whole
+   window and would hide that line. It starts by itself after 10 minutes.
 4. The claude terminal session runs in the same terminal. When it ends, the container stops and T3 with it.
 
 ## What you need to know
@@ -25,12 +29,13 @@ normal assistant container, beside the terminal session. You use it in a browser
 | 2 | What the UI can do | T3 has its own terminal: the same power as claude's Bash tool. The container is still the boundary. |
 | 3 | Command mode | `--command-mode full` is required: the pinned T3 release has no switch to turn its terminal off. |
 | 4 | Network mode | The default network mode only. `restrict-local` is refused in this version. |
-| 5 | Other flags | `--agent`, `--rag` and workspace launches are refused with `--web`. |
+| 5 | Other flags | `--agent` and `--rag` are refused with `--web`. |
 | 6 | Image | Needs a current claude image (rebuild or pull if the launch says the image is too old). |
 | 7 | Download | T3 is downloaded once from GitHub (172 MB), checked against a pinned sha256 before it is unpacked. |
 | 8 | Where it is stored | `~/.config/nyiakeeper/t3/<version>/` (the program) and `~/.config/nyiakeeper/web/<project>/state/` (its state). |
 | 9 | How to delete it | Close every `--web` launch, then delete those two folders. The next launch downloads it again. |
 | 10 | Telemetry, updates | Turned off by a policy file that Nyia writes for each launch. T3 never updates itself. |
+| 11 | Workspaces | Work for both assistants. T3 shows one project, the workspace root; the assistant reaches the other repositories by path (`/workspace-repos/...`), like in the terminal. A read-only repository stays read-only. |
 
 ## Voice
 
@@ -72,10 +77,9 @@ says it is too old). What differs from claude:
 - T3 starts its own private `opencode serve` on a loopback port. It never installs, upgrades or signs in.
 - The Nyia prompt and the "no hosted models" setting reach that server through T3's policy file, for each
   launch. The built-in hosted `opencode` provider (free hosted models) is off and OpenCode auto-update is off.
-- Nyia enables the OpenCode provider in T3's settings file (`userdata/settings.json` of the project's T3 state)
-  when it creates that file. If the file already exists, Nyia leaves it as it is and says so; then enable
-  OpenCode in T3's settings (Providers) once.
-- A web chat has the Nyia prompt and the provider block only: the mesh and RAG servers of a plain launch are not in it
+- OpenCode is always on in T3: at each launch Nyia enables it in the project's T3 settings file
+  (`userdata/settings.json`) when it is off, says so in one line, and keeps every other setting.
+- A web chat has the Nyia prompt, the provider block and, in a workspace, access to its repositories only: the mesh and RAG servers of a plain launch are not in it
   (`--rag`, `--agent` and `--reviewer` are refused with `--web`).
 - A web chat is a normal OpenCode session. A plain launch and the web UI run two OpenCode servers over one
   session store.

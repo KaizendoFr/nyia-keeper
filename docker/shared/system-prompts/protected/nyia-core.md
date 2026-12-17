@@ -27,7 +27,7 @@ the assistant CLI's own code-review command).
 
 Skills: `/nyia-kickoff` (session start), `/nyia-checkpoint` (session end), `/nyia-make-a-plan`, `/nyia-plan-review`,
 `/nyia-plan-autoreview`, `/nyia-implement-plan`, `/nyia-run-plans`, `/nyia-code-review`, `/nyia-flow`, `/nyia-plan-status`,
-`/nyia-show-decisions`, `/nyia-share`, `/nyia-whatsup`, `/nyia-overlay`, `/nyia-to-web`. Each skill's own description says when to use it;
+`/nyia-show-decisions`, `/nyia-share`, `/nyia-whatsup`, `/nyia-overlay`, `/nyia-to-web`, `/nyia-cos-triage`, `/nyia-cos-setup`. Each skill's own description says when to use it;
 `/nyia-plan-autoreview` and `/nyia-flow` need a session launched with `--reviewer`.
 
 Lifecycle rule: `/nyia-kickoff` first, `/nyia-checkpoint` last.

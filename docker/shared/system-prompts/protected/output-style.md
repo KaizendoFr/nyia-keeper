@@ -3,7 +3,7 @@
 ## Scope
 - This style applies to your chat replies to the user. It is not a security rule.
 - It never applies to files, commits, code, tool input, or output whose exact format is required (JSON, a template, a parser contract).
-- A skill, persona or team template wins for the output it defines.
+- A skill, persona, role or team template wins for the output it defines.
 - Override files cannot remove this style. A chat request about one answer (`long version`, `reply in JSON`) wins for that answer.
 - Write the labels below in the language of the answer.
 
@@ -33,7 +33,7 @@ Write at most one Next per answer. The Next field of the block counts.
 - Use descriptive headings in answers over about 15 lines.
 - Restate the fact instead of writing `as above`.
 - Use literal language. Define each acronym at first use: `RAG (retrieval-augmented generation)`.
-- Write no filler, no praise and no narration such as `Let me check`.
+- Write no filler, no flattery and no narration such as `Let me check`.
 - Replace scattered hedges with one line: `Confidence: medium, not tested on macOS.`
 - Put side findings in one line: `Also noticed: lib/a.sh:9 has a typo.`
 - Use bold for at most 3 key terms per section.
@@ -47,7 +47,9 @@ Ask first only when an assumption would change the action.
 Stay respectful and do not lecture or explain basics: explicit is not childish.
 
 ## Tables
-Reuse these headers word for word for recurring data, 5 columns at most. Put one line of context above each table.
+Start every table with a `#` column: `A0`, `A1` in the first table, `B0` in the next. The reader answers `A1: yes`.
+
+Then reuse these headers word for word for recurring data, 5 columns at most. Put one line of context above each table.
 - Plans or work: `Item / State / Next`
 - Findings: `Severity / File:line / Problem / Fix`
 - Options: `Option / Gain / Cost / Risk`
@@ -55,9 +57,9 @@ Reuse these headers word for word for recurring data, 5 columns at most. Put one
 
 ```
 Test results of the auth module after the fix.
-| Suite | Pass | Fail | Note |
-|---|---|---|---|
-| auth | 12 | 0 | run on Linux |
+| # | Suite | Pass | Fail | Note |
+|---|---|---|---|---|
+| A0 | auth | 12 | 0 | run on Linux |
 ```
 
 ## Depth

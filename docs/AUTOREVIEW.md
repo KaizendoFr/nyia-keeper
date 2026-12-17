@@ -24,12 +24,44 @@ machine: run `nyia mesh why <task id>` there to read it.
 The assistant sends plan N to the reviewer, reads the answer, decides each point itself, fixes the plan
 and sends it again. It stops in one of two ways:
 
-- **Ready.** From the second round on, a round that leaves no critical item open ends the loop. Smaller
-  points go to `reviews/implementer-notes.md` and are for the implementation step.
-- **Review (stopped).** It tells you why and what is open. Typical reasons: the rounds ran out, a critical
-  point was declined, or a question is yours to answer (scope, security, network, credentials).
+- **Ready.** From the second round on, a round with no critical item ends the loop. Otherwise the last
+  round ends it: 3 rounds by default, then Ready. What is still open goes to
+  `reviews/implementer-notes.md`, with the assistant's answer to each point. The implementation reads those
+  notes, and the code review checks them in the real code.
+- **Review (stopped).** It tells you why and what is open. It stops for you only when:
+  - a safety check blocks or flags the plan or a review;
+  - its own answer would expose a secret, open access your project does not allow, or break one of your
+    `Critical here` lines;
+  - the plan cannot be built and it has no fix to propose;
+  - something technical failed (no reviewer, no answer, the plan changed).
+
+The assistant answers the other questions itself, with the answer it would recommend to you. The report
+lists those answers first, under `Decided for you:`, so you can reverse one. A point that was answered is
+closed: the reviewer is told not to raise it again, unless the fix is missing or a new real case appears.
 
 It never implements anything.
+
+## What counts as critical
+
+A point is critical only when it shows a concrete case where the plan, built as written:
+
+1. exposes a secret, or lets someone see or do what your project's `Trust model` does not allow;
+2. loses or corrupts your data;
+3. cannot be built;
+4. breaks one of your project's own `Critical here` lines.
+
+Everything else is a detail, and goes to the notes.
+
+**Your own list.** You can add up to 8 lines at the end of `.nyiakeeper/review-context.md` (its format is in
+[PLAN_FILE_CONTRACT.md](PLAN_FILE_CONTRACT.md), section 6), one case per line:
+
+```
+Critical here: a customer file leaves this machine
+```
+
+Start with none and build the list along the way. When you reversed one of the assistant's decisions, or
+when the code review found real harm in a point classed as a detail, the report may propose one new line
+under `Critical here?`. It is added only if you say yes.
 
 ## `/nyia-flow N`: from a Draft plan to reviewed code
 
@@ -59,12 +91,11 @@ plan's `decisions.md` as an entry with `decided-by: user`:
 | More rounds | `Topic: autoreview budget`, `Decision: grant 2 rounds` | The plan gets 2 more review rounds. Open points stay open: the next run applies the accepted fixes and reviews again. |
 | To skip the rest of the review | An entry whose Decision sets the plan Ready, then you set `Status: Ready` | The plan is Ready now, with the open points listed in your entry. No further review round runs. |
 
-A question the assistant could not settle (a critical point it declined, or a security or network
-question) stays open until you answer it in a `decided-by: user` entry. Granting rounds alone does not
-close it.
+A question that stopped the run stays open until you answer it in a `decided-by: user` entry. Granting
+rounds alone does not close it.
 
-Example: round 3 ends with one open point and no rounds left. Grant 1 round, and the next run fixes
-it and asks the reviewer once more. Or set Ready by hand, and the plan moves on with that point open.
+Example: round 3 stops because the only answer would open a new network route. Write your decision and
+grant 1 round, and the next run applies it and asks the reviewer once more. Or set Ready by hand.
 
 Before each round the assistant also copies your `decided-by: user` entries into a short "Owner decisions"
 section of the plan, so the reviewer knows what you already decided and does not raise it again. You never
@@ -72,6 +103,8 @@ write that section yourself: it is rebuilt from `decisions.md` every time.
 
 ## Known limits
 
+- A real problem found in the last round is checked in the code, not in the plan. Read the report's
+  `Open must-fix:` list when the plan matters a lot, or grant a round.
 - Autoreview is a helper, not a guarantee. Both the safety checks and the reviewers are assistants, and
   they can be wrong.
 - Any session can write a `decided-by: user` entry. Nothing proves that you wrote it. Read the entries

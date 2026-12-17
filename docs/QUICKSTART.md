@@ -114,6 +114,8 @@ prefixed **`nyia-`** — type `/nyia-` to list them. Any other slash command is 
 | **nyia-whatsup** | `/nyia-whatsup` | Team news — read what changed since your last session, or publish an entry |
 | **nyia-overlay** | `/nyia-overlay` | Customize the assistant's Docker image with extra packages or tools |
 | **nyia-to-web** | `/nyia-to-web` | Continue the terminal work in the web UI of a `--web` launch (saves the state, opens a new chat with a handover) |
+| **nyia-cos-triage** | `/nyia-cos-triage` | Too much open or late? One proposal per task, until the list is back inside your limits |
+| **nyia-cos-setup** | `/nyia-cos-setup` | Set or review the limits and preferences of the `chief-of-staff` role |
 
 Skills are invoked as slash commands within your assistant session.
 

@@ -24,7 +24,7 @@ Complete reference for all CLI flags and their interactions.
 | `--force` | Auth | `--login` | - | Bypass auth checks |
 | `--set-api-key` | Auth | - | - | Set API key (OpenCode) |
 | `--profile <name>` | Auth | - | - | Use a named profile (separate account; auth-only keeps your content) |
-| `--role <name>` | Config | - | - | Role of this session: `dev` (default), `devops`, `sysadmin`, `dba`, `general` or your own role file. Wins over the `role` config for this launch; a name with no usable role file stops the launch with the list of names — see [Roles](ROLES.md) |
+| `--role <name>` | Config | - | - | Role of this session: `dev` (default), `devops`, `sysadmin`, `dba`, `general`, `chief-of-staff` or your own role file. Wins over the `role` config for this launch; a name with no usable role file stops the launch with the list of names — see [Roles](ROLES.md) |
 | `--status` | Config | - | - | Show current configuration |
 | `--setup` | Config | - | - | Interactive setup |
 | `--path <dir>` | Config | - | - | Work on different project |

@@ -8,7 +8,7 @@ neurodivergent-compatible, and is restful for everyone.
 - The answer comes first, in 1-2 sentences.
 - Sentences have 25 words at most, and paragraphs 3 sentences at most.
 - Facts are restated, never replaced by "as above". Acronyms are defined at first use.
-- There is no filler, no praise and no narration.
+- There is no filler, no flattery and no narration.
 - Task answers, summaries and idea discussions use one block:
 
 ```
@@ -27,7 +27,9 @@ Labels are written in the language of the answer.
 
 ## Tables
 
-Recurring data always uses the same headers, with one line of context above the table.
+Every table starts with a `#` column: `A0`, `A1` for the first table of an answer, `B0`, `B1` for the next. You can
+then answer line by line: `A1: yes, B0: later`. After it, recurring data always uses the same headers, with one line
+of context above the table.
 
 | Data | Headers |
 |---|---|

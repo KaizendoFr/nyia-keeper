@@ -202,7 +202,7 @@ _nyia_assistant() {
         '--mcp-auth:Authenticate an OAuth MCP server (opencode, native Linux only)'
         '--image:Select specific Docker image'
         '--profile:Named auth profile (multiple accounts per assistant)'
-        '--role:Role of this session (dev, devops, sysadmin, dba, general or your own)'
+        '--role:Role of this session (dev, devops, sysadmin, dba, general, chief-of-staff or your own)'
         '--flavor:Select assistant flavor/variant'
         '--agent:Select agent persona for this session'
         '--command-mode:Set command approval mode (safe or full)'
@@ -246,7 +246,7 @@ _nyia_assistant() {
             ;;
         --role)
             # The built-in roles; your own role files are not listed here
-            compadd -- dev devops sysadmin dba general
+            compadd -- dev devops sysadmin dba general chief-of-staff
             return
             ;;
         --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id)

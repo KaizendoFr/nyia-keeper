@@ -95,6 +95,9 @@ main() {
     
     # Parse arguments using centralized parser
     parse_args "assistant" "$@"
+    # Plan 437: the `flavor` of nyia.conf fills FLAVOR when the command line left it empty. Before
+    # validate_args, so a configured selector meets the same checks as a typed --flavor.
+    nyia_apply_flavor_default "${PROJECT_PATH:-$(pwd)}"
     validate_args
     debug_args
 
@@ -410,6 +413,7 @@ main() {
     # stops here (exit 1, with the role names this project can use); an unapproved project role file is
     # asked about now. The verified copy is kept until the prompt is composed (run_assistant).
     nyia_role_launch_prepare "$PROJECT_PATH" || exit 1
+    nyia_flavor_default_note
 
     # Run requirements check before execution (unless skipped)
     if [[ "$SKIP_CHECKS" != "true" ]]; then
@@ -477,6 +481,10 @@ show_assistant_status() {
         local selected_image=$(find_best_image "$BASE_IMAGE_NAME" "false" 2>/dev/null || echo "No suitable image found")
     fi
     
+    # Plan 437: a flavor (typed or from nyia.conf) names its own image; no `Flavor:` line here, only the image.
+    if [[ -n "${FLAVOR:-}" && -z "${DOCKER_IMAGE:-}" ]]; then
+        selected_image=$(resolve_flavor_image "$BASE_IMAGE_NAME" "$FLAVOR" "" 2>/dev/null || echo "No suitable image found")
+    fi
     echo "  Selected image: $selected_image"
     echo "  Context dir: $PROJECT_PATH/$CONTEXT_DIR_NAME"
     
