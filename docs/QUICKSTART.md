@@ -111,7 +111,7 @@ prefixed **`nyia-`** — type `/nyia-` to list them. Any other slash command is 
 | **nyia-plan-status** | `/nyia-plan-status` | "Where are we?" — a filterable table of plans by status / roadmap label |
 | **nyia-show-decisions** | `/nyia-show-decisions` | The decision trail of a plan — what was decided, by whom, why |
 | **nyia-share** | `/nyia-share` | Promote / demote plans between private and team-shared |
-| **nyia-whatsup** | `/nyia-whatsup` | Team news — read what changed since your last session, or publish an entry |
+| **nyia-whatsup** | `/nyia-whatsup` | Team news — read what changed since your last session, or publish an entry. `/nyia-whatsup nyia`: what is new in Nyia itself |
 | **nyia-overlay** | `/nyia-overlay` | Customize the assistant's Docker image with extra packages or tools |
 | **nyia-to-web** | `/nyia-to-web` | Continue the terminal work in the web UI of a `--web` launch (saves the state, opens a new chat with a handover) |
 | **nyia-cos-triage** | `/nyia-cos-triage` | Too much open or late? One proposal per task, until the list is back inside your limits |

@@ -776,8 +776,10 @@ build_assistant_mode_args() {
 #   bwrap    = today: seccomp=unconfined, Docker's default AppArmor profile (works on open hosts only);
 #   apparmor = also --security-opt apparmor=nyia-codex-userns, a root-loaded profile (docker-default plus
 #              userns and mounts in the sandbox's own namespace): Codex's sandbox works again.
-#   auto     = apparmor when the host restricts AND the profile is loaded (loading it = the user's opt-in
-#              with sudo), else bwrap.
+#   auto     = apparmor when the profile is loaded (loading it = the user's opt-in with sudo), else bwrap.
+#              Until 2026-12-17 auto also asked for the sysctl to be 1. Wrong: on any host where Docker uses
+#              AppArmor, docker-default's "deny mount" alone stops bubblewrap ("Failed to make / slave"), with
+#              the sysctl at 0 too (measured, Ubuntu 26.04, codex 0.166.0 and 0.177.4; found on the owner's host).
 # The host decides, Docker applies: only `docker run` arguments change. Full mode is untouched (R4).
 # Tiers (D-432 env precedence): --codex-sandbox > NYIA_CODEX_SANDBOX in the launch environment >
 # global codex.conf > global nyia.conf > auto. A PROJECT file value is ignored with one notice: a
@@ -817,6 +819,35 @@ nyia_codex_profile_state() {
         [[ "$n" == "$NYIA_CODEX_APPARMOR_PROFILE" ]] && { echo loaded; return 0; }
     done
     echo absent
+}
+
+# nyia_codex_host_state [sysctl file] — prints restricted | confined | open | unknown: what stops Codex's
+# sandbox in a container started with Docker's default arguments.
+#   restricted = the sysctl is 1;
+#   confined   = it is not, but Docker's own profile docker-default is loaded: its "deny mount" stops
+#                bubblewrap all the same (2026-12-17, see the strategy notes above);
+#   open       = neither: nothing known blocks it (also when Docker has not loaded its profile yet: the
+#                screen's own start check still catches that).
+# Limit: the profile list says "loaded", not "used": a rootless Docker beside a normal one reads confined.
+nyia_codex_host_state() {
+    local host d="${_NYIA_APPARMOR_POLICY_DIR:-/sys/kernel/security/apparmor/policy/profiles}" f n
+    host=$(nyia_host_restricts_userns "${1:-${_NYIA_USERNS_SYSCTL_FILE:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}}")
+    [[ "$host" != restricted ]] || { echo restricted; return 0; }
+    for f in "$d"/docker-default.*/name; do
+        [[ -f "$f" && -r "$f" ]] || continue
+        n=""; { IFS= read -r n < "$f"; } 2>/dev/null || true
+        [[ "$n" == docker-default ]] && { echo confined; return 0; }
+    done
+    echo "$host"
+}
+
+# _nyia_codex_host_reason <host state> — why the sandbox is blocked, for the text in parentheses.
+_nyia_codex_host_reason() {
+    case "${1-}" in
+        restricted) echo "$NYIA_USERNS_SYSCTL_NAME=1" ;;
+        confined)   echo "Docker's default AppArmor profile forbids the mounts it needs" ;;
+        *)          echo "$NYIA_USERNS_SYSCTL_NAME=unreadable" ;;
+    esac
 }
 
 # nyia_codex_profile_path — the shipped profile file: dev checkout (lib/../docker) or install
@@ -925,7 +956,7 @@ resolve_codex_sandbox_strategy() {
     local eff="$req"
     if [[ "$req" == auto ]]; then
         eff=bwrap
-        [[ "$host" == restricted && "$prof" == loaded ]] && eff=apparmor
+        [[ "$prof" == loaded ]] && eff=apparmor
     fi
     printf '%s\t%s\t%s\n' "$eff" "$req" "$src"
 }
@@ -972,7 +1003,7 @@ nyia_codex_sandbox_prepare() {
     [[ "${NYIA_MESH_PEER:-}" == 1 || "${MESH_WORKER:-}" == true ]] && peer=1
     [[ "$mode" != full || "$peer" == 1 ]] || return 0
     sysf="${_NYIA_USERNS_SYSCTL_FILE:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
-    host=$(nyia_host_restricts_userns "$sysf")
+    host=$(nyia_codex_host_state "$sysf")
     [[ "$host" == unknown ]] && echo "Nyia Keeper: cannot read $(nyia_show_config_text "$sysf") as 0 or 1; treating the host as restricting user namespaces." >&2
     prof=$(nyia_codex_profile_state)
     IFS=$'\t' read -r eff req src < <(resolve_codex_sandbox_strategy "$project" "$host" "$prof")
@@ -980,12 +1011,12 @@ nyia_codex_sandbox_prepare() {
         echo "Nyia Keeper: codex_sandbox=apparmor (source: $(nyia_show_config_text "$src")), but the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is not loaded. Nothing was launched." >&2
         echo "  Install it once (needs root, run by you), then relaunch:" >&2
         nyia_codex_print_profile_fix
-        echo "  Or use --codex-sandbox auto (Codex's sandbox then needs an open host)." >&2
+        echo "  Or use --codex-sandbox auto (Codex's sandbox then works only on a host without AppArmor)." >&2
         return 1
     fi
     [[ "$eff" == apparmor && "$prof" == unknown ]] \
         && echo "Nyia Keeper: cannot check whether the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is loaded (no readable AppArmor interface here); Docker refuses to start the container if it is not." >&2
-    [[ "$req" == auto && "$eff" == apparmor ]] && note=", auto: host restricts user namespaces"
+    [[ "$req" == auto && "$eff" == apparmor ]] && note=", auto: Nyia's AppArmor profile is loaded"
     NYIA_CODEX_SANDBOX_STRATEGY="$eff"
     # Plan 460 R11: the strategy line is a detail (debug), except when auto chose apparmor (the user should
     # know the profile is in use); a blocked sandbox prints its red lines below anyway.
@@ -998,7 +1029,7 @@ nyia_codex_sandbox_prepare() {
     if nyia_codex_commands_blocked codex "$( (( peer )) && echo safe || echo "$mode")" "$eff" "$host"; then
         NYIA_CODEX_SANDBOX_BLOCKED=1
         (( peer )) && return 0      # a reviewer: R9's attach line and review cause, not the session lines
-        _nyia_red_lines "Nyia Keeper: Codex cannot run commands on this host in safe mode: the host blocks Codex's sandbox ($NYIA_USERNS_SYSCTL_NAME=$( [[ "$host" == restricted ]] && echo 1 || echo unreadable))."
+        _nyia_red_lines "Nyia Keeper: Codex cannot run commands on this host in safe mode: the host blocks Codex's sandbox ($(_nyia_codex_host_reason "$host"))."
         _nyia_codex_print_blocked_fixes
     fi
     return 0
@@ -1009,7 +1040,7 @@ nyia_codex_sandbox_prepare() {
 # principal is. Quiet: the peer prints its own notices in its log.
 nyia_codex_reviewer_commands_blocked() {
     local host prof eff req src
-    host=$(nyia_host_restricts_userns)
+    host=$(nyia_codex_host_state)
     prof=$(nyia_codex_profile_state)
     IFS=$'\t' read -r eff req src < <(resolve_codex_sandbox_strategy "${1-}" "$host" "$prof" 2>/dev/null)
     nyia_codex_commands_blocked codex safe "${eff:-bwrap}" "$host"
@@ -1038,7 +1069,7 @@ nyia_codex_sandbox_close_notice() {
 # resolved in THIS process with the launch's own inputs (flag, environment, global configs, auto).
 nyia_codex_requirement_inputs() {
     local host prof eff req src
-    host=$(nyia_host_restricts_userns "${_NYIA_USERNS_SYSCTL_FILE:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}")
+    host=$(nyia_codex_host_state)
     prof=$(nyia_codex_profile_state)
     IFS=$'\t' read -r eff req src < <(resolve_codex_sandbox_strategy "${1-}" "$host" "$prof" 2>/dev/null)
     printf '%s\t%s\t%s\t%s\t%s\n' "$host" "$prof" "${eff:-bwrap}" "${req:-auto}" "${src:-default}"
@@ -1080,7 +1111,7 @@ nyia_codex_requirement_check() {
     way=$(_nyia_codex_req_way "$a" "$mode" "${4-}") || return 0                          # rules 2, 3
     IFS=$'\t' read -r host prof eff req src < <(nyia_codex_requirement_inputs "$project")
     if [[ "$req" == apparmor && "$prof" == absent ]]; then                               # rule 4
-        _nyia_codex_req_fail_profile "$src" "$host"; return 1
+        _nyia_codex_req_fail_profile "$src"; return 1
     fi
     if [[ "$req" == apparmor && "$prof" == unknown ]]; then                              # rule 5
         _nyia_codex_req_warn_unknown_profile "$src"; return 2
@@ -1091,19 +1122,20 @@ nyia_codex_requirement_check() {
     fi
     if [[ "$host" == unknown ]]; then _nyia_codex_req_warn_host "$way"; return 2; fi     # rule 8
     if [[ "$way" == S ]]; then                                                           # rule 9
-        _nyia_codex_req_fail_blocked "$req" "$prof" "$src"
+        _nyia_codex_req_fail_blocked "$req" "$prof" "$src" "$host"
         # Plan 460 R7b: codex is also the main CLI in safe mode: way S decides, one line says the rest.
         [[ "$a" == codex && "$mode" != full ]] && echo "  The codex session itself would also run no command in safe mode." >&2
         return 1
     fi
-    _nyia_codex_req_error_way_p; return 2
+    _nyia_codex_req_error_way_p "$host"; return 2
 }
 
-# Plan 460 R6, way P: a plain codex session in safe mode on a restricted host. The launch goes on (rc 2).
-_nyia_codex_req_error_way_p() {
-    local l="Codex prerequisite: ERROR. This host blocks Codex's sandbox ($NYIA_USERNS_SYSCTL_NAME=1): in safe mode Codex will run no command."
+# Plan 460 R6, way P: a plain codex session in safe mode on a host that blocks the sandbox. The launch
+# goes on (rc 2).
+_nyia_codex_req_error_way_p() {   # <host state>
+    local l="Codex prerequisite: ERROR. This host blocks Codex's sandbox ($(_nyia_codex_host_reason "${1-}")): in safe mode Codex will run no command."
     if [[ -t 2 ]]; then printf '\033[31m%s\033[0m\n' "$l" >&2; else printf '%s\n' "$l" >&2; fi   # red on a terminal (R6)
-    printf '%s\n' "  Nyia's AppArmor profile lets Codex's sandbox create its user namespace inside the container, and nothing else." \
+    printf '%s\n' "  Nyia's AppArmor profile lets Codex's sandbox create its user namespace and its mounts inside the container." \
                   "  What it changes on your host: docs/CONFIGURATION.md, section \"Codex on hosts that restrict user namespaces\"." >&2
     _nyia_codex_print_blocked_fixes
 }
@@ -1121,14 +1153,12 @@ _nyia_codex_req_check_by_hand() {
     nyia_codex_print_profile_fix
 }
 
-# Rule 4: apparmor asked for, profile absent. Says nothing about a blocked sandbox (false on an open host);
-# offers --codex-sandbox auto only on an open host (elsewhere auto chooses bwrap).
-_nyia_codex_req_fail_profile() {   # <source> <host state>
+# Rule 4: apparmor asked for, profile absent.
+_nyia_codex_req_fail_profile() {   # <source>
     {
         echo "Codex prerequisite: FAIL. codex_sandbox=apparmor (set by: $(_nyia_codex_src_words "${1-}")), but the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is not loaded, so Docker would refuse the codex container."
         echo "  Install it once (needs root, run by you), then relaunch:"
         nyia_codex_print_profile_fix
-        [[ "${2-}" == open ]] && echo "  Or use --codex-sandbox auto: this host does not restrict user namespaces, so Codex's sandbox needs no profile here."
     } >&2
 }
 
@@ -1145,11 +1175,11 @@ _nyia_codex_req_warn_host() {   # <way S|P>
     echo "Codex prerequisite: warning. Nyia cannot read $NYIA_USERNS_SYSCTL_NAME as 0 or 1; $what" >&2
 }
 
-# Rule 9, way S: a restricted host and the effective strategy bwrap. One complete fix per case.
-_nyia_codex_req_fail_blocked() {   # <requested> <profile state> <source>
+# Rule 9, way S: a host that blocks the sandbox and the effective strategy bwrap. One complete fix per case.
+_nyia_codex_req_fail_blocked() {   # <requested> <profile state> <source> <host state>
     local set="codex_sandbox=bwrap (set by: $(_nyia_codex_src_words "${3-}"))"
     {
-        echo "Codex prerequisite: FAIL. This host blocks the sandbox that Codex needs ($NYIA_USERNS_SYSCTL_NAME=1). A codex screen proves that sandbox when it starts, so this launch would be refused later."
+        echo "Codex prerequisite: FAIL. This host blocks the sandbox that Codex needs ($(_nyia_codex_host_reason "${4-}")). A codex screen proves that sandbox when it starts, so this launch would be refused later."
         case "${1-}:${2-}" in
             bwrap:loaded) echo "  Fix: change $set to auto or apparmor (the profile is already loaded)." ;;
             bwrap:absent) echo "  Fix: change $set to auto or apparmor, AND install Nyia's AppArmor profile once (needs root, run by you):"

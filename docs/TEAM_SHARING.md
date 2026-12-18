@@ -211,6 +211,7 @@ everyone else sees it instead of finding out by accident.
 | `/nyia-whatsup list` | List all entries with a read / unread / hidden marker |
 | `/nyia-whatsup ack <id>` | Acknowledge an entry (dismisses a `breaking` warning) |
 | `/nyia-whatsup hide <id>` | Permanently hide an entry ("not for me") |
+| `/nyia-whatsup nyia` | What is new in Nyia Keeper itself (the 2 newest releases; add `all` for more) |
 
 ### How entries are stored
 

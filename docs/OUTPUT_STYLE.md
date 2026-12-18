@@ -28,7 +28,8 @@ Labels are written in the language of the answer.
 ## Tables
 
 Every table starts with a `#` column: `A0`, `A1` for the first table of an answer, `B0`, `B1` for the next. You can
-then answer line by line: `A1: yes, B0: later`. After it, recurring data always uses the same headers, with one line
+then answer line by line: `A1: yes, B0: later`. Letters start again at `A` in every answer; only an item that stays open
+over several answers keeps its own number (`T1`, `T2`). After it, recurring data always uses the same headers, with one line
 of context above the table.
 
 | Data | Headers |

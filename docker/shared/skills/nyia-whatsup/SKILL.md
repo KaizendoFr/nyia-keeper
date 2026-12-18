@@ -1,6 +1,6 @@
 ---
 name: nyia-whatsup
-description: Team news distribution. Read what teammates changed (skills, prompts, conventions) since your last session, or publish a news entry after shipping something worth knowing about. Use /nyia-whatsup to read, /nyia-whatsup add to publish.
+description: Team news distribution. Read what teammates changed (skills, prompts, conventions) since your last session, or publish a news entry after shipping something worth knowing about. Use /nyia-whatsup to read, /nyia-whatsup add to publish, /nyia-whatsup nyia for what is new in Nyia Keeper itself.
 ---
 
 # whatsup - Team News
@@ -142,6 +142,19 @@ Follow draft → confirm → commit:
    - Commit with message: `news(whatsup): <title>`
    - In standalone mode (or no git), just write the file and tell the user it is
      not committed.
+
+### `/nyia-whatsup nyia`
+
+What is new in Nyia Keeper itself, not team news. Also use it when the user asks what is new in Nyia.
+
+1. Read `NEWS.md` in this skill's own directory (beside this SKILL.md). Skip Environment Detection: this
+   command reads no entry and writes nothing (no `.seen.json`).
+2. Show the 2 newest releases, newest first, with their lines as written. `/nyia-whatsup nyia all` shows every
+   release in the file; `/nyia-whatsup nyia beta.25` shows that one.
+3. Never add a feature that is not in the file. The file is missing, or the asked release is not in it → say so,
+   and name the project's `CHANGELOG.md`: https://github.com/KaizendoFr/nyia-keeper/blob/main/CHANGELOG.md
+4. The user asks how to use a feature → explain it from the line and from `nyia <command> --help`, which they
+   run on the host.
 
 ### `/nyia-whatsup ack <id>`
 

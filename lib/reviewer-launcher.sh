@@ -586,6 +586,37 @@ reviewer_launch_screens() {
     return 0
 }
 
+# _rv_screen_unsafe_help <container> - why a codex screen refused, and the fix for THAT reason. The screen's probe
+# has two parts: a control (can this container reach the supplier at all?) and codex's sandbox. Only the second one
+# has to do with AppArmor. Found 2026-12-17: the AppArmor text was printed for every reason, three times in a row
+# to an owner whose profile was installed. Matches the probe's own fixed words (mesh-screen-watch.sh), prints ours.
+_rv_screen_unsafe_help() {
+    local c="$1" log applied
+    log=$(docker logs --tail 12 "$c" 2>&1) || log=""
+    case "$log" in
+        *"probe: the supplier host does not resolve here"*|*"probe: the control run outside the sandbox did not reach"*)
+            _rv_err "  This is a network problem, not AppArmor: do not install the profile again."
+            _rv_err "  A container on Docker's default network cannot reach api.openai.com (IPv4, port 443) from this computer."
+            _rv_err "  The main session can still work: it uses the host's network, a screen does not."
+            _rv_err "  Usual causes: a VPN, the DNS servers Docker gives its containers, or a firewall. Test it without Nyia:"
+            _rv_err "    docker run --rm debian:stable-slim getent ahostsv4 api.openai.com"
+            _rv_err "  It must print addresses. Try once with the VPN off, then relaunch."
+            return 0 ;;
+    esac
+    applied=$(docker inspect --format '{{.AppArmorProfile}}' "$c" 2>/dev/null) || applied=""
+    _rv_load_command_policy || return 0
+    if [[ "$applied" == "$NYIA_CODEX_APPARMOR_PROFILE" ]]; then
+        _rv_err "  Codex's sandbox did not pass its start check, and AppArmor is not the reason: Nyia's profile is in use."
+        _rv_err "  Do not install it again. The screen's own reason is below; please report it."
+    elif [[ "$(nyia_codex_profile_state)" == loaded ]]; then
+        _rv_err "  Nyia's AppArmor profile is loaded, but this launch does not use it. Set codex_sandbox to auto and relaunch:"
+        _rv_err "    nyia config global codex_sandbox=auto"
+    else
+        _rv_err "  a codex screen starts only when codex's sandbox runs its commands with no network; on this host it does not. Install Nyia's AppArmor profile once (needs root, run by you), then relaunch:"
+        nyia_codex_print_profile_fix   # Plan 460 R5: the commands here too
+    fi
+}
+
 # Every screen ready (fresh idle heartbeat of the pinned identity), or one is down / gone / late.
 _rv_wait_screens() {   # <root> <since> <principal>
     local root="$1" since="$2" principal="$3" deadline i role a kind rv ident pol det ps st cause rest pending
@@ -603,11 +634,8 @@ _rv_wait_screens() {   # <root> <since> <principal>
             read -r st cause rest <<< "$(reviewer_spool_screen_state "$root" "$kind" "$rv")"
             if [[ "$st" == down ]]; then
                 _rv_err "the $kind screen${rv:+ of $rv} is down ($cause)"
-                if [[ "$cause" == screen-unsafe ]]; then
-                    _rv_err "  a codex screen starts only when codex's sandbox runs its commands with no network; on this host it does not. Install Nyia's AppArmor profile once (needs root, run by you), then relaunch:"
-                    _rv_load_command_policy && nyia_codex_print_profile_fix   # Plan 460 R5: the commands here too
-                fi
-                docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>/dev/null | grep -v "^$SPOOL_WHY_MARK " | sed 's/^/    /' >&2 || true
+                [[ "$cause" != screen-unsafe ]] || _rv_screen_unsafe_help "${_RV_SCREENS[$i]}"
+                docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>&1 | grep -v "^$SPOOL_WHY_MARK " | sed 's/^/    /' >&2 || true
                 return 1
             fi
             if ! _rv_container_running "${_RV_SCREENS[$i]}"; then

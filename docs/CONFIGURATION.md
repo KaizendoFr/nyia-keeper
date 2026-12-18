@@ -152,8 +152,8 @@ says so with a red line when the session starts and again when it ends, each wit
 
 | Value | What the codex container gets |
 |---|---|
-| `auto` (default) | `apparmor` when the host restricts user namespaces **and** Nyia's profile is loaded; otherwise `bwrap` |
-| `bwrap` | today's arguments: `seccomp=unconfined` only. Codex's sandbox works on an open host only |
+| `auto` (default) | `apparmor` when Nyia's profile is loaded; otherwise `bwrap` |
+| `bwrap` | `seccomp=unconfined` only. Codex's sandbox then works only on a host where Docker does not use AppArmor: Docker's own profile forbids the mounts it needs, also when the setting above is `0` |
 | `apparmor` | also `--security-opt apparmor=nyia-codex-userns`. The launch stops, with the exact `sudo` lines, when the profile is not loaded |
 
 Fix once (needs root; Nyia never runs `sudo` for you). `nyia-codex --check-requirements` prints these two
@@ -170,7 +170,7 @@ profile (Nyia stores it, and refuses to print line 1 when its own file was modif
 `FAILED`, the file in `/etc/apparmor.d/` is not Nyia's profile: remove or replace it yourself. A profile loaded
 with `apparmor_parser -r` from another path is gone after a reboot. In a dev checkout, Nyia adds a line: the file
 is in your checkout, which AI sessions can edit, so check `git diff` and `git log` on it first. With the profile loaded, `auto` picks it up by itself and the launch says
-`Codex sandbox: apparmor (source: default, auto: host restricts user namespaces)`.
+`Codex sandbox: apparmor (source: default, auto: Nyia's AppArmor profile is loaded)`.
 
 Tiers: `--codex-sandbox` > `NYIA_CODEX_SANDBOX` in the launch environment > global `codex.conf` > global
 `nyia.conf` > `auto`. A **project** value is ignored with one notice (and `nyia config project` refuses it): a
@@ -194,15 +194,16 @@ in the launch (the main assistant, or a `--reviewer`), and only when codex needs
 The outcomes, in the order the check decides them:
 
 - `codex_sandbox=apparmor` asked for, and the profile is not loaded: **FAIL**. Docker would refuse the container.
-  The text gives the load command. On a host that does not restrict user namespaces it also offers
-  `--codex-sandbox auto`.
+  The text gives the load command.
 - `codex_sandbox=apparmor` asked for, and Nyia cannot read which profiles are loaded (no readable AppArmor
   interface): a warning, with how to check by hand (`sudo aa-status`).
-- The host does not restrict user namespaces, or the strategy is `apparmor` with the profile loaded: OK.
+- The strategy is `apparmor` with the profile loaded, or nothing known on the host blocks the sandbox (user
+  namespaces are not restricted and Docker's own AppArmor profile `docker-default` is not loaded): OK.
   `--check-requirements` prints one line that names the strategy and why it works.
 - Nyia cannot read `kernel.apparmor_restrict_unprivileged_userns` as 0 or 1: a warning. The screen or the session
   finds out when it starts.
-- The host restricts user namespaces and the strategy is `bwrap` (the profile is not loaded under `auto`, or
+- The host blocks the sandbox (it restricts user namespaces, or `docker-default` is loaded, whatever the setting
+  above says) and the strategy is `bwrap` (the profile is not loaded under `auto`, or
   `bwrap` was asked for): **FAIL** for a launch with a codex screen, before any container starts. The text gives
   the fix for your case (load the profile; change the setting; or check by hand). For a plain codex session it is
   one warning only: the session starts as before, and codex runs no command.

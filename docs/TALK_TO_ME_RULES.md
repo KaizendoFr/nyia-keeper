@@ -57,6 +57,8 @@ Stay respectful. Do not lecture or explain basics: explicit is not childish.
 ## Tables
 Start every table with a `#` column: `A0`, `A1` in the first table, `B0` in the next. The reader answers `A1: yes`.
 
+Letters restart at `A` in every answer. An item open over several answers keeps one number: `T1`.
+
 Then reuse these headers word for word for recurring data, 5 columns at most. Put one line of context above each table.
 ```
 | # | Option | Gain | Cost | Risk |

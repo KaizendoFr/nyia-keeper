@@ -171,7 +171,11 @@ consolidated=true
 
 Direct launch in an rw member:
 ```
-Nyia refuses to start: this project is a member of a consolidated workspace. Its Nyia state lives in the parent project. Open the parent, or remove this project from the parent's workspace.conf and delete .nyiakeeper-workspace-member.
+Nyia refuses to start: this project is a member of a consolidated workspace. Its Nyia state lives in the parent project.
+To work on it, choose one:
+  - In the workspace: launch from the parent project.
+  - Here too (both ways): in the parent project run `nyia workspace edit`, change this project's mode from rw to rw+local, then delete .nyiakeeper-workspace-member here. First check .claude/, .mcp.json and CLAUDE.md here: workspace sessions could have written them.
+  - Here only: remove this project from the parent's workspace.conf, then delete .nyiakeeper-workspace-member here.
 ```
 
 ### A Repo That Is Also a Local Project

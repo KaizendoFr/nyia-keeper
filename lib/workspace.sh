@@ -788,7 +788,11 @@ _nyia_ws_consolidated_apply() {
 # nyia_member_refuse_direct <project> — R6: lstat only, no read and no write, so it is safe first.
 nyia_member_refuse_direct() {
     [[ -e "$1/$NYIA_MEMBER_MARKER" || -L "$1/$NYIA_MEMBER_MARKER" ]] || return 0
-    printf '%s\n' "Nyia refuses to start: this project is a member of a consolidated workspace. Its Nyia state lives in the parent project. Open the parent, or remove this project from the parent's workspace.conf and delete .nyiakeeper-workspace-member." >&2
+    printf '%s\n' "Nyia refuses to start: this project is a member of a consolidated workspace. Its Nyia state lives in the parent project.
+To work on it, choose one:
+  - In the workspace: launch from the parent project.
+  - Here too (both ways): in the parent project run \`nyia workspace edit\`, change this project's mode from rw to rw+local, then delete .nyiakeeper-workspace-member here. First check .claude/, .mcp.json and CLAUDE.md here: workspace sessions could have written them.
+  - Here only: remove this project from the parent's workspace.conf, then delete .nyiakeeper-workspace-member here." >&2
     return 1
 }
 
