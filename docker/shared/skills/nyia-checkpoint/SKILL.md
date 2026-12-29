@@ -1,6 +1,6 @@
 ---
 name: nyia-checkpoint
-description: Save session state before context compaction or shutdown. Updates todo.md, context.md, and active plans to preserve work continuity. Use before ending a session or when context is getting large.
+description: Save session state before context compaction or shutdown. Updates plan Status, context.md, and active plans to preserve work continuity. Use before ending a session or when context is getting large.
 ---
 
 # Checkpoint - Session State Preservation

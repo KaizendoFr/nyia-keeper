@@ -1,42 +1,142 @@
 #!/usr/bin/env bash
-# Nyia Keeper: prevent committing excluded file placeholders (Plan 175)
+# SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
+# Nyia Keeper: no commit changes a hidden file (Plans 175, 500).
 #
-# This hook scans staged files for the placeholder marker text inserted by the
-# mount exclusions system. If any staged file contains the marker it means the
-# real file was replaced by a placeholder inside the container, and committing
-# it would corrupt the repository.
+# A file that Nyia hides is a placeholder in the container. A commit that stages the placeholder, or the file's
+# deletion, would damage the real file for everybody. Refused here:
+#   1. a staged file that holds the placeholder text;
+#   2. any staged change, a deletion too, of a path that is hidden: on the list the host wrote for this session, or
+#      mounted as hidden in this repository (hidden-mounts; workspace members are not on the list).
+# A NEW file that is only Nyia's placeholder on a hidden path (`git add -A` takes it) is left out of the commit instead, with one
+# line: it never was in the repository, so nothing real is lost. When nothing else is staged the commit is refused.
+# Git's skip-worktree bit is not used: another session that ends clears it.
 #
-# The image runs it through docker/shared/git-hooks/dispatch (Plan 375 R4).
-# It is safe to run outside of Nyia Keeper containers (no-ops when marker absent).
+# The image runs it through docker/shared/git-hooks/dispatch (Plan 375 R4). Outside a container it does nothing.
+# It stops accidents, not a hostile session: --no-verify skips it.
 
 MARKER="FILE EXCLUDED FOR SECURITY"
-bad_files=()
+declare -A hidden=() mounted=()
+prefixes=()
 
-# Iterate over all staged files (added, copied, modified, renamed)
-while IFS= read -r file; do
-    # Read the staged content (not the working-tree file) and check first 10 lines
-    if git show ":$file" 2>/dev/null | head -10 | grep -qF "$MARKER"; then
+# _read_hidden_list <project> — hidden[<path relative to the project>], for files and folders.
+_read_hidden_list() {
+    local key value p
+    local -a part
+    while IFS='=' read -r key value; do
+        case "$key" in excluded_files|system_files|excluded_dirs|system_dirs) ;; *) continue ;; esac
+        [[ -n "$value" ]] || continue
+        IFS=',' read -ra part <<< "$value"
+        for p in "${part[@]}"; do [[ -z "$p" ]] || hidden["$p"]=1; done
+    done < "$1/.nyiakeeper/.excluded-files.cache"
+}
+
+# _common_dir [dir] — the shared git folder of a repository. Git sets GIT_DIR and others for a hook: dropped for another dir.
+_common_dir() (
+    # shellcheck disable=SC2046  # a list of variable names, by design
+    if [[ -n "${1:-}" ]]; then unset $(git rev-parse --local-env-vars); cd "$1" || return 1; fi
+    d="$(git rev-parse --git-common-dir 2>/dev/null)" && cd "$d" 2>/dev/null && pwd -P
+)
+
+# _find_prefixes — what to put before a staged name to get its path in the project: nothing for the project's own repo and
+# its other worktrees, the folder for a repo inside the project. None for any other repo.
+_find_prefixes() {
+    local top root here
+    root="$(cd "${NYIA_PROJECT_PATH:-/nonexistent}" 2>/dev/null && pwd -P)" && [[ -f "$root/.nyiakeeper/.excluded-files.cache" ]] || return 1
+    top="$(cd "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null && pwd -P)" || return 1
+    if [[ "$top" == "$root" ]]; then prefixes=(""); return 0; fi
+    [[ "$top" != "$root"/* ]] || prefixes=("${top#"$root"/}/")
+    here="$(_common_dir)"
+    [[ -z "$here" || "$here" != "$(_common_dir "$root")" ]] || prefixes+=("")
+    (( ${#prefixes[@]} ))
+}
+
+# _at_or_below <array name> <path> — the path itself or a folder above it is a key of the array.
+_at_or_below() {
+    local -n _keys="$1"
+    local p="$2"
+    while :; do
+        [[ -z "${_keys["$p"]+x}" ]] || return 0
+        [[ "$p" == */* ]] || return 1
+        p="${p%/*}"
+    done
+}
+
+# _is_hidden <staged name>
+_is_hidden() {
+    local pre
+    _at_or_below mounted "$1" && return 0
+    for pre in "${prefixes[@]}"; do _at_or_below hidden "$pre$1" && return 0; done
+    return 1
+}
+
+# _in_commit <commit> <name>
+_in_commit() { [[ -n "$(git --literal-pathspecs ls-tree --full-tree -z --name-only "$1" -- "$2" 2>/dev/null | tr -d '\0')" ]]; }
+
+# _comes_from_git <status> <staged name> — a merge, cherry-pick or rebase in progress brings exactly this version from another
+# commit: real content, not the placeholder. Refusing it would make the user drop the other side's change. A deletion counts
+# only when the other side really deleted the file; that it never had it proves nothing.
+_comes_from_git() {
+    local h before
+    for h in MERGE_HEAD CHERRY_PICK_HEAD REBASE_HEAD; do
+        git rev-parse -q --verify "$h^{commit}" >/dev/null 2>&1 || continue
+        # Git leaves REBASE_HEAD behind when a rebase is over.
+        [[ "$h" != REBASE_HEAD || -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]] || continue
+        if [[ "$1" == D ]]; then
+            before="$h^"; [[ "$h" != MERGE_HEAD ]] || before="$(git merge-base HEAD "$h" 2>/dev/null)"
+            [[ -n "$before" ]] && _in_commit "$before" "$2" && ! _in_commit "$h" "$2" && return 0
+            continue
+        fi
+        git --literal-pathspecs diff --cached --quiet --no-ext-diff "$h" -- "$2" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# _is_placeholder <staged name> — its first line is exactly the first line of one of Nyia's three texts (lib/mount-exclusions.sh).
+# WHY exact: a real file that only quotes the text must never be left out: in a folder kept in memory it would be lost.
+_is_placeholder() {
+    local first=""
+    IFS= read -r first < <(git show ":$1" 2>/dev/null | head -n 1 | tr -d '\0')
+    [[ "$first" == "🔒 $MARKER" || "$first" == "🔒 $MARKER: Nyia Keeper control file." \
+        || "$first" == "# 🔒 Directory Excluded for Security" ]]
+}
+
+bad_files=() new_files=() staged=0
+_find_prefixes && _read_hidden_list "$NYIA_PROJECT_PATH"
+while IFS= read -r -d '' file; do mounted["$file"]=1; done \
+    < <("$(dirname -- "${BASH_SOURCE[0]}")/hidden-mounts" "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null)
+# --no-renames: moving a hidden file away is a deletion of its name.
+while IFS= read -r -d '' status && IFS= read -r -d '' file; do
+    staged=$((staged + 1))
+    if [[ "$status" == A ]] && (( ${#hidden[@]} + ${#mounted[@]} )) && _is_hidden "$file" && _is_placeholder "$file" \
+        && ! _comes_from_git "$status" "$file"; then
+        new_files+=("$file")
+    elif [[ "$status" != D ]] && git show ":$file" 2>/dev/null | head -10 | grep -aF "$MARKER" >/dev/null; then
+        bad_files+=("$file")
+    elif (( ${#hidden[@]} + ${#mounted[@]} )) && _is_hidden "$file" && ! _comes_from_git "$status" "$file"; then
         bad_files+=("$file")
     fi
-done < <(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null)
+done < <(git diff --cached --name-status -z --no-renames --no-ext-diff 2>/dev/null)
 
-if [[ ${#bad_files[@]} -gt 0 ]]; then
-    echo "" >&2
-    echo "ERROR: Nyia Keeper blocked commit — staged files contain exclusion placeholders:" >&2
-    printf "  - %s\n" "${bad_files[@]}" >&2
-    echo "" >&2
-    echo "These files were replaced with security placeholders inside the container." >&2
-    echo "Committing them would overwrite the real content in git history." >&2
-    echo "" >&2
-    echo "To unstage each file:" >&2
-    for f in "${bad_files[@]}"; do
-        echo "  git reset HEAD \"$f\"" >&2
-    done
-    echo "" >&2
-    echo "The real file content is safe on the host filesystem." >&2
-    echo "To include this file in the container, use --disable-exclusions." >&2
-    echo "" >&2
-    exit 1
+if (( ${#new_files[@]} )); then
+    if (( ${#bad_files[@]} == 0 && staged > ${#new_files[@]} )) \
+        && printf '%s\0' "${new_files[@]}" | (cd -- "$(git rev-parse --show-toplevel)" && git update-index -z --force-remove --stdin); then
+        printf 'Nyia Keeper: left out of the commit, only a placeholder of a hidden file: %q\n' "${new_files[@]}" >&2
+    else
+        bad_files+=("${new_files[@]}")
+    fi
 fi
-
-exit 0
+(( ${#bad_files[@]} )) || exit 0
+{
+    echo ""
+    echo "ERROR: Nyia Keeper blocked commit: it changes or deletes files that are hidden in this session:"
+    printf '  - %q\n' "${bad_files[@]}"
+    echo ""
+    echo "The container sees placeholders in their place, so the commit would damage the real files."
+    echo "To take each file out of the commit:"
+    printf '  git reset HEAD -- %q\n' "${bad_files[@]}"
+    echo ""
+    echo "The real file content is safe on the host filesystem."
+    echo "To change such a file, commit it on the host, or start a session with --disable-exclusions."
+    echo ""
+} >&2
+exit 1

@@ -7,12 +7,12 @@
 # Fallback print functions
 if ! declare -f print_verbose >/dev/null 2>&1; then
     # Plan 453: the launchers load cli-parser.sh first (its print_verbose follows the log level). This fallback
-    # keeps its own text and stream; the level debug opens it as well as VERBOSE.
-    print_verbose() { [[ "${VERBOSE:-false}" == "true" || "${NYIA_LOG_LEVEL_EFFECTIVE-}" == "debug" ]] && echo "🔍 $*"; return 0; }
+    # keeps its own text, on stderr (Plan 515: callers capture stdout); the level debug opens it as well as VERBOSE.
+    print_verbose() { [[ "${VERBOSE:-false}" == "true" || "${NYIA_LOG_LEVEL_EFFECTIVE-}" == "debug" ]] && echo "🔍 $*" >&2; return 0; }
 fi
 
 # Source shared cache utilities
-# Keyed on a function the lib never exports: it exports is_exclusions_cache_valid, so a
+# Keyed on a function the lib never exports: it exports get_exclusions_config_mtime, so a
 # child bash would inherit that one alone and skip the rest (the safe writers).
 if ! declare -f nyia_safe_write_under >/dev/null 2>&1; then
     source "$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh" 2>/dev/null || true
@@ -477,7 +477,27 @@ _exclusion_conf_lines() {
         [[ -z "$REPLY" || "$REPLY" == "#"* ]] && continue
         _exclusion_unquote "$REPLY"
         _classify_user_pattern_into "$REPLY"
+        _git_internal_pattern "${REPLY#*:*:*:}" && continue   # Plan 473 R3 (warned by _warn_git_patterns)
         [[ -n "${REPLY#*:*:*:}" ]] && printf '%s\n' "$REPLY"
+    done < "$conf"
+    return 0
+}
+
+# _warn_git_patterns <project> — Plan 473 R3: one stderr line per conf pattern that names `.git` or
+# something inside it. The scan never enters `.git`, so such a line hides nothing; saying so beats a
+# silent no-op. Called once per launch, by the scan or by the cache read (not both).
+_warn_git_patterns() {
+    local conf line orig
+    _exclusion_conf_file "$1"; conf="$REPLY"
+    [[ -f "$conf" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        _exclusion_trim "$line"; orig="$REPLY"
+        [[ -z "$orig" || "$orig" == "#"* ]] && continue
+        _exclusion_unquote "$orig"
+        _classify_user_pattern_into "$REPLY"
+        _git_internal_pattern "${REPLY#*:*:*:}" || continue
+        nyia_display_safe "$orig"
+        echo "Nyia Keeper: Warning: the pattern '$REPLY' in exclusions.conf names something inside .git, which is never scanned, so it hides nothing" >&2
     done < "$conf"
     return 0
 }
@@ -622,9 +642,9 @@ _nyia_stub_first_bad_parent() {
         comp="${rest%%/*}"
         if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
         cur="$cur/$comp"
-        if [[ -L "$cur" ]]; then REPLY="$cur"; _NYIA_BAD_KIND=link; return 1
+        if [[ -L "$cur" ]]; then REPLY="$cur"; _NYIA_BAD_KIND="link"; return 1
         elif [[ ! -e "$cur" ]]; then return 2
-        elif [[ ! -d "$cur" ]]; then REPLY="$cur"; _NYIA_BAD_KIND=file; return 1; fi
+        elif [[ ! -d "$cur" ]]; then REPLY="$cur"; _NYIA_BAD_KIND="file"; return 1; fi
     done
     return 0
 }
@@ -721,7 +741,7 @@ _nyia_builtin_stub_decide() {
 # Apply the built-in (non-overridable) file-path exclusions to VOLUME_ARGS.
 # Runs on EVERY launch — deliberately INDEPENDENT of the exclusions cache and of
 # exclusions.conf `!` overrides — so the raw creds/env file is ALWAYS stubbed, even
-# on a cache hit or when a user tries to re-include it. Idempotent: dedups against
+# when a user tries to re-include it. Idempotent: dedups against
 # VOLUME_ARGS so a duplicate `-v` (which docker rejects) is never emitted.
 # Plan 409: a planted link / non-regular entry is moved aside first (see above); returns 1 when the
 # launch must be refused (every caller propagates it).
@@ -1027,22 +1047,47 @@ compile_exclusion_patterns() {
     return 0
 }
 
+# _exclusion_globstar_forms <pattern> — EXCLUSION_FORMS = the pattern, plus one form for each way to read a "/**/" in it as
+# a plain "/" (gitignore: a/**/b matches a/b too, Plan 498 R4). The first 4 are expanded; find and the matcher both use it.
+_exclusion_globstar_forms() {
+    local f i n=0 head
+    EXCLUSION_FORMS=("$1")
+    [[ "$1" == *"/**/"* ]] || return 0
+    local -a done_forms=()
+    # Each round expands the first "/**/" that is left ($'\x01' marks one that stays as it is).
+    while (( n++ < 4 )); do
+        done_forms=()
+        for f in "${EXCLUSION_FORMS[@]}"; do
+            if [[ "$f" == *"/**/"* ]]; then
+                head="${f%%"/**/"*}"
+                done_forms+=("$head"$'\x01'"${f#*"/**/"}" "$head/${f#*"/**/"}")
+            else done_forms+=("$f"); fi
+        done
+        EXCLUSION_FORMS=("${done_forms[@]}")
+    done
+    for i in "${!EXCLUSION_FORMS[@]}"; do EXCLUSION_FORMS[i]="${EXCLUSION_FORMS[i]//$'\x01'//**/}"; done
+}
+
 # exclusion_path_matches <rel_path> <classified> — 0 when the classified pattern matches
 # the relative path. Globs as in find: '*' crosses '/', a backslash escapes.
 exclusion_path_matches() {
     local rel="$1" strategy="${2%%:*}" cleaned="${2#*:*:*:}" rc=1 restore=false
     [[ -z "$cleaned" || -z "$rel" ]] && return 1
+    local -a EXCLUSION_FORMS=("$cleaned")
+    [[ "$cleaned" == *"/**/"* ]] && _exclusion_globstar_forms "$cleaned"
     if [[ "${EXCLUSION_MATCH_NOCASE:-false}" == "true" ]] && ! shopt -q nocasematch; then
         shopt -s nocasematch; restore=true
     fi
-    # shellcheck disable=SC2053,SC2254  # the pattern side is a glob on purpose
-    if [[ "$strategy" == "root-anchored" ]]; then
-        [[ "$rel" == $cleaned ]] && rc=0
-    elif [[ "$cleaned" == */* ]]; then
-        { [[ "$rel" == $cleaned ]] || [[ "$rel" == */$cleaned ]]; } && rc=0
-    else
-        [[ "${rel##*/}" == $cleaned ]] && rc=0
-    fi
+    for cleaned in "${EXCLUSION_FORMS[@]}"; do
+        # shellcheck disable=SC2053,SC2254  # the pattern side is a glob on purpose
+        if [[ "$strategy" == "root-anchored" ]]; then
+            [[ "$rel" == $cleaned ]] && rc=0
+        elif [[ "$cleaned" == */* ]]; then
+            { [[ "$rel" == $cleaned ]] || [[ "$rel" == */$cleaned ]]; } && rc=0
+        else
+            [[ "${rel##*/}" == $cleaned ]] && rc=0
+        fi
+    done
     [[ "$restore" == "true" ]] && shopt -u nocasematch
     return "$rc"
 }
@@ -1068,9 +1113,25 @@ _exclusion_glob_escape() {
 # _exclusion_expr_add <out_array> <root> <pattern> <name_flag> <path_flag> — append the
 # find test for one pattern (shapes above) to <out_array>, joined with -o.
 _exclusion_expr_add() {
+    local p="$3" nf="$4" pf="$5" lead=""
+    [[ -z "$p" ]] && return 0
+    if [[ "$p" == *"/**/"* ]]; then   # one test per form (a leading "**/" is the any-depth marker, not a form)
+        local -a EXCLUSION_FORMS=()
+        [[ "$p" == "**/"* ]] && lead="**/"
+        _exclusion_globstar_forms "${p#"$lead"}"
+        if (( ${#EXCLUSION_FORMS[@]} > 1 )); then
+            local f
+            for f in "${EXCLUSION_FORMS[@]}"; do _exclusion_expr_add_one "$1" "$2" "$lead$f" "$nf" "$pf"; done
+            return 0
+        fi
+    fi
+    _exclusion_expr_add_one "$1" "$2" "$p" "$nf" "$pf"
+}
+
+# _exclusion_expr_add_one <out_array> <root> <pattern> <name_flag> <path_flag> — one form of one pattern.
+_exclusion_expr_add_one() {
     local -n _xe_out="$1"
     local p="$3" nf="$4" pf="$5" er
-    [[ -z "$p" ]] && return 0
     (( ${#_xe_out[@]} )) && _xe_out+=("-o")
     if [[ "$p" != */* ]]; then _xe_out+=("$nf" "$p"); return 0; fi
     _exclusion_glob_escape "$2"; er="$REPLY"
@@ -1137,6 +1198,13 @@ is_nyiakeeper_system_path() {
     local file_path="$1"
     local project_path="$2"
 
+    # The name first (Plan 498, from Plan 468 option 1): only these folders can be system paths, and the two realpath calls
+    # below ran for every hidden file. Same answer, nothing remembered.
+    case "$file_path" in
+        claude/*|codex/*|opencode/*|opencodev2/*|data/*|config/*|bin/*|lib/*|docker/*) ;;
+        *) return 1 ;;
+    esac
+
     # Get Nyia Keeper home (cached to avoid repeated calls)
     if [[ -z "$_NYIA_HOME_CACHE" ]]; then
         # Use platform-aware function if available, otherwise fall back to default
@@ -1146,19 +1214,8 @@ is_nyiakeeper_system_path() {
             _NYIA_HOME_CACHE="${NYIAKEEPER_HOME:-$HOME/.config/nyiakeeper}"
         fi
     fi
-    local nyia_home="$_NYIA_HOME_CACHE"
-    
-    # If the project IS the Nyia Keeper home, check for system subdirs
-    if [[ "$project_path" == "$nyia_home" ]] || [[ "$(realpath "$project_path")" == "$(realpath "$nyia_home")" ]]; then
-        # Check if file is in protected Nyia Keeper directories
-        case "$file_path" in
-            claude/*|codex/*|opencode/*|opencodev2/*|data/*|config/*|bin/*|lib/*|docker/*)
-                return 0  # True - this is a system path
-                ;;
-        esac
-    fi
-    
-    return 1  # False - not a system path
+    # 0 only when the project IS the Nyia Keeper home.
+    [[ "$project_path" == "$_NYIA_HOME_CACHE" ]] || [[ "$(realpath "$project_path")" == "$(realpath "$_NYIA_HOME_CACHE")" ]]
 }
 
 # Check if path is under any excluded directory
@@ -1269,7 +1326,8 @@ _stub_unsafe_name_ancestor() {
 _refuse_unsafe_name() {
     EXCLUSION_SCAN_REFUSED=true
     nyia_display_safe "$1"
-    echo "Nyia Keeper: refusing to launch: $REPLY has a control character, ',' or ':' in its name and no safe parent directory to hide instead; rename or delete it on the host" >&2
+    _exclusion_name_is_utf8 "$1" || REPLY="$(LC_ALL=C printf '%q' "$1")"
+    echo "Nyia Keeper: refusing to launch: $REPLY has a control character, ',' or ':' in its name (or is not valid UTF-8) and no safe parent directory to hide instead; rename or delete it on the host" >&2
     return 1
 }
 
@@ -1478,14 +1536,23 @@ _SCAN_PRUNE_EXPR=( -false \) -o \( -name node_modules -o -name vendor -o -name s
 # a find that could not run (E2BIG, exec failure, signal) must not read as "no match".
 # A real match always starts with "<base>/", so it cannot be mistaken for the record.
 _SCAN_FIND_RC_TAG="__NYIA_FIND_RC"
+# Links are returned too (Plan 498): the reader hides their targets. scan_extra (scan_exclusions' local, may be unset) holds
+# more start directories, all real paths under <base>; each one is tested itself too (-maxdepth 0).
 _scan_find() {
-    local base="$1" type="$2" depth="$3" prune="$4" rc=0
+    local base="$1" type="$2" depth="$3" prune="$4" rc=0 rc2=0
     shift 4
     if (( $# )); then
         local -a open=() close=()
         [[ "$prune" == "true" ]] && open=("(") close=("${_SCAN_PRUNE_EXPR[@]}")
-        find "$base" -mindepth 1 -maxdepth "$depth" ${open[@]+"${open[@]}"} -type "$type" \( "$@" \) -print0 \
-            ${close[@]+"${close[@]}"} 2>/dev/null || rc=$?
+        # Plan 473: a `.git` directory is never entered, in both scan modes. A branch, a tag or a
+        # reflog is a file there, and a stub over it breaks git (and Docker cannot always mount it).
+        find "$base" ${scan_extra[@]+"${scan_extra[@]}"} -mindepth 1 -maxdepth "$depth" \( -name .git -type d -prune \) -o \
+            \( ${open[@]+"${open[@]}"} \( -type "$type" -o -type l \) \( "$@" \) -print0 \
+            ${close[@]+"${close[@]}"} \) 2>/dev/null || rc=$?
+        if [[ -n "${scan_extra[*]-}" && "${scan_extra_self:-true}" == true ]]; then
+            find "${scan_extra[@]}" -maxdepth 0 -type "$type" \( "$@" \) -print0 2>/dev/null || rc2=$?
+            (( rc2 > rc )) && rc=$rc2
+        fi
     fi
     printf '%s=%s\0' "$_SCAN_FIND_RC_TAG" "$rc"
 }
@@ -1519,6 +1586,7 @@ _scan_hide_unreadable_dirs() {
     local m rc="" found=0
     while IFS= read -r -d '' m; do
         if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
+        [[ -L "$m" ]] && continue      # its target is in the list under its own path
         [[ -r "$m" && -x "$m" ]] && continue
         found=$((found + 1))
         _scan_add_unreadable_dir "${m#"$base"/}"
@@ -1650,11 +1718,26 @@ print_od1_warnings_verbose() {
     return 0
 }
 
+# _path_in_git_dir <rel> — 0 when <rel> lies inside a `.git` directory (a `.git` component that is
+# not the last one) or is a directory named `.git`. Pure string test, so it also filters a path read
+# from a cache written before Plan 473. A `.git` FILE (worktree pointer) is a last component of a
+# file: _scan_add_file allows it.
+_path_in_git_dir() {
+    [[ "$1" == .git/* || "$1" == */.git/* ]]
+}
+
+# _git_internal_pattern <cleaned pattern> — 0 for a user pattern that names `.git` or something in it.
+_git_internal_pattern() {
+    [[ "$1" == .git || "$1" == .git/* || "$1" == */.git || "$1" == */.git/* ]]
+}
+
 # _scan_add_dir <rel> <tmpfs_ok> — hide one matched dir (scan_exclusions' scope). Dedup by
 # destination: a dir already hidden (or inside a hidden one) is skipped; a dir found by a
 # later phase ABOVE earlier mounts replaces them (a ro stub cannot hold mountpoints).
 _scan_add_dir() {
     local rel="$1"
+    _path_in_git_dir "$rel" && return 0
+    [[ "${rel##*/}" == .git ]] && return 0
     if is_path_under_excluded_dir "$rel/x" "${scanned_excluded_dirs[@]}"; then
         _scan_od1_blocked "$rel" dir
         return 0
@@ -1689,6 +1772,7 @@ _warn_nyiakeeper_dir_pattern() {
 # _scan_add_file <rel> — hide one matched file (scan_exclusions' scope), once.
 _scan_add_file() {
     local rel="$1"
+    _path_in_git_dir "$rel" && return 0
     _is_control_file_rel "$rel" && return 0
     is_nyiakeeper_system_path "$rel" "$base" 2>/dev/null && return 0
     if is_path_under_excluded_dir "$rel" "${scanned_excluded_dirs[@]}"; then
@@ -1716,7 +1800,8 @@ _scan_dir_phase() {
     exclusion_build_find_expr expr "$base" "$case_flag" "$path_flag" < <("$@")
     while IFS= read -r -d '' m; do
         if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
-        _scan_add_dir "${m#"$base"/}" "$tmpfs_ok"
+        if [[ -L "$m" ]]; then _scan_add_link "${m#"$base"/}" dir "$tmpfs_ok"
+        else _scan_add_dir "${m#"$base"/}" "$tmpfs_ok"; fi
     done < <(_scan_find "$base" d "$depth" "$prune" "${expr[@]}")
     _scan_check_find_status "$rc" || true
 }
@@ -1729,15 +1814,292 @@ _scan_file_phase() {
     exclusion_build_find_expr expr "$base" "$case_flag" "$path_flag" < <("$@")
     while IFS= read -r -d '' m; do
         if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
-        _scan_add_file "${m#"$base"/}"
+        if [[ -L "$m" ]]; then _scan_add_link "${m#"$base"/}" file false
+        else _scan_add_file "${m#"$base"/}"; fi
     done < <(_scan_find "$base" f "$max_depth" "$prune" "${expr[@]}")
     _scan_check_find_status "$rc" || true
+}
+
+# === LINKS (Plan 498 R1, R1b) ===
+# A box reads a hidden file through any link that leads to it, so the scan hides what links point to:
+# - a link whose own name matches a pattern: its target is hidden (_scan_add_link);
+# - a file below a directory link: patterns with a '/' are also written for the real path (_scan_link_patterns), and a target
+#   that the normal scan does not reach (in a dependency folder, or deeper than the link is) is scanned from its real path.
+# Nothing is ever opened or listed THROUGH a link on the host: a target is resolved once, compared with the project's real
+# path, and used as a path of the project afterwards. Every limit refuses the launch: a partial list would show a file.
+# State, all locals of scan_exclusions: link_path / link_real (relative; "" = the project itself) / link_kind (dir, file,
+# none), link_index[link path], scan_extra (absolute), link_file_pats, link_dir_pats.
+EXCLUSION_LINK_MAX_LINKS=5000
+EXCLUSION_LINK_MAX_STARTS=2000
+EXCLUSION_LINK_MAX_CHAIN=24      # a chain of links longer than this: its cost grows with the cube (160 took 110 s)
+EXCLUSION_LINK_MAX_PATTERNS=2000
+
+# _scan_resolve <absolute path>... — RESOLVED[i] = the real path of argument i, "" when there is none. One process for
+# all of them; one each when that answer does not line up (a link loop, or a realpath without -z and -m).
+_scan_resolve() {
+    local p r
+    local -a part=()
+    RESOLVED=()
+    while (( $# )); do
+        mapfile -d '' -t part < <(realpath -z -m -- "${@:1:500}" 2>/dev/null)
+        if (( ${#part[@]} != ( $# < 500 ? $# : 500 ) )); then
+            part=()
+            for p in "${@:1:500}"; do r="$(realpath -- "$p" 2>/dev/null && printf x)"; r="${r%x}"; part+=("${r%$'\n'}"); done
+        fi
+        RESOLVED+=("${part[@]}")
+        shift "$(( $# < 500 ? $# : 500 ))"
+    done
+}
+
+# _scan_links_refuse <what> — a limit of this section was passed: no launch, with the first links named.
+_scan_links_refuse() {
+    local i shown=""
+    EXCLUSION_SCAN_REFUSED=true
+    find_failed=true
+    for i in "${!link_path[@]}"; do
+        (( i < 3 )) || break
+        nyia_display_safe "${link_path[i]}"; shown+="${shown:+, }$REPLY"
+    done
+    echo "Nyia Keeper: refusing to launch: $1 (links such as: $shown). Remove links from the project, or move the folder that holds them out of it" >&2
+}
+
+# _scan_links_find <start>... — NUL-separated links below the starts, then the status record of _scan_find.
+_scan_links_find() {
+    local rc=0 d
+    local -a names=(-name .git)
+    if [[ "$prune" == true ]]; then for d in "${EXCL_DEPENDENCY_DIRS[@]}"; do names+=(-o -name "$d"); done; fi
+    find "$@" -mindepth 1 -maxdepth "$max_depth" \( -type d \( "${names[@]}" \) -prune \) -o -type l -print0 2>/dev/null || rc=$?
+    printf '%s=%s\0' "$_SCAN_FIND_RC_TAG" "$rc"
+}
+
+# _scan_link_note <link> <real path> — record one link.
+_scan_link_note() {
+    local a="${1#"$base"/}" r="$2" kind=none
+    [[ -n "${link_index["$a"]+x}" ]] && return 0
+    if [[ "$r" == "$base_real" ]]; then r=""; kind=dir
+    elif [[ "$r" == "$base_real"/* ]]; then
+        r="${r#"$base_real"/}"
+        if [[ -d "$base_real/$r" ]]; then kind=dir; elif [[ -f "$base_real/$r" ]]; then kind="file"; fi
+    fi
+    link_index["$a"]=${#link_path[@]}
+    link_path+=("$a"); link_real+=("$r"); link_kind+=("$kind")
+}
+
+# _scan_short_depth <real path below the project> — REPLY = how many names the shortest path has that leads there, through
+# links too; empty when no scan reaches it. start_depth[<folder>] is that number for each start (the project itself: 0).
+# In a standard scan a dependency folder on the way is not entered; a start inside one is reached by its link.
+_scan_short_depth() {
+    local s="$base/$1" rest slashes n
+    REPLY=""
+    while :; do
+        if [[ -n "${start_depth["$s"]+x}" ]]; then
+            rest="$base/$1"; rest="${rest#"$s"}"         # empty, or /name/name
+            if [[ "$prune" != true ]] || ! exclusion_in_dependency_dir "${rest#/}/"; then
+                slashes="${rest//[!\/]/}"
+                n="${start_depth["$s"]}"        # never start_depth[...] inside (( )): bash would run a $(...) in a name
+                n=$(( n + ${#slashes} ))
+                [[ -n "$REPLY" ]] && (( REPLY <= n )) || REPLY=$n
+            fi
+        fi
+        [[ "$s" == "$base"/* ]] || return 0
+        s="${s%/*}"
+    done
+}
+
+# _scan_links_reach — a folder that a link reaches by a shorter path than any so far (or at all) becomes a start with that
+# depth; repeated until nothing gets shorter, because a shorter path to a folder shortens the path to the links in it.
+# WHY: `find` counts from the project, but the box counts from the link. New folders are added to new_starts.
+_scan_links_reach() {
+    local i n changed=true
+    while [[ "$changed" == true ]]; do
+        changed=false
+        for i in "${!link_path[@]}"; do
+            [[ "${link_kind[i]}" == dir && -n "${link_real[i]}" ]] || continue
+            _path_in_git_dir "${link_real[i]}/" && continue
+            _scan_short_depth "${link_path[i]}"; n="$REPLY"
+            [[ -n "$n" ]] || continue
+            _scan_short_depth "${link_real[i]}"
+            [[ -z "$REPLY" ]] || (( n < REPLY )) || continue
+            [[ -n "${start_depth["$base/${link_real[i]}"]+x}" ]] || new_starts+=("$base/${link_real[i]}")
+            start_depth["$base/${link_real[i]}"]=$n; changed=true
+        done
+    done
+}
+
+# _scan_links_box_paths — a link made in the box can name the project by its path there (<cpath>/...), which the host does not
+# have. Such a target is resolved again below the project. Changes RESOLVED.
+_scan_links_box_paths() {
+    local i
+    local -a all=("${RESOLVED[@]}") at=() again=()
+    for i in "${!all[@]}"; do
+        [[ "${all[i]}" == "$cpath"/* && "${all[i]}" != "$base_real" && "${all[i]}" != "$base_real"/* ]] || continue
+        at+=("$i"); again+=("$base/${all[i]#"$cpath"/}")
+    done
+    (( ${#at[@]} )) || return 0
+    _scan_resolve "${again[@]}"
+    for i in "${!at[@]}"; do all[at[i]]="${RESOLVED[i]:-}"; done
+    RESOLVED=("${all[@]}")
+}
+
+# _scan_links_collect — every link of the project, also below the extra starts it leads to (a folder is a start once, so
+# link loops end).
+_scan_links_collect() {
+    local m rc i round=0
+    local -a starts=("$base") new_starts=() found=() RESOLVED=()
+    base_real="$(realpath -- "$base" 2>/dev/null)" || base_real=""
+    [[ -n "$base_real" ]] || { _scan_check_find_status "" || true; return 0; }
+    start_depth["$base"]=0
+    while (( ${#starts[@]} )); do
+        if (( round++ > EXCLUSION_LINK_MAX_CHAIN )); then
+            _scan_links_refuse "a chain of more than $EXCLUSION_LINK_MAX_CHAIN links, one behind the other"
+            return 0
+        fi
+        found=() new_starts=() rc=""
+        while IFS= read -r -d '' m; do
+            if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
+            found+=("$m")
+        done < <(_scan_links_find "${starts[@]}")
+        _scan_check_find_status "$rc" || return 0
+        (( ${#found[@]} )) || break
+        if (( ${#link_path[@]} + ${#found[@]} > EXCLUSION_LINK_MAX_LINKS )); then
+            link_path+=("${found[@]:0:3}"); link_path=("${link_path[@]#"$base"/}")
+            _scan_links_refuse "more than $EXCLUSION_LINK_MAX_LINKS links"
+            return 0
+        fi
+        _scan_resolve "${found[@]}"
+        _scan_links_box_paths
+        for i in "${!found[@]}"; do _scan_link_note "${found[i]}" "${RESOLVED[i]:-}"; done
+        _scan_links_reach
+        scan_extra+=(${new_starts[@]+"${new_starts[@]}"})
+        if (( ${#scan_extra[@]} > EXCLUSION_LINK_MAX_STARTS )); then
+            _scan_links_refuse "more than $EXCLUSION_LINK_MAX_STARTS link targets need a scan of their own"
+            return 0
+        fi
+        starts=(${new_starts[@]+"${new_starts[@]}"})
+    done
+}
+
+# _scan_links_recheck — the extra starts still are real paths of the project (a running session can swap a folder for a
+# link while find runs); else the scan is refused.
+_scan_links_recheck() {
+    local i
+    local -a RESOLVED=()
+    [[ "$find_failed" != true ]] && (( ${#scan_extra[@]} )) || return 0
+    _scan_resolve "${scan_extra[@]}"
+    for i in "${!scan_extra[@]}"; do
+        [[ "${RESOLVED[i]:-}" == "$base_real/${scan_extra[i]#"$base"/}" ]] && continue
+        _scan_links_refuse "a folder changed during the exclusion scan; run the launch again"
+        return 0
+    done
+}
+
+# _scan_pattern_splits <pattern> — SPLIT_HEAD[] / SPLIT_TAIL[]: every place where the first part of a path pattern can end
+# at a folder. '*' and '?' cross '/' here (as in find -path), so a cut after them counts too. A head made only of '*' and
+# '/' is left out: it says nothing about the link, and the rest then matches the real path without help.
+_scan_pattern_splits() {
+    local p="$1" i c head tail
+    SPLIT_HEAD=() SPLIT_TAIL=()
+    for (( i = 0; i < ${#p}; i++ )); do
+        c="${p:i:1}"
+        [[ "$c" == '\' ]] && { i=$((i + 1)); continue; }
+        case "$c" in '/'|'?'|']') tail="${p:i+1}" ;; '*') tail="*${p:i+1}" ;; *) continue ;; esac
+        head="${p:0:i+1}"
+        [[ -n "$tail" && -n "${head//[*\/]/}" ]] || continue
+        SPLIT_HEAD+=("$head"); SPLIT_TAIL+=("$tail")
+    done
+}
+
+# _scan_link_patterns <out array> — patterns on stdin (the forms of the scan's pattern sources); appends "/<real path>/<rest>"
+# for each way a pattern with a '/' reaches below a directory link. Repeats on its own results (a link behind a link).
+_scan_link_patterns() {
+    local -n _slp_out="$1"
+    local p f g i k restore=false
+    local -a queue=() forms=() dirs=() EXCLUSION_FORMS=() SPLIT_HEAD=() SPLIT_TAIL=()
+    local -A seen=()
+    for i in "${!link_path[@]}"; do [[ "${link_kind[i]}" == dir ]] && dirs+=("$i"); done
+    (( ${#dirs[@]} )) || { cat >/dev/null; return 0; }
+    while IFS= read -r p; do [[ "$p" == */* ]] && queue+=("$p"); done
+    if [[ "${EXCLUSION_MATCH_NOCASE:-false}" == true ]] && ! shopt -q nocasematch; then shopt -s nocasematch; restore=true; fi
+    for (( k = 0; k < ${#queue[@]}; k++ )); do
+        p="${queue[k]}"
+        if [[ "$p" == "**/"* ]]; then forms=("${p#\*\*/}" "*/${p#\*\*/}"); else forms=("${p#/}"); fi
+        for f in "${forms[@]}"; do
+            _exclusion_globstar_forms "$f"
+            for g in "${EXCLUSION_FORMS[@]}"; do _scan_link_pattern_one "$g"; done
+        done
+        (( ${#queue[@]} <= EXCLUSION_LINK_MAX_PATTERNS )) || break
+    done
+    [[ "$restore" == true ]] && shopt -u nocasematch
+    (( ${#_slp_out[@]} <= EXCLUSION_LINK_MAX_PATTERNS && ${#queue[@]} <= EXCLUSION_LINK_MAX_PATTERNS )) && return 0
+    _scan_links_refuse "links and path patterns together give more than $EXCLUSION_LINK_MAX_PATTERNS rules"
+}
+
+# _scan_link_pattern_one <pattern> — the work of _scan_link_patterns (its scope) for one form.
+_scan_link_pattern_one() {
+    local i j new
+    _scan_pattern_splits "$1"
+    for j in "${!SPLIT_HEAD[@]}"; do
+        for i in "${dirs[@]}"; do
+            # shellcheck disable=SC2053  # the head is a glob on purpose
+            [[ "${link_path[i]}/" == ${SPLIT_HEAD[j]} ]] || continue
+            _exclusion_glob_escape "${link_real[i]}"
+            new="/${REPLY:+$REPLY/}${SPLIT_TAIL[j]}"
+            [[ -n "${seen["$new"]+x}" ]] && continue
+            seen["$new"]=1; _slp_out+=("$new"); queue+=("$new")
+            (( ${#queue[@]} <= EXCLUSION_LINK_MAX_PATTERNS )) || return 0
+        done
+    done
+}
+
+# _scan_add_link <link> <file|dir: the kind of the pattern> <tmpfs_ok> — hide the target of a link whose name matched
+# (scan_exclusions' scope). What the TARGET is decides how it is hidden. A `!` line on the link's name keeps this link from
+# hiding anything; a target that matches a pattern under its own name stays hidden.
+_scan_add_link() {
+    local a="$1" i r n
+    local -a ovs=("${file_ov[@]}") new_starts=() RESOLVED=()
+    [[ "$2" == dir ]] && ovs=("${dir_ov[@]}")
+    if [[ -z "${link_index["$a"]+x}" ]]; then          # made after the links were listed
+        _scan_resolve "$base/$a"; _scan_link_note "$base/$a" "${RESOLVED[0]:-}"
+    fi
+    i="${link_index["$a"]}"; r="${link_real[i]}"
+    [[ "${link_kind[i]}" == none ]] && return 0        # broken, or outside the project: not mounted
+    is_path_under_excluded_dir "$a" "${scanned_excluded_dirs[@]}" && return 0
+    if (( ${#ovs[@]} )) && exclusion_matches_any "$a" "${ovs[@]}"; then return 0; fi
+    nyia_display_safe "$a"; n="$REPLY"
+    if [[ -z "$r" ]]; then
+        echo "Nyia Keeper: Warning: the link $n matches an exclusion pattern but points to the whole project: ignored" >&2
+        link_kind[i]=none                              # said once
+        return 0
+    fi
+    if [[ "${link_kind[i]}" == dir ]]; then
+        i=${#scanned_excluded_dirs[@]}
+        _scan_add_dir "$r" "$3"
+        (( ${#scanned_excluded_dirs[@]} > i )) || return 0
+    else
+        [[ -n "${seen_excluded_files["$r"]+x}" ]] && return 0
+        _scan_add_file "$r"
+        [[ -n "${seen_excluded_files["$r"]+x}" ]] || return 0
+    fi
+    nyia_display_safe "$r"
+    echo "Nyia Keeper: the link $n matches an exclusion pattern, so its target $REPLY is hidden" >&2
+}
+
+# _scan_shallow_dir_phase — the bare-word folder names, near the top of the project only: at the root and one level below it,
+# also when that level is a linked folder.
+_scan_shallow_dir_phase() {
+    local s scan_extra_self=false
+    local -a scan_extra=()
+    _scan_dir_phase 2 false false _exclusion_shallow_pattern_lines
+    for s in "${!start_depth[@]}"; do
+        if [[ "${start_depth["$s"]}" == 1 ]]; then scan_extra+=("$s"); fi
+    done
+    (( ${#scan_extra[@]} == 0 )) || _scan_dir_phase 1 false false _exclusion_shallow_pattern_lines
 }
 
 # scan_exclusions <base> <container_path> — append the placeholder/tmpfs mounts for every
 # excluded path under <base>. The caller checks EXCLUSION_SCAN_REFUSED (name guard).
 scan_exclusions() {
-    local base="$1" cpath="$2" max_depth="${EXCLUSION_MAX_DEPTH:-5}" case_flag path_flag="-path"
+    local base="$1" cpath="$2" max_depth="${EXCLUSION_MAX_DEPTH:-$EXCLUSION_DEFAULT_MAX_DEPTH}" case_flag path_flag="-path"
     case_flag="$(get_find_case_args "$base")"
     [[ "$case_flag" == "-iname" ]] && path_flag="-ipath"   # same case policy for paths (Plan 303)
     exclusion_set_case_policy "$case_flag"                  # and for the `!` side
@@ -1749,13 +2111,102 @@ scan_exclusions() {
     # Review MF-1: a conf over the bounds is refused before it reaches find.
     exclusion_conf_check_limits "$base" || { EXCLUSION_SCAN_REFUSED=true; return 0; }
     _scan_compile_overrides "$base"
+    _warn_git_patterns "$base"
+    local base_real=""
+    local -a link_path=() link_real=() link_kind=() scan_extra=() link_file_pats=() link_dir_pats=()
+    local -A link_index=() start_depth=()
+    _scan_links_collect
+    if [[ "$find_failed" != true ]] && (( ${#link_path[@]} )); then
+        _scan_link_patterns link_file_pats < <(_exclusion_file_pattern_lines "$base"; get_user_exclusion_file_paths "$base")
+        _scan_link_patterns link_dir_pats < <(_exclusion_path_dir_pattern_lines; get_user_exclusion_dir_paths "$base")
+    fi
     _scan_dir_phase "$max_depth" "$prune" true _exclusion_dir_pattern_lines "$base"
-    _scan_dir_phase 2 false false _exclusion_shallow_pattern_lines   # bare words: shallow only
+    _scan_shallow_dir_phase   # bare words: shallow only
     _scan_dir_phase "$max_depth" false false _exclusion_path_dir_pattern_lines
     _scan_dir_phase "$max_depth" false false get_user_exclusion_dir_paths "$base"
+    (( ${#link_dir_pats[@]} )) && _scan_dir_phase "$max_depth" "$prune" false printf '%s\n' "${link_dir_pats[@]}"
     _scan_file_phase _exclusion_file_pattern_lines "$base"
     _scan_file_phase get_user_exclusion_file_paths "$base"
+    (( ${#link_file_pats[@]} )) && _scan_file_phase printf '%s\n' "${link_file_pats[@]}"
+    _scan_links_recheck
+    _scan_git_crypt_phase
     _scan_hide_unreadable_dirs || true   # MF1: after every phase, so it sees every status
+}
+
+# === GIT-CRYPT KEYS (Plan 514) ===
+# In an unlocked repository git-crypt keeps its key as a plain file: <git folder>/git-crypt/keys/<name>. The scan above never
+# enters a `.git`, so this step looks for that one folder: anywhere in each `.git` folder (submodules, linked worktrees), and
+# elsewhere in the project. WHY so wide: a session cannot rename a mount, but it can rename a folder above one
+# (.git/modules/sub, a nested .git), and the next launch must still find the key.
+
+# _scan_git_crypt_phase — uses scan_exclusions' scope.
+_scan_git_crypt_phase() {
+    local m rc="" d
+    local -a deps=()
+    [[ "$find_failed" == true ]] && return 0
+    if [[ "$prune" == true ]]; then for d in "${EXCL_DEPENDENCY_DIRS[@]}"; do deps+=(-name "$d" -o); done; fi
+    while IFS= read -r -d '' m; do
+        if [[ "$m" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${m#*=}"; continue; fi
+        is_path_under_excluded_dir "${m#"$base"/}/x" "${scanned_excluded_dirs[@]}" && continue
+        _nyia_dest_hidden "$cpath/${m#"$base"/}" && continue   # a read-only member's .git: a placeholder holds no mount
+        if [[ "${m##*/}" == .git ]]; then _scan_git_crypt_of "$m" || return 0; else _scan_git_crypt_hide "$m" || return 0; fi
+    done < <(r=0; find "$base" ${scan_extra[@]+"${scan_extra[@]}"} -mindepth 1 -maxdepth "$max_depth" -type d \
+                 \( ${deps[@]+"${deps[@]}"} -false \) -prune -o -type d -name .git -prune -print0 -o -type d -name git-crypt -print0 2>/dev/null || r=$?
+             printf '%s=%s\0' "$_SCAN_FIND_RC_TAG" "$r")
+    _scan_check_find_status "$rc" || true
+}
+
+# _scan_git_crypt_of <.git folder> — hide its key folders. 1 = the launch is refused.
+_scan_git_crypt_of() {
+    local g="$1" k rc _
+    local -a found=()
+    for k in modules worktrees; do
+        [[ ! -L "$g/$k" ]] || { _scan_git_crypt_refuse "$g/$k" "is a link. Remove it"; return 1; }
+    done
+    for _ in 1 2 3; do   # another session's git makes and removes files meanwhile: find then says 1, as for a folder it cannot read
+        rc=1; found=()
+        while IFS= read -r -d '' k; do
+            if [[ "$k" == "$_SCAN_FIND_RC_TAG="* ]]; then rc="${k#*=}"; else found+=("$k"); fi
+        done < <(r=0; find "$g" -mindepth 1 -name git-crypt \( -type d -o -type l \) -print0 2>/dev/null || r=$?
+                 printf '%s=%s\0' "$_SCAN_FIND_RC_TAG" "$r")
+        [[ "$rc" != 0 ]] || break
+    done
+    [[ "$rc" == 0 ]] || { _scan_git_crypt_refuse "$g" "holds a folder that cannot be read, so a git-crypt key in it could stay visible. Repair its permissions"; return 1; }
+    for k in ${found[@]+"${found[@]}"}; do _scan_git_crypt_hide "$k" || return 1; done
+}
+
+# _scan_git_crypt_hide <git-crypt folder> — hidden as a whole, so that no part of it can be renamed. Without a keys folder it is
+# something else (a submodule or a worktree of that name).
+_scan_git_crypt_hide() {
+    local rel="${1#"$base"/}"
+    is_path_under_excluded_dir "$rel/x" "${scanned_excluded_dirs[@]}" && return 0   # found twice, or below a hidden one
+    [[ ! -L "$1" && ! -L "$1/keys" ]] || { _scan_git_crypt_refuse "$1" "is a link, or holds one, so the git-crypt key behind it could stay visible. Remove it"; return 1; }
+    [[ -d "$1/keys" ]] || return 0
+    [[ "/$rel" == */refs/* || "/$rel" == */logs/* ]] && _git_crypt_only_refs "$1" && return 0
+    # Not _scan_name_ok: its fallback hides the folder above, which can be .git itself, and the binds of .git drop that later.
+    _exclusion_name_is_safe "$rel" || { _scan_git_crypt_refuse "$1" "holds a git-crypt key and its path has a control character, ',' or ':' (or is not valid UTF-8), so it cannot be hidden. Rename or remove it"; return 1; }
+    _volume_args_drop_under "$cpath/$rel"
+    scanned_excluded_dirs+=("$rel")
+    VOLUME_ARGS+=("-v" "$NYIA_STUB_DIR:$cpath/$rel:ro")
+    print_verbose "Excluding the git-crypt keys: $rel"
+}
+
+# _git_crypt_only_refs <folder> — 0 when it is what a branch named git-crypt/... makes below refs/ or logs/: plain files that all
+# start with an object id, or `ref: refs/` (a remote's HEAD). A git-crypt key starts with a zero byte, so it never passes. Reads 40 bytes of each file.
+_git_crypt_only_refs() {
+    local f ok=0
+    while IFS= read -r -d '' f; do
+        [[ "$f" != "$_SCAN_FIND_RC_TAG=0" ]] || { ok=1; continue; }
+        [[ -f "$f" && ! -L "$f" && "$(head -c 40 -- "$f" 2>/dev/null | LC_ALL=C grep -acxE '[0-9a-f]{40}|ref: refs/.*')" == 1 ]] || return 1
+    done < <(find "$1" ! -type d -print0 2>/dev/null && printf '%s=0\0' "$_SCAN_FIND_RC_TAG")
+    (( ok ))
+}
+
+_scan_git_crypt_refuse() {   # <path> <why, and what to do>
+    EXCLUSION_SCAN_REFUSED=true
+    find_failed=true
+    nyia_display_safe "$1"
+    echo "Nyia Keeper: refusing to launch: $REPLY $2, then launch again" >&2
 }
 
 # exclusion_hidden_paths <container_path> — one "file<TAB>rel" or "dir<TAB>rel" line per
@@ -1819,49 +2270,12 @@ exclusion_preview_scan() {
     apply_builtin_file_exclusions "$1" "$2" || { VOLUME_ARGS=(); return 1; }
 }
 
-# _cached_lists_exist <base> <files_csv> <dirs_csv> — 0 when every cached path still
-# exists. A missing one means the tree changed since the scan: the caller rescans. PARTIAL
-# by design (risk M2): a renamed dir recreated as a decoy within the TTL is not caught.
-_cached_lists_exist() {
-    local base="$1" rel
-    local -a all=()
-    IFS=',' read -ra all <<< "$2,$3"
-    for rel in "${all[@]}"; do
-        [[ -z "$rel" ]] && continue
-        [[ -e "$base/$rel" || -L "$base/$rel" ]] || return 1
-    done
-    return 0
-}
-
-# _volume_args_from_cache <base> <container_path> — append the mounts listed by the cache
-# snapshot is_exclusions_cache_valid just checked. 1 (nothing appended) when a cached path
-# no longer exists.
-_volume_args_from_cache() {
-    local base="$1" cpath="$2" key value files_csv="" dirs_csv="" rel
-    while IFS='=' read -r key value; do
-        case "$key" in excluded_files) files_csv="$value" ;; excluded_dirs) dirs_csv="$value" ;; esac
-    done <<< "$NYIA_CACHE_SNAPSHOT"
-    _cached_lists_exist "$base" "$files_csv" "$dirs_csv" || return 1
-    exclusion_conf_check_limits "$base" 2>/dev/null || return 1   # the rescan refuses
-    local -a scanned_excluded_dirs=() file_ov=() dir_ov=() ov_cls=() ov_src=() list=()
-    local -A seen_excluded_files=()
-    local nyia_dir_warned=false
-    exclusion_set_case_policy "$(get_find_case_args "$base")"
-    _scan_compile_overrides "$base"
-    IFS=',' read -ra list <<< "$dirs_csv"
-    for rel in "${list[@]}"; do [[ -n "$rel" ]] && _scan_add_dir "$rel" true; done
-    IFS=',' read -ra list <<< "$files_csv"
-    for rel in "${list[@]}"; do [[ -n "$rel" ]] && _scan_add_file "$rel"; done
-    return 0
-}
-
 # Main function: populate volume arguments array with exclusions.
-# create_volume_args <project> [container_path] [rescan] — "rescan" skips a valid cache
-# (`nyia exclusions list --recreate`: same scan, same safe writer as a launch).
+# create_volume_args <project> [container_path]. Every call scans (Plan 498 R1c): a list of up to 60 s ago was used
+# before, and a link or a secret file made since then stayed readable.
 create_volume_args() {
     local project_path="$1"
     local container_path="${2:-/workspace}"
-    local cache_mode="${3:-}"
     print_verbose "create_volume_args: $project_path -> $container_path (ENABLE_MOUNT_EXCLUSIONS=$ENABLE_MOUNT_EXCLUSIONS)"
 
     _root_mount_preflight "$project_path" || return 1
@@ -1881,7 +2295,7 @@ create_volume_args() {
 
     if [[ "$ENABLE_MOUNT_EXCLUSIONS" == "true" ]]; then
         [[ -n "${EXCLUSION_SCAN_MODE:-}" ]] || exclusion_deep_scan_notice   # once per launch
-        _root_exclusion_mounts "$project_path" "$container_path" "$cache_mode" || return 1
+        _root_exclusion_mounts "$project_path" "$container_path" || return 1
     else
         print_verbose "Mount exclusions disabled: built-in and control-file protections only"
         # This launch writes a v6 header: tell about the now-live `!` lines first.
@@ -1890,8 +2304,8 @@ create_volume_args() {
         _write_control_only_cache "$project_path"
     fi
 
-    # SECURITY (Plan 314): built-in creds/env stub — applied on every path (cache hit,
-    # fresh scan, exclusions disabled), independent of the cache and of any `!` override.
+    # SECURITY (Plan 314): built-in creds/env stub — applied on every path (scan or
+    # exclusions disabled), independent of any `!` override.
     apply_builtin_file_exclusions "$project_path" "$container_path" || { VOLUME_ARGS=(); return 1; }
     # Plan 388 OWNER-3: an undeclared nested project gets the root's control-file protections too.
     nyia_protect_undeclared_nested "$project_path" "$container_path" || return 1
@@ -1918,7 +2332,8 @@ nyia_protect_undeclared_nested() {
             _nyia_dest_hidden "$cpath/$rel" && continue
             VOLUME_ARGS=()
             nyia_display_safe "$rel"
-            echo "Nyia Keeper: refusing to launch: the nested project $REPLY has a control character, ',' or ':' in its path; rename it on the host" >&2
+            _exclusion_name_is_utf8 "$rel" || REPLY="$(LC_ALL=C printf '%q' "$rel")"
+            echo "Nyia Keeper: refusing to launch: the nested project $REPLY has a control character, ',' or ':' in its path (or is not valid UTF-8); rename it on the host" >&2
             return 1
         fi
         p="$base/$rel"; alias="$cpath/$rel"
@@ -1935,7 +2350,7 @@ nyia_protect_undeclared_nested() {
 # _nyia_dest_hidden <container_path> — 0 when a dir placeholder or a tmpfs is mounted at it or at one of
 # its parents (same rule as workspace.sh _volume_dest_hidden, which this lib must not depend on).
 _nyia_dest_hidden() {
-    local i spec dst
+    local i spec dst REPLY      # a yes/no question: the caller's REPLY stays as it is
     for (( i = 0; i < ${#VOLUME_ARGS[@]}; i++ )); do
         spec="${VOLUME_ARGS[i+1]:-}"
         [[ "${VOLUME_ARGS[i]}" == "-v" && "$spec" == "$NYIA_STUB_DIR:"* ]] \
@@ -1966,23 +2381,14 @@ _root_mount_preflight() {
     _ensure_control_files_or_fail "$1" true
 }
 
-# _root_exclusion_mounts <project> <container_path> [rescan] — the cached lists when the
-# cache is valid and every cached path still exists (and no rescan is forced), else a
-# fresh scan (then cached).
+# _root_exclusion_mounts <project> <container_path> — scan, then write the list the container reads. The old list is read
+# first, only for its version (the upgrade notice).
 _root_exclusion_mounts() {
-    local project_path="$1" container_path="$2" valid=false
+    local project_path="$1" container_path="$2"
     NYIA_CACHE_SNAPSHOT_VERSION=""
-    if declare -f is_exclusions_cache_valid >/dev/null 2>&1 && is_exclusions_cache_valid "$project_path"; then
-        valid=true
-    fi
-    # That one snapshot read also gives the header version of an INVALID (older) cache.
+    read_exclusions_cache_snapshot "$project_path" >/dev/null 2>&1 || true
     exclusion_upgrade_notice "$project_path" "${NYIA_CACHE_SNAPSHOT_VERSION:-}"
-    if [[ "$valid" == "true" && "${3:-}" != "rescan" ]] \
-        && _volume_args_from_cache "$project_path" "$container_path"; then
-        print_verbose "Cache is valid, using cached exclusions"
-        return 0
-    fi
-    print_verbose "Cache invalid, stale or missing, scanning filesystem"
+    print_verbose "Scanning for excluded files"
     VOLUME_ARGS=("-v" "$project_path:$container_path:rw")
     scan_exclusions "$project_path" "$container_path"
     # Plan 373 name guard: an unsafe matched name with no safe parent refuses the launch.
@@ -2048,6 +2454,7 @@ _exclusion_lists_add_control_files() {
 # the next enabled launch rescan.
 _write_control_only_cache() {
     declare -f write_exclusions_cache >/dev/null 2>&1 || return 0
+    # shellcheck disable=SC2034  # read by write_exclusions_cache
     declare -gA excluded_files=() excluded_dirs=() system_files=() system_dirs=()
     _exclusion_lists_add_control_files
     # shellcheck disable=SC2034  # read by write_exclusions_cache (exclusions-cache-utils.sh)
@@ -2277,6 +2684,7 @@ nyia_workspace_member_cpath() {
 
 # === CONSOLIDATED MEMBERS (Plan 391) ===
 
+# shellcheck disable=SC2034  # read by lib/workspace.sh
 NYIA_MEMBER_MARKER=".nyiakeeper-workspace-member"
 
 # nyia_member_id <real_path> — REPLY = the sanitised basename; 1 when that is not a valid id (empty, or
@@ -2317,7 +2725,7 @@ _nyia_member_path_kind() {
     REPLY=absent
     [[ -L "$1" ]] && return 1
     [[ -e "$1" ]] || return 0
-    REPLY=file; [[ -f "$1" ]] && return 0
+    REPLY="file"; [[ -f "$1" ]] && return 0
     REPLY=dir; [[ -d "$1" ]]
 }
 

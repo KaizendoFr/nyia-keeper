@@ -47,14 +47,12 @@ curl -fsSL https://raw.githubusercontent.com/KaizendoFr/nyia-keeper/main/install
 
 ### Option 2: Manual Install
 ```bash
-# Clone the repository
-git clone https://github.com/KaizendoFr/nyia-keeper.git ~/.local/lib/nyiakeeper
+# Clone the repository and run its installer
+git clone https://github.com/KaizendoFr/nyia-keeper.git ~/nyia-keeper
+cd ~/nyia-keeper && bash setup.sh
 
 # Add to PATH (add to ~/.zshrc for persistence)
-export PATH="$HOME/.local/lib/nyiakeeper/bin:$PATH"
-
-# Make scripts executable
-chmod +x ~/.local/lib/nyiakeeper/bin/nyia*
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ---
@@ -121,7 +119,7 @@ Nyia Keeper automatically detects macOS (and WSL2) and adjusts:
 ### OAuth MCP servers are not available here
 
 `nyia-<assistant> --mcp-auth` refuses on macOS. An OAuth-protected remote MCP server needs your browser
-to reach the CLI's callback, which OpenCode binds to `127.0.0.1:19876` *inside* the container. Without
+to reach the CLI's callback, which OpenCode binds to the loopback (`127.0.0.1`) *inside* the container (port 19876 on V1, a random port on V2). Without
 host networking, Docker's port forwarding reaches the container's bridge address rather than its
 loopback, so the code never arrives — and MCP OAuth has no device-code flow to fall back on.
 
@@ -150,8 +148,8 @@ ollama serve
 # Pull embedding model
 ollama pull nomic-embed-text
 
-# Configure in assistant config
-echo "NYIA_RAG_MODEL=nomic-embed-text" >> ~/.config/nyiakeeper/claude.conf
+# Set the embedding model (all assistants)
+nyia config global rag_model=nomic-embed-text
 
 # Use RAG
 nyia-claude --rag
@@ -191,13 +189,12 @@ docker info
 
 ### Permission Denied on Scripts
 ```bash
-chmod +x ~/.local/lib/nyiakeeper/bin/nyia*
+chmod +x ~/.local/bin/nyia*
 ```
 
 ### Apple Silicon (M1/M2/M3)
 - Docker Desktop supports Apple Silicon natively
-- Images are multi-arch (amd64 + arm64)
-- No special configuration needed
+- The claude and codex images are multi-arch (amd64 + arm64); the other images are amd64 only
 
 ## Common Commands
 
@@ -226,18 +223,10 @@ nyia-claude --shell
 
 ## Uninstall
 
-To remove Nyia Keeper:
+To remove Nyia Keeper, follow the [uninstall list](INSTALLATION.md#uninstall). On macOS the installer
+adds the PATH line under the comment `# Nyia Keeper PATH` in `~/.zshrc`, `~/.bash_profile` or `~/.profile`.
 
 ```bash
-# Remove installed files
-rm -rf ~/.local/lib/nyiakeeper
-rm -f ~/.local/bin/nyia*
-
-# Optional: Remove PATH from shell config
-# Edit ~/.zshrc (or ~/.bash_profile) and remove the line:
-#   export PATH="$HOME/.local/bin:$PATH"
-# Only do this if you don't use ~/.local/bin for other tools
-
 # Optional: Remove Docker Desktop
 # Open Finder → Applications → Docker → Move to Trash
 # Or: brew uninstall --cask docker

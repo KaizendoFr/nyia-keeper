@@ -93,9 +93,9 @@ If you want codebase search (RAG), install Ollama on the **Windows side**:
    ```bash
    ollama pull nomic-embed-text
    ```
-3. Configure in your assistant config:
+3. Set the embedding model (all assistants), in WSL2:
    ```bash
-   echo "NYIA_RAG_MODEL=nomic-embed-text" >> ~/.config/nyiakeeper/claude.conf
+   nyia config global rag_model=nomic-embed-text
    ```
 
 Ollama running on Windows is accessible from WSL2 containers via `host.docker.internal:11434`.
@@ -176,20 +176,10 @@ Docker Desktop for Windows handles file permissions automatically in WSL2 — no
 
 ## Uninstall
 
-To remove Nyia Keeper from WSL2:
+To remove Nyia Keeper from WSL2, follow the [uninstall list](INSTALLATION.md#uninstall) inside your
+WSL2 terminal.
 
-```bash
-# Remove installed files
-rm -rf ~/.local/lib/nyiakeeper
-rm -f ~/.local/bin/nyia*
-
-# Optional: Remove config
-rm -rf ~/.config/nyiakeeper
-
-# Optional: Remove PATH from shell config
-# Edit ~/.bashrc and remove the line:
-#   export PATH="$HOME/.local/bin:$PATH"
-```
+---
 
 ## Support
 

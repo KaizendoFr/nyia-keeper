@@ -167,30 +167,7 @@ list_skills() {
     return 0
 }
 
-# Check if a specific skill exists (any scope, precedence order)
-skill_exists() {
-    local assistant_cli="$1"
-    local skill_name="$2"
-    local project_path="$3"
-    local nyiakeeper_home="$4"
-    local team_dir="${5:-}"
-
-    local dirs
-    dirs=$(get_skill_dirs "$assistant_cli" "$project_path" "$nyiakeeper_home" "$team_dir")
-
-    local dir
-    while IFS= read -r dir; do
-        [[ -z "$dir" ]] && continue
-        if [[ -d "$dir/$skill_name" && -f "$dir/$skill_name/SKILL.md" ]]; then
-            return 0
-        fi
-    done <<< "$dirs"
-
-    return 1
-}
-
 # Export functions
 export -f get_skill_dirs
 export -f _discover_skills_in_dir
 export -f list_skills
-export -f skill_exists

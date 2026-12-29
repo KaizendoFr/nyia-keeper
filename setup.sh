@@ -48,13 +48,24 @@ esac
 
 echo "🔧 Installing Nyia Keeper runtime distribution..."
 
+# Ubuntu's default umask (0002) makes new folders writable by the group, and an unattended run refuses such a Nyia home.
+# Only what this installer creates: a stricter umask stays, an existing folder keeps its mode (Plan 509 R9).
+umask "$(printf '%04o' "$(( 8#$(umask) | 8#022 ))")"
+
 # Create all necessary directories
 mkdir -p "$BIN_DIR" "$LIB_DIR" "$CONFIG_DIR"
 
 # Copy binaries
 if [[ -d bin ]]; then
-    cp -r bin/* "$BIN_DIR/"
-    chmod +x "$BIN_DIR"/nyia* 2>/dev/null || true
+    # Copy beside the target, then rename: during `nyia update` bash is still reading the old `nyia` by offset, and
+    # an overwrite in place made it run pieces of the new file.
+    find bin -type f | while IFS= read -r _src; do
+        _dst="$BIN_DIR/${_src#bin/}"
+        mkdir -p "$(dirname "$_dst")"
+        cp "$_src" "$_dst.nyia-install-$$" || { rm -f "$_dst.nyia-install-$$"; exit 1; }
+        case "${_src#bin/}" in nyia*) chmod +x "$_dst.nyia-install-$$" ;; esac
+        mv -f "$_dst.nyia-install-$$" "$_dst" || { rm -f "$_dst.nyia-install-$$"; exit 1; }
+    done
     echo "✅ Installed commands to $BIN_DIR"
 else
     echo "❌ Error: bin directory not found"

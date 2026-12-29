@@ -21,8 +21,7 @@ is about **controlling what the AI sees and can touch on your machine**, with op
 - **Your secrets stay yours.** `.env`, keys, `id_rsa`, `.ssh/`, `.aws/`, `credentials.*` and more are
   excluded from the container mount by default and replaced with a read-only placeholder — the agent
   literally can't read them. Tune it per project (`!.env.example` to keep one visible).
-- **Git-safe by default.** Runs inside a Git repo, on a work branch, with protected-branch guards — an
-  agent can't quietly rewrite `main` or trash your tree. (Use `--skip-checks` if you really want to opt out.)
+- **Git-safe by default.** Runs inside a Git repo. Nyia asks for a work branch when you launch on a protected branch. It checks once, at launch.
 - **A workflow, not vibes.** `make-a-plan → plan-review → implement → code-review → checkpoint`, with the
   plan and context kept in the repo, so the next session resumes exactly where the last one stopped.
 
@@ -54,5 +53,5 @@ A tool I like, not a product.
 ## Links
 
 - **Docs:** <https://nyia-keeper.com>
-- **Security model:** [SECURITY.md](SECURITY.md) — what's protected, and what "hardened container, not a VM" means
-- **License:** AGPL-3.0-or-later OR Proprietary — see [LICENSE](LICENSE)
+- **Security model:** <https://nyia-keeper.com/THREAT_MODEL/> — what's protected, and what "hardened container, not a VM" means
+- **License:** AGPL-3.0-or-later OR Proprietary

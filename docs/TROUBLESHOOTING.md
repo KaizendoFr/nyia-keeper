@@ -105,7 +105,13 @@ Use `-v` (or `NYIA_DEBUG=true`) for one run, or set `log_level` for good: `nyia 
 (`critical` is the quiet default, `warning` adds fallbacks). `nyia config list` shows the level and where it
 comes from. Errors and security notices always print.
 
-Debug output can show configuration values: do not paste it publicly.
+Debug output shows paths, file names, image and branch names, the names of credential variables and modes.
+Eight lines that used to print raw text no longer do. The prompt, the command-line arguments and a login
+command line show a size (`USER_PROMPT: set (12 chars)`, `Login command: 2 args`). The Docker environment
+arguments and the env-file listing show names only (`ANTHROPIC_API_KEY=***`). `AUTH_METHOD` shows its value
+only when it is one of the known method names (`api_key`, `chatgpt_signin`, ...), else `<other>`.
+This is not a promise for every debug line. Read debug output before you share it,
+and do not paste it publicly.
 
 ## Still stuck?
 

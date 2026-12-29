@@ -200,6 +200,7 @@ _parse_workspace_line() {
 _nyia_ws_expand_path() {
     local r
     _WS_E_LEX="$1"
+    # shellcheck disable=SC2088  # a literal ~ is what we look for
     case "$1" in
         "~"|"~/"*) _WS_E_LEX="$HOME${1#\~}" ;;
     esac
@@ -415,6 +416,8 @@ build_workspace_volume_args() {
         # Step 3 (Plan 373, phase C review C/D): a control dir nested in another mount.
         # Inside this block: it needs the same mount lib (whose absence is refused above).
         protect_nested_control_dirs "$workspace_path" "$container_path" _build_repos _build_modes || return 1
+        # Plan 496: the chief-of-staff role only; a no-op for every other role.
+        if declare -f nyia_cos_view_build >/dev/null 2>&1; then nyia_cos_view_build _build_repos _build_modes || return 1; fi
     fi
 }
 
@@ -581,9 +584,9 @@ _mirror_one_mount() {
 }
 
 # _volume_dest_hidden <container_path> — 0 when a dir stub or tmpfs is mounted at it or
-# at one of its parents (the path is already hidden).
+# at one of its parents (the path is already hidden). A yes/no question: the caller's REPLY stays as it is.
 _volume_dest_hidden() {
-    local i spec
+    local i spec REPLY
     for (( i = 0; i < ${#VOLUME_ARGS[@]}; i++ )); do
         spec="${VOLUME_ARGS[i+1]:-}"
         [[ "${VOLUME_ARGS[i]}" == "-v" && "$spec" == "$NYIA_STUB_DIR:"* ]] \
@@ -1249,7 +1252,8 @@ _nyia_ws_show_for_approval() {
 }
 
 # _nyia_ws_can_ask — both ends are a terminal. A seam for the tests.
-_nyia_ws_can_ask() { [[ -t 0 && -t 2 ]]; }
+# Plan 386: one shared test (lib/cli-parser.sh nyia_terminal_can_ask): an unattended run never prompts, terminal or not.
+_nyia_ws_can_ask() { if declare -F nyia_terminal_can_ask >/dev/null 2>&1; then nyia_terminal_can_ask; else [[ -t 0 && -t 2 ]]; fi; }
 
 # _nyia_ws_confirm <question> — y or yes, anything else is no.
 _nyia_ws_confirm() {
@@ -1264,8 +1268,9 @@ _nyia_ws_confirm() {
 _nyia_ws_ask_approval() {
     _nyia_ws_show_for_approval "$1" "$3"
     if ! _nyia_ws_can_ask; then
-        _nyia_ws_err "Nyia refuses to start: this workspace.conf is not approved, and there is no terminal to ask. Run once in a terminal: nyia workspace edit, then launch again."
-        return 1
+        nyia_refuse_no_terminal "$1/$_NYIA_WS_CONF_REL" "it decides which folders a session can reach, and it is new or changed since you last approved it" \
+            "$(printf 'cd %q && nyia workspace edit' "$1")"
+        return $?
     fi
     _nyia_ws_confirm "Use this workspace.conf?" || { _nyia_ws_err "Refused: nothing was mounted. Check or fix: nyia workspace edit"; return 1; }
     _nyia_ws_record "$1" "$2" && return 0
@@ -1308,7 +1313,7 @@ nyia_workspace_gate() {
     WORKSPACE_MODE=false; WORKSPACE_REPOS=(); WORKSPACE_REPO_MODES=()
     NYIA_WS_CONSOLIDATED=false; _WS_P_CONSOLIDATED=false
     NYIA_WS_LOCAL=()
-    _nyia_ws_decide "$1" || return 1
+    _nyia_ws_decide "$1" || return $?
     NYIA_WS_SNAP_PRESENT="$_WS_R_PRESENT"; NYIA_WS_SNAP_TEXT="$_WS_R_TEXT"; NYIA_WS_SNAP_DIGEST="$_WS_R_DIGEST"
     NYIA_WS_SNAP_REPOS=(${_WS_P_REPOS[@]+"${_WS_P_REPOS[@]}"})
     NYIA_WS_SNAP_LEXICAL=(${_WS_P_LEXICAL[@]+"${_WS_P_LEXICAL[@]}"})
@@ -1463,6 +1468,21 @@ _nyia_ws_save_edit() {
     return 1
 }
 
+# _nyia_ws_approve_unchanged <project> <digest> — the editor closed with no change. A launch without a terminal sends the
+# user here to approve the file, so one that is not approved is shown and asked about (Plan 509 R16). WHY the second read:
+# only the bytes that were shown may be recorded.
+_nyia_ws_approve_unchanged() {
+    local rc=0
+    _nyia_ws_read "$1" && [[ "$_WS_R_DIGEST" == "$2" ]] || { _nyia_ws_err "workspace.conf changed while the editor was open; nothing approved. Run the command again."; return 1; }
+    _nyia_ws_approval_status "$1" "$2" || rc=$?
+    if (( rc == 0 )); then echo "No change; nothing written." >&2; return 0; fi
+    _nyia_ws_parse_text "$_WS_R_TEXT" || return 1
+    _nyia_ws_show_for_approval "$1" "$_WS_R_TEXT"
+    _nyia_ws_confirm "Approve this file as it is?" || { echo "Not approved; nothing written." >&2; return 1; }
+    _nyia_ws_record "$1" "$2" || { _nyia_ws_err "The approval could not be recorded."; return 1; }
+    echo "Approved." >&2
+}
+
 # _nyia_ws_edit_loop <project> <dir> <file> <original_digest> — edit, validate, offer a re-edit or abort.
 # WHY the check after the editor: a save may rename or delete the private copy, or leave a link there;
 # none of those is an edit Nyia can read, and a bare redirect would only show a shell error.
@@ -1474,7 +1494,7 @@ _nyia_ws_edit_loop() {
             return 1
         fi
         now="$(_nyia_trust_digest < "$3")" || return 1
-        if [[ "$now" == "$4" ]]; then echo "No change; nothing written." >&2; return 0; fi
+        if [[ "$now" == "$4" ]]; then _nyia_ws_approve_unchanged "$1" "$4"; return $?; fi
         _nyia_ws_validate_edit "$1" "$3" && break
         _nyia_ws_confirm "Edit again? (no = abort, nothing written)" || return 1
     done
@@ -1485,7 +1505,10 @@ _nyia_ws_edit_loop() {
 # is not disturbed and the file changes only once it is valid.
 nyia_workspace_edit() {
     local project="$1" state tmp rc=0 digest
-    _nyia_ws_can_ask || { _nyia_ws_err "nyia workspace edit needs a terminal."; return 1; }
+    if ! _nyia_ws_can_ask; then
+        _nyia_ws_err "nyia workspace edit needs a terminal. Nothing was changed."
+        return "$NYIA_RC_APPROVAL_MISSING"
+    fi
     nyia_safe_mkdir_control_dir "$project/.nyiakeeper" || return 1
     if [[ ! -e "$project/$_NYIA_WS_CONF_REL" && ! -L "$project/$_NYIA_WS_CONF_REL" ]]; then
         nyia_workspace_conf_template | nyia_safe_write_under "$project" "$_NYIA_WS_CONF_REL" || return 1
@@ -1519,3 +1542,6 @@ nyia_clean_state_status() {
     done <<<"$out"
     printf '%s' "${kept%$'\n'}"
 }
+
+# Plan 496: the chief-of-staff role's read-only copy of the members' Nyia files (a sibling lib).
+declare -f nyia_cos_view_build >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/cos-member-view.sh" 2>/dev/null || true

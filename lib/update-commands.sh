@@ -76,12 +76,11 @@ update_status() {
     # Show last check time from .update-cache
     local cache_file="$nyia_home/.update-cache"
     if [[ -f "$cache_file" ]]; then
-        local last_check=0 cached_latest="" cached_current=""
+        local last_check=0 cached_latest=""
         while IFS='=' read -r key value; do
             case "$key" in
                 LAST_CHECK) last_check="$value" ;;
                 LATEST_TAG) cached_latest="$value" ;;
-                CURRENT_TAG) cached_current="$value" ;;
             esac
         done < "$cache_file"
 
@@ -216,6 +215,7 @@ update_check() {
 
 update_install() {
     local target="${1:-}"
+    _update_valid_target "$target" || { _update_usage_error "$target"; return 2; }
 
     # Fail-closed pre-check for the beta channel (Plan 312c; fail-closed-by-absence, Plan 312a):
     # Resolve beta BEFORE the interactive-TTY guard so an unavailable beta is rejected in EVERY
@@ -292,16 +292,14 @@ update_install() {
     esac
 
     # Delegate to cli_targeted_update for confirmation + install
-    if [[ -n "$channel_context" ]]; then
-        # Channel switch: perform_update with channel context
-        cli_targeted_update "$target"
-        # Persist channel on success
-        if [[ $? -eq 0 && -n "$channel_context" ]]; then
-            set_installed_channel "$channel_context" 2>/dev/null || true
-        fi
-    else
-        cli_targeted_update "$target"
+    local rc=0
+    cli_targeted_update "$target" || rc=$?
+    # The channel changes only when the version was installed; "no" (2) is not an error.
+    if [[ "$rc" -eq 0 && -n "$channel_context" ]]; then
+        set_installed_channel "$channel_context" 2>/dev/null || true
     fi
+    [[ "$rc" -ne 2 ]] || rc=0
+    return "$rc"
 }
 
 # --- Rollback ---
@@ -323,7 +321,29 @@ update_rollback() {
 
 # --- Dispatcher ---
 
+# A target nyia update accepts: nothing, a channel name, or a version tag (v + digit first).
+# ASCII only: the check runs under LC_ALL=C so no accented or wide letter is taken for a letter.
+_update_valid_target() {
+    local t="${1:-}"
+    case "$t" in
+        ""|latest|alpha|beta) return 0 ;;
+    esac
+    local -x LC_ALL=C
+    [[ "$t" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]]
+}
+
+_update_usage_error() {
+    echo "nyia update: unknown option or target: ${1:-}" >&2
+    echo "Targets: latest, beta, alpha, or a version such as v0.1.0. See nyia update --help" >&2
+    return 2
+}
+
 handle_update_command() {
+    local _a
+    for _a in "$@"; do   # a help request is answered before anything else (it never installs)
+        [[ "$_a" == "--" ]] && break
+        if [[ "$_a" == "-h" || "$_a" == "--help" ]]; then update_help; return 0; fi
+    done
     local subcommand="${1:-}"
     shift 2>/dev/null || true
 
@@ -354,7 +374,7 @@ handle_update_command() {
             ;;
 
         # Backward compatibility: version tag (v0.1.0-alpha.50 etc.)
-        v[0-9]*)
+        v[0-9]*|latest|alpha|beta)
             update_install "$subcommand"
             ;;
 
@@ -363,9 +383,9 @@ handle_update_command() {
             update_install
             ;;
 
-        # Fallback: treat unknown args as install target
+        # Anything else is a usage error: never an install target
         *)
-            update_install "$subcommand"
+            _update_usage_error "$subcommand"
             ;;
     esac
 }

@@ -2,6 +2,15 @@
 
 What is new for you, newest release first. 3 to 6 lines per release. Full list: `CHANGELOG.md` of the project.
 
+## 0.1.0-beta.30
+
+- **Security fix, please update**: a cloned or shared project could run a file of its own on your computer when you launched Nyia in it. It no longer can. The same is fixed in `nyia mesh verify`.
+- **Your personal overlay asks too**: `--build-custom-image` shows `~/.config/nyiakeeper/<assistant>/overlay/Dockerfile` when it is new or changed, and asks before it builds. `--status` shows both overlays and their approval.
+- **`nyia rollback` is safe again**: up to beta.27 it deleted the other programs in `~/.local/bin`. Update first, never roll back from beta.27 or older.
+- **More questions at launch, once**: Nyia asks when a project protection (`restrict-local`, `command_mode=safe`) disappears, and shows more git settings of a project that can run a program. With no terminal, a launch that needs your answer stops and says why. A broken global config stops the launch too, and `team_dir` must be an absolute path.
+- **Hidden files stay hidden in a git worktree**: a worktree made in a session holds placeholders, and a commit there keeps the real content. If you use git-crypt, its key in `.git` is hidden too: lock and unlock on your computer, not in a session.
+- **`--rag` keeps its index outside the project**: the first launch with `--rag` builds it again. An index that came with a project is ignored.
+
 ## 0.1.0-beta.27
 
 - **`/nyia-whatsup nyia`**: what is new in Nyia itself, in a few lines. `/nyia-whatsup` alone stays your team's news.

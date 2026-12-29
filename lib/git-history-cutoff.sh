@@ -71,7 +71,12 @@ build_protected_shallow_git() {
     # copied in with the pinned no-follow writers, which refuse a link at any component.
     # Plan 450 R1: an existing shallow is never deleted (it may hold commits the assistant made and
     # nobody imported, or a container may still be writing into it): it is renamed to a sibling.
-    _ghc_move_aside "$dest" >/dev/null || { echo "build_protected_shallow_git: cannot move the old shallow aside; refusing" >&2; return 1; }
+    local moved
+    moved="$(_ghc_move_aside "$dest")" || { echo "build_protected_shallow_git: cannot move the old shallow aside; refusing" >&2; return 1; }
+    if [[ -n "$moved" && -n "${_GHC_HOLDS:-}" ]]; then
+        printf 'git history cutoff: the session set aside, which %s commits that are not in your repository, is in %q\n' "$_GHC_HOLDS" "$moved" >&2
+        _GHC_HOLDS=""
+    fi
     local tmp rc=0
     tmp="$(mktemp -d)" || { echo "build_protected_shallow_git: no temp dir" >&2; return 1; }
     # The cutoff the shallow is built for is recorded: the launch reuses a shallow only for the same one.
@@ -197,6 +202,20 @@ _ghc_need_safe_writer() {
     return 1
 }
 
+# _ghc_mark_whole_history <shallow_arg> <clone> — a date older than the first commit cuts nothing, and git
+# then writes no .git/shallow: the checks here and in the box refused a repo with nothing to hide. Only when
+# git lists NO commit up to that date, the root commits are recorded as the boundary (they have no parent,
+# so this hides and reveals nothing). In every other case no file is written and the checks refuse.
+_ghc_mark_whole_history() {
+    local old roots
+    [[ "$1" == --shallow-since=* && ! -e "$2/.git/shallow" ]] || return 0
+    old="$(nyia_host_git "$2" rev-list --all --max-count=1 --until="${1#*=}" 2>/dev/null)" || return 0
+    [[ -z "$old" ]] || return 0
+    roots="$(nyia_host_git "$2" rev-list --all --max-parents=0 2>/dev/null)" || return 0
+    [[ -n "$roots" ]] || return 0
+    printf '%s\n' "$roots" > "$2/.git/shallow"
+}
+
 # _ghc_clone_isolated <abs_repo> <shallow_arg> <branch> <out> — the shallow clone, its remotes
 # stripped and its isolation verified, in <out> (host-private).
 _ghc_clone_isolated() {
@@ -212,6 +231,7 @@ _ghc_clone_isolated() {
     for r in $(nyia_host_git "$4" remote 2>/dev/null); do
         nyia_host_git "$4" remote remove "$r" 2>/dev/null || true
     done
+    _ghc_mark_whole_history "$2" "$4"
     verify_protected_shallow_git "$4" && return 0
     echo "build_protected_shallow_git: isolation verification failed; refusing." >&2
     return 1
@@ -276,7 +296,8 @@ _ghc_reuse_shallow() {
     local repo="$1" cutoff="$2" dest="$3" tag="${4:-}" pend rc=0 n="some"
     [[ -d "$dest/.git" && ! -L "$dest" && ! -L "$dest/.git" ]] || return 1
     declare -f _ghr_scan >/dev/null 2>&1 \
-        || source "$(dirname "${BASH_SOURCE[0]}")/git-history-reconcile.sh" 2>/dev/null || return 1
+        || source "$(dirname "${BASH_SOURCE[0]}")/git-history-reconcile.sh" 2>/dev/null \
+        || { _GHC_HOLDS="may hold"; return 1; }
     pend="$(_ghr_scan "$repo" "$dest")" || rc=$?
     [[ "$rc" -eq 0 && -z "$pend" ]] && return 1     # nothing pending: refresh from the host
     [[ "$rc" -ne 0 ]] || n="$(printf '%s\n' "$pend" | grep -c .)"
@@ -285,6 +306,8 @@ _ghc_reuse_shallow() {
         return 0
     fi
     echo "git history cutoff: the protected session holding $n un-reconciled commit(s) was not reused (cutoff changed or not verifiable); it is moved aside, never deleted. Review: nyia git-history reconcile" >&2
+    # Plan 510 R5: the build says where it went, once it is there.
+    if [[ "$rc" -eq 0 ]]; then _GHC_HOLDS="holds"; else _GHC_HOLDS="may hold"; fi
     return 1
 }
 
@@ -296,6 +319,22 @@ _ghc_copy_index_safely() {
         || return 0
     nyia_copy_control_file "$1" "$2" 2>/dev/null || true
     return 0
+}
+
+# _ghc_usable_index <real index> <dest> — Plan 510 R7: the real index names staged content (and unmerged entries) that the
+# shallow does not have: then no commit works in the box. The shallow takes the index of its own HEAD instead.
+# Only the shallow is written. <dest> is a fresh build, not mounted yet. 1 = no usable index: refuse.
+# write-tree also rewrites the index it tests, so a good one is copied again, byte for byte.
+_ghc_usable_index() {
+    nyia_host_git "$2" rev-parse -q --verify HEAD >/dev/null 2>&1 || return 0   # no commit to test against
+    if nyia_host_git "$2" write-tree >/dev/null 2>&1; then
+        _ghc_copy_index_safely "$1" "$2/.git/index"
+        return 0
+    fi
+    rm -f -- "$2/.git/index"
+    nyia_host_git "$2" read-tree HEAD >/dev/null 2>&1 \
+        || { echo "git history cutoff: could not make an index for the protected session; refusing" >&2; return 1; }
+    echo "git history cutoff: your staged changes cannot be used in the box; they show as unstaged there (your repository is not changed)." >&2
 }
 
 # prepare_git_history_cutoff_mount <project_path> <container_path> <cutoff> <dest> [tag_sha]
@@ -316,6 +355,7 @@ prepare_git_history_cutoff_mount() {
 
     # Plan 450 R1 (Q1 = reuse): over un-reconciled commits and the same cutoff the shallow stays.
     local reused=1
+    _GHC_HOLDS=""
     if _ghc_reuse_shallow "$project_path" "$cutoff" "$dest" "$tag_sha"; then
         reused=0
     elif ! build_protected_shallow_git "$project_path" "$cutoff" "$dest" "$tag_sha"; then
@@ -330,6 +370,7 @@ prepare_git_history_cutoff_mount() {
     # index (the pre-commit state) over it would show that commit as staged reverted (Plan 450 R1/Q1).
     if [[ "$reused" -eq 1 && -f "$project_path/.git/index" ]]; then
         _ghc_copy_index_safely "$project_path/.git/index" "$dest/.git/index"
+        _ghc_usable_index "$project_path/.git/index" "$dest" || return 1
     fi
 
     printf '%s\n' "$dest/.git:$container_path/.git:rw"

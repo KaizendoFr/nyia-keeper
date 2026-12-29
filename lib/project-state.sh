@@ -17,12 +17,6 @@
 
 # --- the per-project root (R1, step 2) ----------------------------------------------------------
 
-# _nyia_ps_home_default — the Nyia home when the caller did not name one.
-_nyia_ps_home_default() {
-    local h="${NYIAKEEPER_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/nyiakeeper}"
-    printf '%s\n' "${h%/}"
-}
-
 # nyia_project_home <home> <project> [mounted_dir]... — prints <home>/projects/<key>, the project's
 # state root (created 0700, projects/ too). Refused: a link or a non-dir at any level below <home>, a
 # foreign owner, a root inside the project or any [mounted_dir] (a box could then write it), a ':' or
@@ -134,13 +128,6 @@ nyia_ps_mask_names() {
                 for s in "" -wal -shm; do printf '%s\n' "$n.sqlite$s"; done
             done ;;
     esac
-}
-
-# nyia_ps_is_project_rel <assistant> <top> — 0 when <top> is a per-project path (for 389's lists).
-nyia_ps_is_project_rel() {
-    local r
-    while read -r _ r; do [[ -n "$r" && "$r" == "$2" ]] && return 0; done < <(nyia_pc_project_rels "$1")
-    return 1
 }
 
 # --- the launch API -----------------------------------------------------------------------------

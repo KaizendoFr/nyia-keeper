@@ -420,6 +420,21 @@ reviewer_spool_sentinel_notice() {
 # reason is. The records persist across sessions (only rejections rotate), so the list is bounded by
 # <root>/session.started, written by the launcher in the spool root no container mounts. Without a
 # readable marker (a link counts as none) every record is listed, and the heading does not say "this session".
+# _spool_audit_screens <request line> <review line> - the two verdicts of one request as `screen` events of the
+# launch audit (Plan 461). A no-op outside a launch whose audit is ready. Words only, never a reason.
+_spool_audit_screens() {
+    declare -F nyia_audit_event >/dev/null 2>&1 || return 0
+    declare -gA _SPOOL_AUDITED   # the summary runs more than once per teardown: one record per verdict pair
+    [[ -z "${_SPOOL_AUDITED[$1|$2]:-}" ]] || return 0
+    _SPOOL_AUDITED["$1|$2"]=1
+    local pv="${1##*plan=}" rv="${2#review=}"
+    case "$pv" in allow) pv=pass ;; suspicious) pv=flag ;; block) pv=block ;; *) pv=skipped ;; esac
+    case "${rv%%/*}" in cleared) rv=pass ;; blocked) rv=block ;; error) rv=error ;; *) rv=skipped ;; esac
+    nyia_audit_event screen reason=plan "verdict=$pv"
+    nyia_audit_event screen reason=review "verdict=$rv"
+    return 0
+}
+
 reviewer_spool_summary() {   # <root>
     local f n=0 line rline id marker="$1/session.started" scope="this session"
     [[ -f "$marker" && ! -L "$marker" ]] || { marker=""; scope="recorded requests"; }
@@ -434,6 +449,7 @@ reviewer_spool_summary() {   # <root>
             rline=$(head -c 4096 "$1/verdicts-review/$id.json" | jq -r '"review=\(.state)/\(if (.verdict // "") == "" then .cause else .verdict end)"' 2>/dev/null)
             [[ "$rline" =~ ^review=(cleared|blocked|error)/[a-z0-9-]{1,40}$ ]] || rline="review=invalid"
         fi
+        _spool_audit_screens "$line" "$rline"   # Plan 461: the verdicts the host just read, into the audit log
         (( n++ == 0 )) && printf 'Screens, %s (request state cause plan-sha plan-verdict review-state/verdict):\n' "$scope"
         printf '  %s %s\n' "$line" "$rline"
         [[ "$line" == *" delivered none "*" plan=allow" && ( "$rline" == review=- || "$rline" == review=cleared/allow ) ]] \

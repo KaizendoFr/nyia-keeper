@@ -1,6 +1,6 @@
 ---
 name: nyia-plan-review
-description: Review a plan or respond to a review as an architect. Supports round-trip review workflows between assistants with human-in-the-loop discussion. Use /nyia-plan-review plan {N} to review, /nyia-plan-review respond {N} to respond to a review, /nyia-plan-review request {N} to ask the attached reviewer (launched with --reviewer) to review your plan and then walk through its review. In request mode the reviewer's plan screen checks the plan first (a plan it blocks never reaches the reviewer), and your own supplier's review screen checks the review before you read it.
+description: Review a plan or respond to a review as an architect. Supports round-trip review workflows between assistants with human-in-the-loop discussion. Use /nyia-plan-review plan {N} to review, /nyia-plan-review respond {N} to respond to a review, /nyia-plan-review request {N} to ask the attached reviewer (launched with --reviewer) to review your plan and then walk through its review. In request mode the reviewer's plan screen checks the plan first (a plan it blocks is never sent to the reviewer), and your own supplier's review screen checks the review before you read it.
 ---
 
 # Plan-Review - Architect Plan Review Skill

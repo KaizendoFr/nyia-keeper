@@ -514,6 +514,7 @@ nyia_pinned_image_exists() {
     esac
 }
 
+# cli_targeted_update [tag] — 0 = installed, 2 = the user said no (nothing changed), else an error.
 cli_targeted_update() {
     local target_tag="${1:-}"
 
@@ -580,7 +581,7 @@ cli_targeted_update() {
         fi
         if [[ ! "$answer" =~ ^[Yy] ]]; then
             echo "Update cancelled."
-            return 0
+            return 2
         fi
     fi
 
@@ -764,6 +765,7 @@ show_update_prompt() {
 
 # --- Backup ---
 
+# backup_current_install <bin_dir> <lib_dir> — 1 = no usable backup: the caller must not install over the old version.
 backup_current_install() {
     local bin_dir="${1:?}"
     local lib_dir="${2:?}"
@@ -771,7 +773,7 @@ backup_current_install() {
 
     # Remove previous backup
     rm -rf "$backup_dir"
-    mkdir -p "$backup_dir/bin" "$backup_dir/lib"
+    mkdir -p "$backup_dir/bin" "$backup_dir/lib" || return 1
 
     # Backup bin files
     if [[ -d "$bin_dir" ]]; then
@@ -779,17 +781,38 @@ backup_current_install() {
         [[ -f "$bin_dir/assistant-template.sh" ]] && cp -a "$bin_dir/assistant-template.sh" "$backup_dir/bin/"
         [[ -f "$bin_dir/common-functions.sh" ]] && cp -a "$bin_dir/common-functions.sh" "$backup_dir/bin/"
         [[ -d "$bin_dir/common" ]] && cp -a "$bin_dir/common" "$backup_dir/bin/"
+        [[ ! -e "$bin_dir/nyia" || -e "$backup_dir/bin/nyia" ]] || return 1
     fi
 
     # Backup lib files
     if [[ -d "$lib_dir" ]]; then
         cp -a "$lib_dir"/* "$backup_dir/lib/" 2>/dev/null || true
+        [[ ! -e "$lib_dir/auto-update.sh" || -e "$backup_dir/lib/auto-update.sh" ]] || return 1
     fi
 
     # Save current version
     local current_version
     current_version=$(get_installed_version 2>/dev/null) || current_version="unknown"
     echo "$current_version" > "$backup_dir/VERSION"
+}
+
+# _record_shipped_bin <staging_dir> — the bin files the new version is about to install, kept beside the backup.
+# WHY: the bin directory is the user's shared ~/.local/bin. A restore may only touch names on this list.
+_record_shipped_bin() {
+    [[ -d "$1/bin" ]] || return 0
+    ( cd "$1/bin" && find . -type f | sed 's|^\./||' ) > "${NYIAKEEPER_HOME:?}/.update-backup/SHIPPED_BIN"
+}
+
+# _shipped_bin_files — one relative path per line. A backup made by a version up to beta.27 has no list: the names
+# those releases installed are used.
+_shipped_bin_files() {
+    local list="${NYIAKEEPER_HOME:?}/.update-backup/SHIPPED_BIN"
+    if [[ -s "$list" ]]; then
+        cat -- "$list"
+    else
+        printf '%s\n' nyia nyia-claude nyia-codex nyia-gemini nyia-opencode nyia-opencodev2 nyia-vibe \
+            assistant-template.sh common-functions.sh common/shared.sh common/version-policy.sh
+    fi
 }
 
 # --- Checksum Verification ---
@@ -1056,7 +1079,12 @@ perform_update() {
 
     # Backup current install
     echo "Backing up current installation..."
-    backup_current_install "$bin_dir" "$lib_dir"
+    if ! backup_current_install "$bin_dir" "$lib_dir" || ! _record_shipped_bin "$staging_dir"; then
+        echo "Error: could not back up the current installation. Nothing was changed." >&2
+        _update_cleanup
+        release_update_lock
+        return 1
+    fi
 
     # Run setup.sh from staging to install new version.
     # setup.sh handles: bin/lib copy, docker/ copy, config, VERSION, path patching, skill seeding.
@@ -1114,6 +1142,31 @@ perform_update() {
     return 0
 }
 
+# _restore_bin <bin_dir> — puts back the backed-up files Nyia installs, and removes those only the newer version
+# had. Any other file of the directory (uv, pipx, a user's own nyia-foo) keeps its content, mode and link target.
+# Each file is copied beside its target, then renamed: bash may be reading the old `nyia` right now.
+_restore_bin() {
+    local bin_dir="$1" saved="${NYIAKEEPER_HOME:?}/.update-backup/bin" shipped rel tmp failed=0
+    [[ -e "$saved/nyia" ]] || return 1          # no usable backup: remove nothing
+    shipped="$(_shipped_bin_files)"
+    mkdir -p "$bin_dir" || return 1
+    while IFS= read -r rel; do
+        [[ -n "$rel" && "$rel" != /* && "/$rel/" != */../* ]] || continue
+        [[ -e "$saved/$rel" || -L "$saved/$rel" ]] || rm -f -- "${bin_dir:?}/$rel" || failed=1
+    done <<< "$shipped"
+    while IFS= read -r rel; do
+        if [[ -e "$bin_dir/$rel" || -L "$bin_dir/$rel" ]]; then
+            grep -qxF -- "$rel" <<< "$shipped" || continue
+        fi
+        mkdir -p "$(dirname "$bin_dir/$rel")" || { failed=1; continue; }
+        tmp="$bin_dir/$rel.nyia-restore-$$"
+        if ! { cp -a "$saved/$rel" "$tmp" && mv -f "$tmp" "$bin_dir/$rel"; } 2>/dev/null; then
+            rm -f -- "$tmp"; failed=1
+        fi
+    done < <(cd "$saved" && find . \( -type f -o -type l \) | sed 's|^\./||')
+    return "$failed"
+}
+
 _restore_from_backup() {
     local bin_dir="$1"
     local lib_dir="$2"
@@ -1127,9 +1180,7 @@ _restore_from_backup() {
 
     # Restore bin
     if [[ -d "$backup_dir/bin" ]]; then
-        rm -rf "$bin_dir"
-        mkdir -p "$bin_dir"
-        if ! cp -a "$backup_dir/bin"/* "$bin_dir/" 2>/dev/null; then
+        if ! _restore_bin "$bin_dir"; then
             echo "Error: Failed to restore bin/ from backup." >&2
             restore_failed=true
         fi
@@ -1375,7 +1426,9 @@ check_for_updates_if_due() {
     echo "Checking for new version (channel: $installed_channel)..." >&2
 
     local latest_version
-    latest_version=$(fetch_latest_version "$current_version" "$installed_channel")
+    latest_version=$(fetch_latest_version "$current_version" "$installed_channel") || latest_version=""
+    # The attempt counts for the hourly throttle whatever its result: up to date and offline are the usual cases.
+    _write_check_timestamp 2>/dev/null || true
 
     if [[ -z "$latest_version" ]]; then
         # 'latest' is the default/stable channel: when no stable exists yet it fails closed — but

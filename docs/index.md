@@ -1,6 +1,6 @@
 # Nyia Keeper
 
-**Run powerful AI coding CLIs in a box.** Claude, Codex, OpenCode, and Vibe each run in a
+**Run powerful AI coding CLIs in a box.** Claude, Codex, OpenCode, OpenCode V2 and Vibe each run in a
 Docker container that sees your project — and nothing else on your machine.
 
 [Get started in 2 minutes →](QUICKSTART.md){ .md-button .md-button--primary }
@@ -16,9 +16,8 @@ Docker container that sees your project — and nothing else on your machine.
   `.aws/`, …) out of the container. The auto-detected list is a **starting point**: review it and
   **add your own private files before your first launch**. [Git history cutoff](GIT_HISTORY_CUTOFF.md)
   keeps old commits out of reach too.
-- **Forces git discipline** — work runs inside a Git repo on a work branch, **never directly on
-  protected branches** ([branch management](BRANCH_MANAGEMENT.md)), so a mistake — yours or the
-  agent's — is recoverable and reviewable.
+- **Forces git discipline** — work runs inside a Git repo. Nyia asks for a work branch when you launch on a protected branch. It checks once, at launch.
+  A mistake — yours or the agent's — stays visible in git ([branch management](BRANCH_MANAGEMENT.md)).
 - **Optionally restrict the network** — by default the container has ordinary network access (the
   assistants need the internet). Opt in to [network egress control](NETWORK_EGRESS.md) to keep full
   web access while blocking the local network unless you allow it (off by default, Linux-only).
@@ -39,12 +38,18 @@ Docker container that sees your project — and nothing else on your machine.
 | Restrict what the container can reach on the network | [Network Egress](NETWORK_EGRESS.md) |
 | Work across multiple repositories | [Workspace Mode](WORKSPACE.md) |
 | Share skills / personas / prompts with my team | [Team Sharing](TEAM_SHARING.md) |
-| Tell my team what changed | [Team news — /nyia-whatsup](TEAM_SHARING.md#team-news-whatsup) |
+| Tell my team what changed | [Team news — /nyia-whatsup](TEAM_SHARING.md#team-news-nyia-whatsup) |
 | Keep my tasks, ideas and day in order | [Chief of staff](CHIEF_OF_STAFF.md) |
 | Track plans & todos across sessions | [Plan tracking](CLI_REFERENCE.md#plan-tracking) |
 | Use claude from a browser on this computer | [Web UI](WEB_UI.md) |
+| Run your assistants in Herdr, with the state of each | [Use Nyia Keeper in Herdr](HERDR.md) |
 | Look up a flag or config key | [CLI Reference](CLI_REFERENCE.md) · [Configuration](CONFIGURATION.md) |
 | Fix a problem | [Troubleshooting](TROUBLESHOOTING.md) |
+| Use it without writing code | [Use case: a chief of staff](CHIEF_OF_STAFF.md) |
+
+**Use case: not only for developers.** Nyia Keeper can also be used without writing code. A
+[chief of staff](CHIEF_OF_STAFF.md) keeps your tasks and ideas in plain Markdown files, in the same container box.
+Known limit: it is advice from a model, and the files are the record.
 
 ## Open source, not open contribution
 

@@ -221,20 +221,39 @@ _nyia_hg_rawgit_outside() {
     )
 }
 
+# NYIA_HG_HOOK_EVENTS — every event of githooks(5). WHY a fixed list: git 2.54 and later also runs hooks
+# from the config (hook.<name>.command + hook.<name>.event), which core.hooksPath does not stop. MEASURED
+# with git 2.56.1: hook.<event>.enabled=false stops them, whatever their names, and wins over a `true` in
+# the repository. Reading the names from the repository instead would leave a moment to add one (Plan 499
+# R6b). An older git ignores the key. A new event in git's manual must be added here.
+NYIA_HG_HOOK_EVENTS="applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit
+    prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-receive
+    update proc-receive post-receive post-update reference-transaction receive-report push-to-checkout
+    pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman p4-changelist p4-prepare-changelist
+    p4-post-changelist p4-pre-submit post-index-change"
+
 # _nyia_hg_run <git args...> — git with the fixed overrides, in the caller's cwd and env.
 # diff/log/show get the flags that switch off per-path drivers (diff.<name>.command, textconv),
 # whose names, like the filters', the repo config chooses.
+# WHY --ignore-submodules and checkout -q (Plan 499 R5): a .gitmodules with `ignore = none` wins over
+# -c diff.ignoreSubmodules=all; status, diff and the summary checkout prints then enter the nested
+# repository and run the filter ITS config names. The command line wins over .gitmodules. The caller's own
+# options come after these, so they win.
 _nyia_hg_run() {
-    local sub="$1"; shift
-    local -a flags=()
+    local sub="$1" event IFS=$' \t\n'; shift
+    local -a flags=() hooks_off=()
     case "$sub" in
-        diff|log|show) flags=(--no-ext-diff --no-textconv) ;;
+        diff) flags=(--no-ext-diff --no-textconv --ignore-submodules=all) ;;
+        log|show) flags=(--no-ext-diff --no-textconv) ;;
+        status) flags=(--ignore-submodules=all) ;;
+        checkout) flags=(-q) ;;
     esac
+    for event in $NYIA_HG_HOOK_EVENTS; do hooks_off+=(-c "hook.$event.enabled=false"); done
     git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat \
         -c core.editor=false -c core.askPass= -c diff.external= -c core.alternateRefsCommand= \
         -c log.showSignature=false -c gc.auto=0 -c maintenance.auto=false \
         -c submodule.recurse=false -c fetch.recurseSubmodules=false -c diff.ignoreSubmodules=all \
-        "${NYIA_HG_FILTER_ARGS[@]}" "$sub" "${flags[@]}" "$@"
+        "${hooks_off[@]}" "${NYIA_HG_FILTER_ARGS[@]}" "$sub" "${flags[@]}" "$@"
 }
 
 _nyia_hg_no_repo() {
@@ -302,6 +321,9 @@ _nyia_ges_exec_key() {
         include.path|includeif.*|extensions.worktreeconfig|extensions.partialclone) return 0 ;;
         difftool.*.cmd|mergetool.*.cmd|man.*.cmd|browser.*.cmd|web.browser|uploadpack.packobjectshook) return 0 ;;
         gpg.ssh.defaultkeycommand|mergetool.*.path|difftool.*.path|trailer.*.cmd|trailer.*.command|imap.tunnel) return 0 ;;
+        hook.*.command|interactive.difffilter|tar.*.command|guitool.*.cmd|browser.*.path|man.*.path) return 0 ;;
+        sendemail.*cmd|sendemail.smtpserver|sendemail.*.smtpserver|instaweb.httpd|instaweb.browser) return 0 ;;
+        lfs.customtransfer.*.path|lfs.extension.*.clean|lfs.extension.*.smudge) return 0 ;;
     esac
     return 1
 }
@@ -731,7 +753,8 @@ _nyia_gt_print_findings() {
 }
 
 # _nyia_gt_can_ask — both ends are a terminal. A seam for the tests.
-_nyia_gt_can_ask() { [[ -t 0 && -t 2 ]]; }
+# Plan 386: one shared test (lib/cli-parser.sh nyia_terminal_can_ask): an unattended run never prompts, terminal or not.
+_nyia_gt_can_ask() { if declare -F nyia_terminal_can_ask >/dev/null 2>&1; then nyia_terminal_can_ask; else [[ -t 0 && -t 2 ]]; fi; }
 
 # _nyia_gt_approve <repo> — OWNER-2 a: show, ask in a terminal, refuse without one.
 _nyia_gt_approve() {
@@ -739,8 +762,9 @@ _nyia_gt_approve() {
     echo "Nyia Keeper: your own git can run what this repository sets, and this is new or changed since you last approved it:" >&2
     _nyia_gt_print_findings
     if ! _nyia_gt_can_ask; then
-        echo "Nyia refuses to start: there is no terminal to ask. Launch once from a terminal in $1, or remove these settings." >&2
-        return 1
+        nyia_refuse_no_terminal "the git settings of $1" "your own git would run what this repository sets (listed above); remove the settings you did not set" \
+            "$(nyia_launch_command "${PROJECT_PATH:-$1}")"
+        return $?
     fi
     printf 'Did you set these, and do you trust them? [y/N] ' >&2
     IFS= read -r answer || answer=""
@@ -991,7 +1015,13 @@ _nyia_launch_is_ours() {
 _nyia_launch_rewrite() {
     local f="$NYIA_LAUNCH_STATUS_FILE" tmp body
     _nyia_launch_is_ours "$f" || return 1
-    body="state=done launch=$NYIA_LAUNCH_ID started=$NYIA_LAUNCH_STARTED finished=$(date +%s) result=$1"$'\n'"$2"
+    # Plan 386: an unattended run adds ONE line (contract section 7) between the first line and the repo lines.
+    # The first line and the repo lines stay byte for byte as they were.
+    body="state=done launch=$NYIA_LAUNCH_ID started=$NYIA_LAUNCH_STARTED finished=$(date +%s) result=$1"$'\n'"${NYIA_RUN_STATUS_LINE:+$NYIA_RUN_STATUS_LINE$'\n'}$2"
+    # Plan 492: the result record of an unattended run, written BEFORE the status file turns done (a driver that sees done finds it), under the same lock.
+    if declare -f nyia_run_write_result >/dev/null 2>&1; then
+        nyia_run_write_result || echo "Nyia Keeper: warning: could not write the result record ${f%.status}.result (missing = not checked)" >&2
+    fi
     tmp="$(_nyia_launch_tmp "${f%/*}" "$body")" || return 1
     mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 1; }
     _nyia_launch_rotate "${f%/*}"
@@ -1013,9 +1043,22 @@ _nyia_launch_done_list() {
 # C byte order); a running file is never listed, so never removed. Runs under the lock.
 _nyia_launch_rotate() {
     local -x LC_ALL=C
-    local fin id
+    local id
     _nyia_launch_done_list "$1" | sort -k1,1nr -k2,2r | tail -n +"$(( NYIA_LAUNCH_KEEP_DONE + 1 ))" \
-        | while read -r fin id; do rm -f -- "$1/$id.status"; done
+        | while read -r _ id; do rm -f -- "$1/$id.status" "$1/$id.result"; done
+    _nyia_launch_rotate_orphans "$1"
+}
+
+# _nyia_launch_rotate_orphans <dir> — remove a <launch id>.result that has no <launch id>.status (exact name shape only).
+_nyia_launch_rotate_orphans() {
+    local -x LC_ALL=C
+    local f id
+    for f in "$1"/*.result "$1"/.*.result; do
+        [[ -f "$f" || -L "$f" ]] || continue
+        id="${f##*/}"; id="${id%.result}"
+        [[ "$id" =~ ^[A-Za-z0-9._-]{1,64}$ && "$id" != . && "$id" != .. ]] || continue
+        [[ -e "$1/$id.status" || -L "$1/$id.status" ]] || rm -f -- "$f"
+    done
 }
 
 # nyia_launch_status_finish <result> <repo lines> — the end of the launch. Nothing reserved: nothing
@@ -1221,15 +1264,16 @@ _nyia_gb_hidden() {
 # _nyia_gb_worktree_common <repo> — a verified worktree: its common .git gets the same binds at
 # each place a mount shows it. Outside every mount the box cannot reach it, so nothing to bind.
 _nyia_gb_worktree_common() {
-    local i common
+    local i common dest
     nyia_host_git_inspect "$1" >/dev/null 2>&1
     common="${NYIA_HG_COMMON:-}"
     [[ -n "$common" && "${NYIA_HG_KIND:-}" != skip && "$common" != "$1/.git" ]] || return 0
     common="$(nyia_physical_path "$common")" || return 0
     for i in "${!rw_p[@]}"; do
         _nyia_gb_rw_alias "$common" "$i" || continue
-        _nyia_gb_hidden "$REPLY" && continue
-        _nyia_gb_bind_dir "$common" "$REPLY" || return 1
+        dest="$REPLY"
+        _nyia_gb_hidden "$dest" && continue
+        _nyia_gb_bind_dir "$common" "$dest" || return 1
     done
 }
 

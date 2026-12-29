@@ -1,6 +1,6 @@
 ---
 name: nyia-plan-autoreview
-description: Automatic plan review with no human in the loop until the plan is ready to implement. Needs a session launched with --reviewer (claude, codex, vibe or opencode session). Use /nyia-plan-autoreview {N} [reviewer] (Codex - $nyia-plan-autoreview {N}) - sends plan N to one attached reviewer, decides each finding itself, revises the plan and sends it again, until a round from the plan's round 2 on has no critical item, or the last round of the budget (3 by default) is done; open items then go to the implementer notes and the plan is Ready. It stops (Status - Review) only for a screen's block or flag, an answer that would open new access or expose a secret, a plan that cannot be built, or a technical failure. A plan gets N rounds in total across runs (your Nyia config; the owner can grant more), and the second opinion follows your Nyia config. Every round is checked by the reviewer's plan screen first, and every review by your own supplier's review screen. For one small plan, a manual /nyia-plan-review request round is cheaper.
+description: Automatic plan review with no human in the loop until the plan is ready to implement. Needs a session launched with --reviewer. Use /nyia-plan-autoreview {N} [reviewer] (Codex - $nyia-plan-autoreview {N}) - sends plan N to one attached reviewer, decides each finding itself, revises the plan and sends it again, until a round from the plan's round 2 on has no critical item, or the last round of the budget (3 by default) is done; open items then go to the implementer notes and the plan is Ready. It stops (Status - Review) only for a screen's block or flag, an answer that would open new access or expose a secret, a plan that cannot be built, or a technical failure. The round budget counts across runs. Every round passes the reviewer's plan screen first, and every review passes your own supplier's review screen. For one small plan, a manual /nyia-plan-review request round is cheaper.
 ---
 
 # Plan-Autoreview - Review Rounds Without the Human
@@ -469,7 +469,7 @@ its own provenance check.
    | `general` | fact check | `sonnet` when yours is not `sonnet`, else `opus` |
 
    - Claude: the Agent tool with `subagent_type` The Verifier (else `general-purpose`) and `model` set.
-   - Codex: `spawn_agent` with `model` set, when your tools offer it.
+   - Codex: `spawn_agent` with `model` set, when your tools offer it; then `wait_agent` before you end your turn.
    - OpenCode: its `task` tool has no model choice (the subagent runs your model); Vibe: no subagent
      tool. Both → self-triage.
    - No model left, or every attempt refused → **self-triage**: you classify the items

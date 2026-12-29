@@ -17,10 +17,13 @@ _nyia() {
     _init_completion || return
 
     # Top-level subcommands
-    local commands="config exclusions workspace addon protected-config profile git-history plans todo update list status ps web restart clean completions rollback logo help"
+    local commands="config exclusions workspace addon audit protected-config profile git-history plans todo update list status ps web restart clean completions rollback logo help"
 
     # Global flags
-    local global_flags="--help --verbose --version --path"
+    local global_flags="--help --verbose --version -V --path"
+
+    # Every key of nyia config (the same 22 as the help and the code; a test keeps them equal)
+    local config_keys="command_mode rag_model team_dir workspace_sync whatsup_enabled whatsup_auto_read auto_branch git_history_cutoff network_egress_policy auth_profile hide_footprint output_emoji addons_enabled opencode_default_models log_level language docs_language autoreview_max_rounds autoreview_second_opinion_after codex_sandbox role flavor screen_model audit_log"
 
     case "$cword" in
         1)
@@ -35,17 +38,47 @@ _nyia() {
         config)
             if [[ "$cword" -eq 2 ]]; then
                 COMPREPLY=($(compgen -W "view list dump get project global help" -- "$cur"))
+            elif [[ "${words[2]}" == "get" ]]; then
+                COMPREPLY=($(compgen -W "$config_keys --assistant --show-origin" -- "$cur"))
             elif [[ "$cword" -ge 3 ]]; then
                 case "${words[2]}" in
                     list)
                         COMPREPLY=($(compgen -W "--show-origin" -- "$cur"))
                         ;;
                     project|global)
-                        # Plan 453: log_level and its three values (bash splits log_level=debug at the "=").
-                        if [[ "$prev" == "=" && "${words[cword-2]:-}" == "log_level" ]]; then
-                            COMPREPLY=($(compgen -W "critical warning debug" -- "$cur"))
+                        # A key with a fixed list of values is offered as key=value, and its values after the "="
+                        # (bash splits key=value at the "="); every other key is offered as the bare name.
+                        local _vals="" _k _k2 _v _val _cands=""
+                        if [[ "$prev" == "=" ]]; then
+                            _k="${words[cword-2]:-}"
                         else
-                            COMPREPLY=($(compgen -W "--yes log_level=critical log_level=warning log_level=debug" -- "$cur"))
+                            _k=""
+                        fi
+                        for _k2 in $config_keys; do
+                            case "$_k2" in
+                                command_mode) _v="safe full" ;;
+                                network_egress_policy) _v="off restrict-local" ;;
+                                hide_footprint) _v="off local" ;;
+                                output_emoji) _v="off on" ;;
+                                audit_log) _v="on off" ;;
+                                log_level) _v="critical warning debug" ;;
+                                workspace_sync|whatsup_enabled|auto_branch|addons_enabled|opencode_default_models) _v="true false" ;;
+                                whatsup_auto_read) _v="kickoff never" ;;
+                                codex_sandbox) _v="auto bwrap apparmor" ;;
+                                role) _v="dev devops sysadmin dba general chief-of-staff" ;;
+                                *) _v="" ;;
+                            esac
+                            if [[ -z "$_v" ]]; then
+                                _cands+=" $_k2"
+                            else
+                                for _val in $_v; do _cands+=" $_k2=$_val"; done
+                                [[ "$_k2" == "$_k" ]] && _vals="$_v"
+                            fi
+                        done
+                        if [[ "$prev" == "=" ]]; then
+                            COMPREPLY=($(compgen -W "$_vals" -- "$cur"))
+                        else
+                            COMPREPLY=($(compgen -W "--yes $_cands" -- "$cur"))
                         fi
                         ;;
                 esac
@@ -53,7 +86,7 @@ _nyia() {
             ;;
         exclusions)
             if [[ "$cword" -eq 2 ]]; then
-                COMPREPLY=($(compgen -W "list test status patterns lockdown help" -- "$cur"))
+                COMPREPLY=($(compgen -W "list test status patterns lockdown audit help" -- "$cur"))
             elif [[ "$cword" -ge 3 ]]; then
                 case "${words[2]}" in
                     list)
@@ -61,6 +94,9 @@ _nyia() {
                         ;;
                     lockdown)
                         COMPREPLY=($(compgen -W "--force --workspace" -- "$cur"))
+                        ;;
+                    audit)
+                        COMPREPLY=($(compgen -W "--path --help" -- "$cur"))
                         ;;
                 esac
             fi
@@ -73,9 +109,19 @@ _nyia() {
                 COMPREPLY=($(compgen -W "$(nyia addon list 2>/dev/null | cut -f1 | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$')" -- "$cur"))
             fi
             ;;
+        audit)
+            # Plan 461: the audit log
+            if [[ "$cword" -eq 2 ]]; then
+                COMPREPLY=($(compgen -W "show verify status stop help" -- "$cur"))
+            elif [[ "${words[2]}" == show && "$prev" == --stream ]]; then
+                mapfile -t COMPREPLY < <(compgen -W "keeper automate" -- "$cur")
+            elif [[ "${words[2]}" == show && "$prev" != --launch ]]; then
+                mapfile -t COMPREPLY < <(compgen -W "--stream --launch" -- "$cur")
+            fi
+            ;;
         protected-config)
             # Plan 389: an assistant name
-            [[ "$cword" -eq 2 ]] && COMPREPLY=($(compgen -W "claude codex opencode vibe" -- "$cur"))
+            [[ "$cword" -eq 2 ]] && COMPREPLY=($(compgen -W "claude codex opencode opencodev2 vibe" -- "$cur"))
             ;;
         workspace)
             # Plan 407: this project's workspace (init, edit, status).
@@ -101,6 +147,22 @@ _nyia() {
             elif [[ "$cword" -ge 3 && "${words[2]}" == "reconcile" ]]; then
                 COMPREPLY=($(compgen -W "--apply --discard" -- "$cur"))
             fi
+            ;;
+        plans)
+            if [[ "$cword" -eq 2 ]]; then
+                COMPREPLY=($(compgen -W "migrate status decisions help" -- "$cur"))
+            elif [[ "$cword" -ge 3 && "${words[2]}" == "migrate" ]]; then
+                COMPREPLY=($(compgen -W "--dry-run --yes" -- "$cur"))
+            fi
+            ;;
+        todo)
+            [[ "$cword" -eq 2 ]] && COMPREPLY=($(compgen -W "--write --print" -- "$cur"))
+            ;;
+        list)
+            [[ "$cword" -eq 2 ]] && COMPREPLY=($(compgen -W "--compact" -- "$cur"))
+            ;;
+        help)
+            [[ "$cword" -eq 2 ]] && COMPREPLY=($(compgen -W "$commands" -- "$cur"))
             ;;
         update)
             if [[ "$cword" -eq 2 ]]; then
@@ -137,6 +199,8 @@ _nyia_assistant() {
         --reviewer-image
         --reviewer-flavor
         --mcp-auth
+        --prompt -p
+        --version -V
         --image
         --profile
         --role
@@ -154,13 +218,18 @@ _nyia_assistant() {
         --launch-id
         --disable-exclusions
         --hide
+        --default-models
         --web
         --force-old-image
+        --require-audit
         --skip-checks
         --rag --rag-verbose
         --build-custom-image --egress --no-cache
         --setup --set-api-key
     "
+
+    # OpenCode V2 has no --setup: do not offer it there
+    [[ "${words[0]##*/}" == nyia-opencodev2 ]] && flags="${flags/--setup/}"
 
     # Suggest values for flags that take arguments
     case "$prev" in
@@ -177,7 +246,7 @@ _nyia_assistant() {
             COMPREPLY=($(compgen -W "dev devops sysadmin dba general chief-of-staff" -- "$cur"))
             return
             ;;
-        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id)
+        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id|--prompt|-p)
             # These take a value — no static completions, let shell default
             return
             ;;
@@ -190,9 +259,7 @@ _nyia_assistant() {
 complete -F _nyia nyia
 
 # Register for all known assistant commands
-for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-vibe; do
+for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-opencodev2 nyia-vibe; do
     complete -F _nyia_assistant "$_nyia_asst"
 done
 unset _nyia_asst
-# Plan 448 R13: OpenCode V2 is a dev-checkout assistant for now; registered only where its launcher exists.
-if command -v nyia-opencodev2 >/dev/null 2>&1; then complete -F _nyia_assistant nyia-opencodev2; fi

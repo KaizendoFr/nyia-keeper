@@ -278,6 +278,46 @@ _nyia_pc_source_ok() {
     if [[ "$1" == d ]]; then _nyia_pc_dir_ok "$2"; else _nyia_pc_file_ok "$2"; fi
 }
 
+# _nyia_pc_tree_list <dir> - "<d|f> <relative path>" for every entry below <dir>, sorted in the C locale.
+# 1 on a link, a special file or a find error: for a comparison a link is a difference, never followed.
+_nyia_pc_tree_list() {
+    local rel out=""
+    while IFS= read -r -d '' rel <&3; do
+        rel="${rel#./}"
+        if [[ -L "$1/$rel" ]]; then return 1
+        elif [[ -d "$1/$rel" ]]; then out+="d $rel"$'\n'
+        elif [[ -f "$1/$rel" ]]; then out+="f $rel"$'\n'
+        else return 1; fi
+    done 3< <(cd -P -- "$1" && find . -mindepth 1 -print0)
+    printf '%s' "$out" | LC_ALL=C sort
+}
+
+# nyia_pc_skills_match <shipped dir> <held dir> <skill>... - Plan 386 R5: each named skill in the host-owned
+# copy (<held dir>, the one the session sees read-only) equals the shipped one: the same entries, every
+# file byte for byte, no link anywhere. The `.nyia-builtin` marker at the skill's top is the one entry
+# ignored, and only as a name: its content is never trusted, a link there is a difference. 1 = differs, or
+# a copy is missing, or anything could not be read (fail closed). Names the first skill that differs.
+nyia_pc_skills_match() {
+    local shipped="$1" held="$2" name rel kind a b
+    shift 2
+    _nyia_pc_dir_ok "$held" || { echo "Nyia Keeper: the skills copy $held is not a plain directory of yours" >&2; return 1; }
+    for name in "$@"; do
+        [[ -d "$shipped/$name" && ! -L "$shipped/$name" && -d "$held/$name" && ! -L "$held/$name" && ! -L "$held/$name/.nyia-builtin" ]] \
+            || { echo "Nyia Keeper: the skill $name is missing or a link in $held" >&2; return 1; }
+        a=$(_nyia_pc_tree_list "$shipped/$name") || { echo "Nyia Keeper: the shipped skill $name could not be read as plain files" >&2; return 1; }
+        b=$(_nyia_pc_tree_list "$held/$name") \
+            || { echo "Nyia Keeper: the skill $name in $held holds a link or a special file" >&2; return 1; }
+        b=$(grep -vxF 'f .nyia-builtin' <<<"$b" || true)
+        [[ "$a" == "$b" ]] || { echo "Nyia Keeper: the skill $name in $held has other files than the shipped copy" >&2; return 1; }
+        while read -r kind rel; do
+            [[ "$kind" == f ]] || continue
+            cmp -s -- "$shipped/$name/$rel" "$held/$name/$rel" \
+                || { echo "Nyia Keeper: the skill $name differs from the shipped copy in $rel" >&2; return 1; }
+        done <<< "$a"
+    done
+    return 0
+}
+
 # _nyia_pc_empty_body <rel> — what an "empty" protected file holds (S6): {} for JSON (an empty file is
 # invalid JSON: codex warned "failed to parse hooks config ... EOF" at every start), nothing otherwise.
 _nyia_pc_empty_body() {
@@ -310,7 +350,8 @@ _nyia_pc_placeholder() {
 # --- migration (R2c, OWNER-4) -------------------------------------------------------------------
 
 # _nyia_pc_can_ask — a terminal on both ends (a seam for the tests).
-_nyia_pc_can_ask() { [[ -t 0 && -t 2 ]]; }
+# Plan 386: one shared test (lib/cli-parser.sh nyia_terminal_can_ask): an unattended run never prompts, terminal or not.
+_nyia_pc_can_ask() { if declare -F nyia_terminal_can_ask >/dev/null 2>&1; then nyia_terminal_can_ask; else [[ -t 0 && -t 2 ]]; fi; }
 
 # _nyia_pc_tree_digest <dir> — sha256 over "path size sha" lines of every regular file (sorted).
 _nyia_pc_tree_digest() {
@@ -743,6 +784,7 @@ nyia_pc_version_check() {
         v="$(nyia_safe_read_file "$cache" 2>/dev/null | head -1)"
     else
         NYIA_LABEL_ARGS=(); declare -F nyia_container_label_args >/dev/null 2>&1 && nyia_container_label_args helper "$a"   # Plan 421
+        # shellcheck disable=SC2046  # word splitting wanted: these functions print docker options
         v="$(docker run --rm --network none $(nyia_local_only_pull_args 2>/dev/null) ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} --entrypoint "$a" "$img" --version 2>/dev/null | head -1 | tr -d '\r')"
         [[ -n "$v" ]] && printf '%s\n' "$v" | nyia_safe_write_file "$cache" 2>/dev/null
     fi
@@ -811,7 +853,7 @@ handle_protected_config_command() {
     [[ "${1:-}" == --profile && -n "${2:-}" ]] && profile="$2"
     case "$a" in
         claude|codex|opencode|opencodev2|vibe) ;;
-        *) echo "Usage: nyia protected-config <claude|codex|opencode|opencodev2|vibe> [--profile <name>]" >&2; return 2 ;;
+        *) echo "Unknown or missing assistant (see nyia protected-config --help)" >&2; return 2 ;;
     esac
     if [[ -z "$profile" ]]; then
         profile="${NYIA_AUTH_PROFILE_CLI:-}"

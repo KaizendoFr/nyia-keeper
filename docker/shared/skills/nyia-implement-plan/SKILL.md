@@ -22,7 +22,7 @@ Parse the arguments and load the plan:
 plan-ref:
   Number (e.g., "228")     -> find the plan's directory .nyiakeeper/plans/228-*/plan.md (per-plan layout), then legacy flat .nyiakeeper/plans/228-*.md, then the same two shapes under .nyiakeeper/shared/plans/ (exclude plan-review-*, pair-review-* and code-review-* files). Private wins if found in both.
   File path                -> use directly
-  Omitted                  -> check todo.md for the current Doing task, use its plan (path may point to shared/plans/)
+  Omitted                  -> the one plan with `Status: Active` (private or shared/plans/); none or several -> ask
 ```
 
 1. **Resolve** plan-ref to an actual plan file (`{N}-{slug}/plan.md`; its `reviews/` and `decisions.md` sit beside it). Read it completely.
@@ -43,7 +43,8 @@ Before touching any code, validate readiness. Scale effort to plan size:
 
 ### B1) Git State
 
-- Run `git status`. Require a clean worktree (no uncommitted changes).
+- Run `git status`. Require a clean worktree (no uncommitted changes; a plan's `reviews/.publish.lock` is a
+  reviewer's lock file and does not count).
 - If dirty: show the status and ask the user to commit, stash, or explicitly confirm
   they want to proceed with a dirty worktree.
 
@@ -88,6 +89,7 @@ Wait for user decision before proceeding.
   ```
 - If user accepts, create and switch to the branch.
 - If user declines, proceed on the current branch.
+- A separate worktree is wanted: `git worktree add -b <new branch> <folder>`. The files that Nyia hides are placeholders there.
 
 ### B5) Set Plan Status: Active
 
@@ -182,6 +184,36 @@ against the baseline from B3.
 - **Never two full suites at the same time** on one machine: they slow each other down several times
   over. Before a full run, check that no other one is running (yours, a subagent's, another session's)
   and wait for it; tell each subagent you launch whether it may run the full suite.
+
+**Source-pattern tests** (Plan 483 R6, every run): some tests pin the text of a source file and name it, so
+"the tests that exercise the code" misses them. Before the code review, run the affected files PLUS the tracked
+test files that contain the base name of a changed file. Use this block once per changed file (write it to a
+new private file with `mktemp`, then `source` it, at the repo root). It lists only tracked files (NUL-delimited);
+a file is read only when its real path equals the project root's real path joined with its listed name, so a
+link (the file or any parent directory) is skipped and nothing outside the project is read. The name is passed
+as a fixed string after `-e`, so a name that starts with a dash is never an option:
+```bash
+# nyia-source-tests: begin
+nyia_source_pattern_tests() {   # <base name of a changed file> [<test dir, default tests>] -> NUL-delimited paths
+    local -x LC_ALL=C
+    local name="${1-}" dir="${2:-tests}" root f
+    [ -n "$name" ] || { echo "nyia_source_pattern_tests: no name" >&2; return 2; }
+    root=$(realpath -- "$(git rev-parse --show-toplevel)") || return 1
+    (
+        cd "$root" || exit 1
+        git ls-files -z -- "$dir" | while IFS= read -r -d '' f; do
+            [ "$(realpath -- "$f" 2>/dev/null)" = "$root/$f" ] || continue
+            [ -f "$f" ] || continue
+            grep -lZF -e "$name" -- "$f"
+        done
+        exit 0
+    )
+}
+# nyia-source-tests: end
+```
+Limit: a test that pins a source line without naming its file is not found. The full suite (once, on the final
+commit) is the net for it. Under `/nyia-flow` the full suite runs before a code-review PASS is accepted
+(nyia-flow J.6).
 
 If a previously-passing test now fails:
 

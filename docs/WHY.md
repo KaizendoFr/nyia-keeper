@@ -12,8 +12,8 @@ machine and its reach *is* your machine.
 
 So the first thing Nyia does is put the assistant in a box. It works against your project inside a
 container and **cannot reach the rest of your machine** — not your home directory, not `~/.ssh`,
-not your root filesystem. If it makes a mess, the mess is inside the box, on a copy of your project
-you can review.
+not your root filesystem. Your project itself is mounted read-write:
+what the assistant changes there is changed for real, and git is your way back.
 
 **This is what "safe by default" means here: a bounded blast radius.** It is not a claim about the
 network (see below), and it is not VM-grade escape isolation — a container shares the host kernel,
@@ -39,10 +39,9 @@ The last reason is about me, not the AI. I wanted a tool that makes me work the 
 I should: in git, every time, on a branch — not editing straight on `main` because I was in a
 hurry.
 
-So Nyia requires a git repo and protects important branches from the start. You *and* the assistant
-work on a work branch; a mistake — yours or the agent's — is always recoverable and always
-reviewable before it lands. It's a forcing function against inattention, not just a way to undo the
-AI.
+So Nyia requires a git repo. Nyia asks for a work branch when you launch on a protected branch. It checks once, at launch.
+What you *and* the assistant commit there you can review and undo. It's a forcing function against
+inattention, not just a way to undo the AI.
 
 → [Branch Management](BRANCH_MANAGEMENT.md), plus the built-in `nyia-code-review` and `nyia-checkpoint` steps.
 

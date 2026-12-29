@@ -31,8 +31,8 @@
 #   - resolve the sentinel BY NAME from any peer-writable path: the prompt and schema are constants in
 #     THIS image-owned file, the launch is inline argv, and Claude runs `--restricted` so project
 #     `.claude/` settings and agents are ignored and `--strict-mcp-config` drops any `.mcp.json`;
-#   - accept a bypass: no flag, config key or env var turns the gate off (R8 cl.2). Env may only
-#     TIGHTEN the timeout, never loosen it.
+#   - accept a bypass: no flag, config key or env var turns the gate off (R8 cl.2). Env may set
+#     the time limit of a call, from 1 second to the ceiling; running out of time refuses.
 #
 # ⚠️ Load-guard rule: this guard must not be settable from the environment (313g R8 cl.2a) — see the
 # identical block at the top of lib/mesh.sh for the reasoning. mesh-worker.sh unsets it too.
@@ -55,7 +55,8 @@ readonly MESH_SENTINEL_MAX_BYTES=262144
 # Per-screen spend cap on the Claude path (there is no Codex equivalent — same stated gap as serve,
 # 313g R8 cl.1d). Claude Haiku 4.5 measured at $0.004-0.009 per screen on 2026-10-07.
 readonly MESH_SENTINEL_BUDGET_USD="0.25"
-# Wall-clock bound on one screening; env MESH_SENTINEL_TIMEOUT_SECONDS may only TIGHTEN it.
+# Wall-clock bound on one screening call; env MESH_SENTINEL_TIMEOUT_SECONDS sets it from 1 to the ceiling
+# (0 would mean "no limit" to timeout(1)). A call that runs out of time refuses. No launcher passes it.
 readonly MESH_SENTINEL_TIMEOUT_DEFAULT=180
 readonly MESH_SENTINEL_TIMEOUT_CEILING=600
 # The classifier models: the BUILT-IN small model of each arm, the model of the first call when the
@@ -385,23 +386,44 @@ _mesh_sentinel_extract_verdict() {
     esac
 }
 
+# Plan 504 R8: the codex home of a JUDGE (a plan screen, a review screen, a reviewer). Every codex container
+# of this computer shares ~/.codex read-write, and codex takes the model's base instructions from
+# models_cache.json there when it is fresh (measured, codex 0.179.0): any codex session could rewrite what a
+# judge is told. So a judge gets a private home on a tmpfs the launcher mounts at <mount>, with two links into
+# the shared folder and nothing else of it: the login, which codex refreshes THROUGH the link, and codex's
+# lock file. That file does NOT keep two refreshes apart: two judges with an expired login both refresh, as they
+# did with the shared home (measured, codex 0.179.0); both go on. Not under /tmp: codex then prints a warning before its header, which the
+# header reader refuses. Fail closed: no private home, no judge.
+# shellcheck disable=SC2034  # read by docker/shared/mesh-worker.sh and docker/shared/mesh-screen-watch.sh
+readonly MESH_JUDGE_CODEX_DIR=".nyia-judge-codex"
+mesh_judge_codex_home() {   # <shared codex folder> <tmpfs mount> -> exports CODEX_HOME
+    local shared="$1" mount="$2" home f
+    home="$mount/home"
+    if [[ "$shared" != /* || "$mount" != /* || ! -d "$mount" || -L "$mount" || -e "$home" || -L "$home" ]] \
+       || ! mkdir -m 0700 "$home" 2>/dev/null; then
+        printf 'mesh: no private codex home at %s - refusing to judge with the shared one\n' "$mount" >&2; return 1
+    fi
+    for f in auth.json auth.lock; do
+        ln -s "$shared/$f" "$home/$f" 2>/dev/null || { printf 'mesh: the private codex home cannot be linked to the login - refusing\n' >&2; return 1; }
+    done
+    export CODEX_HOME="$home"
+}
+
 # Map the CLI's exit status to a NAMED cause (R10 cl.4). timeout(1) exits 124 (TERM) / 137 (KILL).
 # The stderr excerpt is the LAST non-empty line, not the first: measured on the VM 2026-10-07, codex
 # 0.161.0 prints its version banner first and the real error ("401 Unauthorized: Missing bearer…")
 # last, so the first line told an operator nothing. Claude with a bad key is different again — it
-# retries the 401 with backoff for minutes and prints NOTHING to stderr, so it surfaces as a timeout
-# with an empty excerpt; docs/MESH.md names that shape.
-# The excerpt is the CLI's own text and is printed for the READER kind only, inside the reviewer's
-# container as before. A screen container (kinds plan, review) gets the exit number and nothing else:
-# codex prints model text on stderr, and no model-written word may leave a screen outside the marked
-# why line (R27).
-_mesh_sentinel_exit_cause() {   # <rc> <timeout-seconds> <stderr-file> [kind]
-    local rc="$1" secs="$2" errf="$3" kind="${4:-reader}" last=""
+# retries the 401 with backoff for minutes and prints NOTHING to stderr, so it surfaces as a timeout;
+# docs/MESH.md names that shape.
+# Plan 504 R10: the exit number and the closed cause word, for every kind of caller. The CLI's own text is
+# never repeated: codex prints model text on stderr, which may quote the plan (and R27: no model-written
+# word leaves a screen outside the marked why line). `login-failed` says what the last line used to.
+_mesh_sentinel_exit_cause() {   # <rc> <timeout-seconds> <closed cause word>
+    local rc="$1" secs="$2" word="$3"
     case "$rc" in
         124|137) printf 'timed out after %ss (CLI killed)' "$secs" ;;
         126|127) printf 'CLI not executable or not installed (exit %s)' "$rc" ;;
-        *)       [[ "$kind" != reader ]] || last=$(_mesh_display_field "$(grep -v '^[[:space:]]*$' "$errf" 2>/dev/null | tail -n1)" 160)
-                 printf 'CLI exited %s%s' "$rc" "${last:+: $last}" ;;
+        *)       printf 'CLI exited %s (%s)' "$rc" "$word" ;;
     esac
 }
 
@@ -622,13 +644,15 @@ _mesh_screen_call() {   # <snapshot> <assistant> <base> <kind> <timeout seconds>
     _fd="$_MESH_CAPTURE_FD"
     MESH_SCREEN_CALLS=$((MESH_SCREEN_CALLS + 1))
     rc=0
-    timeout -k 5 "$secs" "${MESH_SENTINEL_ARGV[@]}" < "/proc/self/fd/$_fd" > "$priv/out" 2> "$priv/err" || rc=$?
+    _mesh_login_watch "$assistant"
+    timeout -k 5 "$secs" "${MESH_SENTINEL_ARGV[@]}" < "/proc/self/fd/$_fd" > "$priv/out" 2> "$priv/err" {_MLW_FD}<&- || rc=$?
+    _mesh_login_watched
     exec {_fd}<&-
     MESH_SCREEN_EXIT="$rc"
     # Plan 444 R2: a non-zero exit wins over any output. Such a call is never read for a verdict.
     if (( rc != 0 )); then
         word=$(_mesh_screen_exit_word "$rc" "$assistant" "$priv")
-        _mesh_screen_fail "$word" "$(_mesh_sentinel_exit_cause "$rc" "$secs" "$priv/err" "$kind")"
+        _mesh_screen_fail "$word" "$(_mesh_sentinel_exit_cause "$rc" "$secs" "$word")"
         rm -rf "$priv"; return 1
     fi
     if ! _mesh_sentinel_extract_verdict "$assistant" "$priv" "$priv/verdict.parsed" \
@@ -695,6 +719,7 @@ mesh_screen_document() {
         || { _mesh_screen_fail cli-missing "sentinel CLI '$assistant' not installed in this container"; return 1; }
     secs=$(_mesh_clamp_int "${MESH_SENTINEL_TIMEOUT_SECONDS:-$MESH_SENTINEL_TIMEOUT_DEFAULT}" \
                            "$MESH_SENTINEL_TIMEOUT_DEFAULT" "$MESH_SENTINEL_TIMEOUT_CEILING")
+    (( secs >= 1 )) || secs=1
     _MESH_SENTINEL_LAST_TIMEOUT="$secs"     # observable, so the clamp is tested at THIS caller
     [[ -n "$base" ]] || base=$(realpath "$(dirname "$snap")/../.." 2>/dev/null) || base=""
     [[ -n "$base" ]] || { _mesh_screen_fail internal "cannot resolve the spool base from the snapshot path"; return 1; }

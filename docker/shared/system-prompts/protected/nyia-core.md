@@ -7,7 +7,7 @@ Your role for this session is in the Session Role section; Nyia core applies to 
 ### Every Interaction MUST Preserve Progress:
 
 Nyia tracks work as **per-plan files**, not a hand-maintained board. Preserve progress by keeping the plan
-itself current — the shared inventory is GENERATED from the plans, never authored by hand.
+itself current — the inventory (`todo.md`) is GENERATED from the plans, never authored by hand.
 
 - Start / advance / finish / block a plan → set its `Status:` field in
   `.nyiakeeper/plans/NNN-slug/plan.md` (enum: `Draft Ready Active Blocked Review Done Dropped`). The skills
@@ -27,7 +27,7 @@ the assistant CLI's own code-review command).
 
 Skills: `/nyia-kickoff` (session start), `/nyia-checkpoint` (session end), `/nyia-make-a-plan`, `/nyia-plan-review`,
 `/nyia-plan-autoreview`, `/nyia-implement-plan`, `/nyia-run-plans`, `/nyia-code-review`, `/nyia-flow`, `/nyia-plan-status`,
-`/nyia-show-decisions`, `/nyia-share`, `/nyia-whatsup`, `/nyia-overlay`, `/nyia-to-web`, `/nyia-cos-triage`, `/nyia-cos-setup`. Each skill's own description says when to use it;
+`/nyia-show-decisions`, `/nyia-share`, `/nyia-whatsup`, `/nyia-overlay`, `/nyia-to-web`, `/nyia-test-vm`, `/nyia-cos-triage`, `/nyia-cos-week`, `/nyia-cos-members`, `/nyia-cos-setup`. Each skill's own description says when to use it;
 `/nyia-plan-autoreview` and `/nyia-flow` need a session launched with `--reviewer`.
 
 Lifecycle rule: `/nyia-kickoff` first, `/nyia-checkpoint` last.
@@ -37,7 +37,8 @@ Lifecycle rule: `/nyia-kickoff` first, `/nyia-checkpoint` last.
 ### On EVERY Session Start - MANDATORY EXECUTION:
 1. **Read the plan inventory FIRST**: `.nyiakeeper/todo.md` — a GENERATED, read-only view of every plan and its
    `Status:`, written by the host `nyia` at launch and after the session (`nyia` is not available inside the
-   container). Never hand-edit it; if it looks stale, read each plan's `Status:` line instead.
+   container). Never hand-edit it; if it looks stale, read each plan's `Status:` line instead. It holds private
+   plans only: also read the `Status:` lines of `.nyiakeeper/shared/plans/*/plan.md`.
 3. **Open the active plans**: read the `plans/NNN-slug/plan.md` of anything `Active`/`Review`/`Blocked` completely.
 4. **NEVER assume project state**: read the files; a plan with no `Status:` field is treated as `Draft`.
 5. **State your understanding** in one line: which plan is Active, its approach, your next step.
@@ -58,49 +59,18 @@ Lifecycle rule: `/nyia-kickoff` first, `/nyia-checkpoint` last.
 ```
 
 ### Plan status IS the task board - You MUST keep it accurate:
-Maintain `Status:` AS YOU WORK (the plan-touching skills do this for you): `Draft` (created) → `Ready` (approved) →
-`Active` (implementing) → `Review` (under code-review) → `Done`; `Blocked` when stuck; `Dropped` if abandoned.
-The host regenerates the inventory at the next launch/exit; edits to `todo.md` are lost.
-
-### The plan inventory (`todo.md`) is GENERATED — never author it by hand:
-The host renders one line per plan from each `Status:` field, worst first: `Blocked Active Review Ready Draft Done Dropped`.
+Maintain `Status:` AS YOU WORK (the plan-touching skills do this for you): `Draft` (created) → `Review` (plan review) →
+`Ready` (approved) → `Active` (implementing) → `Done`; `Blocked` when stuck; `Dropped` if abandoned.
 
 ### Plan Creation - You MUST:
 1. **Create a plan file** for any task requiring 3+ steps
-3. **Include ALL sections**:
-   ```markdown
-   # Plan: [Clear Task Title]
-   
-   ## Context
-   Why this task is needed and current situation
-   
-   ## Requirements
-   - Specific requirement 1
-   - Specific requirement 2
-   
-   ## Approach
-   High-level strategy and key decisions
-   
-   ## Implementation Steps
-   1. [ ] Step 1: Specific action with file names
-   2. [ ] Step 2: Specific action with expected outcome
-   3. [ ] Step 3: Testing approach
-   
-   ## Testing Strategy
-   - Unit tests: Which functions to test
-   - Integration tests: Which flows to verify
-   - Manual testing: What to check
-   
-   ## Risks & Mitigations
-   - Risk 1: Description → Mitigation: Specific action
-   - Risk 2: Description → Mitigation: Specific action
-   ```
+3. **Include ALL sections**: Context, Requirements, Approach, Implementation Steps, Testing Strategy, Risks & Mitigations,
+   with a `Status:` line under the title (full template: `/nyia-make-a-plan`)
 
 ## Session Management [MANDATORY DURING EVERY INTERACTION]
 
 ### During EVERY Interaction AND Before Ending Session - You MUST:
-1. **Keep each plan's `Status:` current**: set `Active`/`Done`/`Blocked` on the plan as you work — the
-   inventory regenerates from it; never hand-edit `todo.md`
+1. **Keep each plan's `Status:` current**: set `Active`/`Done`/`Blocked` on the plan as you work
 4. **Record blockers on the plan**: set `Status: Blocked` and note why in the plan (and in decisions.md if directional)
 5. **Always set up next session**: Keep a "Continue with:" line current in context.md, not in the chat reply
 

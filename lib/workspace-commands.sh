@@ -118,7 +118,8 @@ _ws_cmd_status() {
     return 0
 }
 
-# handle_workspace_command <verb> [--path <dir>] — every refusal is on stderr, exit status 1, and
+# handle_workspace_command <verb> [--path <dir>] — every refusal is on stderr, exit status 1 (77: edit
+# without a terminal), and
 # comes before any read or write of the project.
 handle_workspace_command() {
     local verb="${1:-}" path="" have_path=false project global="${PROJECT_PATH:-}" a b
@@ -126,9 +127,8 @@ handle_workspace_command() {
         ""|help|--help|-h) workspace_help; return 0 ;;
         init|edit|status) shift ;;
         *)
-            printf 'Error: unknown workspace command: %s\n' "$verb" >&2
-            echo "Run: nyia workspace help" >&2
-            return 1
+            printf 'Unknown workspace command: %s (see nyia workspace --help)\n' "$verb" >&2
+            return 2
             ;;
     esac
     while (( $# > 0 )); do
@@ -175,7 +175,7 @@ handle_workspace_command() {
             echo "Created workspace configuration at: $project/$_NYIA_WS_CONF_REL"
             echo "Add your repositories with: nyia workspace edit"
             ;;
-        edit) nyia_workspace_edit "$project" || return 1 ;;
+        edit) nyia_workspace_edit "$project" || return $? ;;
         status) _ws_cmd_status "$project" || return 1 ;;
     esac
 }

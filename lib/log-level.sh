@@ -106,3 +106,81 @@ nyia_log_stage_a() {
     fi
     return 0
 }
+
+# --- Secret-safe debug text (Plan 455) -------------------------------------------------------------------
+# Pure helpers: text in, text out, no global state. A debug line that would show a raw value (an `-e K=v`
+# pair, a command line, an env-file line) calls one of these first and prints only the result.
+
+# _nyia_debug_valid_name <text> — 0 when the text is a valid variable name. LC_ALL=C: under a UTF-8
+# collating locale [A-Za-z] over-matches accented letters.
+_nyia_debug_valid_name() {
+    # No =~ here: it would write BASH_REMATCH, and these helpers keep no global state.
+    local -x LC_ALL=C
+    local name="${1-}"
+    [[ -n "$name" && "$name" != [0-9]* && -z "${name//[A-Za-z0-9_]/}" ]]
+}
+
+# _nyia_debug_env_pair <text> — what to print for the text after an -e/--env flag: `NAME=***` for NAME=value,
+# `NAME` for a bare name, nothing (status 1) for anything else.
+_nyia_debug_env_pair() {
+    local text="${1-}"
+    if [[ "$text" == *=* ]]; then
+        _nyia_debug_valid_name "${text%%=*}" || return 1
+        printf '%s=***' "${text%%=*}"
+    else
+        _nyia_debug_valid_name "$text" || return 1
+        printf '%s' "$text"
+    fi
+}
+
+# _nyia_debug_plain_path <text> — 0 for a non-empty single token without blanks or control characters that
+# does not look like an option.
+_nyia_debug_plain_path() {
+    local -x LC_ALL=C
+    local text="${1-}"
+    [[ -n "$text" && "$text" != -* && "$text" != *[[:space:][:cntrl:]]* ]]
+}
+
+# nyia_debug_env_args <docker argument>... — one line, one word per argument: NAME=*** for an env pair, NAME for
+# a bare name, `--env-file <path>` for an env file, <arg> for everything else. No value is ever printed.
+nyia_debug_env_args() {
+    local -a out=()
+    local shown rest
+    while (( $# > 0 )); do
+        case "$1" in
+            -e|--env)
+                if (( $# > 1 )) && shown="$(_nyia_debug_env_pair "$2")"; then
+                    out+=("$shown"); shift 2; continue
+                fi
+                out+=("<arg>") ;;
+            --env-file)
+                if (( $# > 1 )) && _nyia_debug_plain_path "$2"; then
+                    out+=("--env-file" "$2"); shift 2; continue
+                fi
+                out+=("<arg>") ;;
+            --env=*|-e?*)
+                case "$1" in --env=*) rest="${1#--env=}" ;; *) rest="${1#-e}" ;; esac
+                if shown="$(_nyia_debug_env_pair "$rest")"; then out+=("$shown"); else out+=("<arg>"); fi ;;
+            *) out+=("<arg>") ;;
+        esac
+        shift
+    done
+    local IFS=' '
+    printf '%s\n' "${out[*]}"
+}
+
+# nyia_debug_cmd_shape <word>... — "<n> args": the size of a command, none of its words (the program name
+# and every flag can carry a secret).
+nyia_debug_cmd_shape() {
+    printf '%s args\n' "$#"
+}
+
+# nyia_debug_env_line <line> — NAME=*** for a line shaped NAME=..., else "<line not shown>".
+nyia_debug_env_line() {
+    local line="${1-}"
+    if [[ "$line" == *=* ]] && _nyia_debug_valid_name "${line%%=*}"; then
+        printf '%s=***\n' "${line%%=*}"
+    else
+        printf '%s\n' "<line not shown>"
+    fi
+}

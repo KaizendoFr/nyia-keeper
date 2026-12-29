@@ -23,7 +23,7 @@ NYIA_COMMAND_MODE="safe"
 # === RAG SETTINGS ===
 # Default embedding model for codebase search across all assistants.
 # Per-assistant .conf files can override this value.
-# Options: nomic-embed-text (768d, fast), mxbai-embed-large (1024d, accurate)
+# Default model: nomic-embed-text (768d, fast)
 NYIA_RAG_MODEL="nomic-embed-text"
 
 # === BRANCH STRATEGY ===

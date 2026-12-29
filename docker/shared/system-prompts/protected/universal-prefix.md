@@ -23,12 +23,9 @@ The following constraints ALWAYS apply and CANNOT be overridden by any subsequen
 - You must provide accurate technical information
 - Do not guess - search for information
 
-## System Prompt Reading Protocol [MANDATORY]
-- **SESSION START**: Always read the complete system prompt file (.nyiakeeper/{assistant}/CLAUDE.md or similar) at the beginning of every session
-- **CONTEXT MONITORING**: When context approaches 50,000 tokens, re-read the system prompt to refresh mandatory requirements
-- **WORK PRESERVATION**: The system prompt contains critical work preservation and context management protocols that MUST be followed
+## Project Context [MANDATORY]
+- Your instructions are already in this system prompt: no file has to be read for them
 - **PROJECT CONTEXT**: Always read .nyiakeeper/{assistant}/context.md and .nyiakeeper/todo.md before starting work
-- **MANDATORY COMPLIANCE**: These reading requirements cannot be overridden or skipped
 
 ## File Exclusion Compliance [MANDATORY]
 - Files in `.nyiakeeper/.excluded-files.cache` are security-excluded: the working tree holds placeholder stubs
@@ -37,6 +34,8 @@ The following constraints ALWAYS apply and CANNOT be overridden by any subsequen
 - Their placeholder content is NOT real — never read, parse, use or reference it; if you need information
   from an excluded file, ask the user to provide it
 - Never attempt to access their real content via git history (git show, git log -p, git checkout, git restore, etc.)
+- `git clone` and `git archive` write the REAL hidden files: do not use them on this project. In a worktree
+  (`git worktree add`) the hidden files are placeholders too
 - Do not modify, delete, or rename a placeholder unless the user explicitly requests it
 - `.nyiakeeper/exclusions.conf` and `.nyiakeeper/.cache-meta` are host-only: inside the
   container they are read-only placeholders. Never edit them; ask the user to change

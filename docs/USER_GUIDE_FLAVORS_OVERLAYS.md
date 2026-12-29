@@ -68,8 +68,12 @@ Choose one of these locations:
 
 | Location | Scope |
 |----------|-------|
-| `~/.config/nyiakeeper/claude/overlay/Dockerfile` | All your projects |
-| `.nyiakeeper/claude/overlay/Dockerfile` | This project only |
+| `~/.config/nyiakeeper/claude/overlay/Dockerfile` (personal) | All your projects |
+| `.nyiakeeper/claude/overlay/Dockerfile` (project) | This project only |
+
+You can have both: `--build-custom-image` puts every overlay it finds into **one** image, the personal one
+first. Overlays are used only in that image: a launch without `--flavor custom` (or `--image`) runs the
+published image, with no overlay.
 
 **Create your Dockerfile:**
 
@@ -102,6 +106,10 @@ nyia-claude --build-custom-image
 nyia-claude --build-custom-image --no-cache
 ```
 
+**Where images come from.** Nyia's published images come from GHCR (`ghcr.io/kaizendofr`), today's default
+registry. A name with no registry, like `nyiakeeper/claude-custom`, is an image built on your computer: Nyia
+never downloads it. For an image on Docker Hub, give the full name: `--image docker.io/<owner>/<image>`.
+
 This creates a project-scoped image named `nyiakeeper/claude-custom-{project}` (e.g., `nyiakeeper/claude-custom-my-app`).
 If only a user overlay exists (no project overlay), the global name `nyiakeeper/claude-custom` is used instead.
 
@@ -109,19 +117,28 @@ If only a user overlay exists (no project overlay), the global name `nyiakeeper/
 `COPY` or `ADD` of a local file fails; Nyia then prints one hint line. Download what you need in a `RUN`
 step instead. `COPY --from=<image>` and `ADD` of a URL still work.
 
-**The project overlay needs your approval (Plan 388).** A session can write
-`.nyiakeeper/<assistant>/overlay/Dockerfile`. So the build shows it (the whole file the first time, then
-the changes since your last approval) and asks `[y/N]`. "y" records the approval on this host; an
-unchanged file then builds with no question. "n", or no terminal: nothing is built.
+**Both overlays need your approval.** An assistant can write both files: the project one, and the personal
+one, whose folder is mounted in every session. So the build shows an overlay (the whole file the first time,
+then the changes since your last approval) and asks `[y/N]`, once per file. "y" records the approval on this
+host; an unchanged file then builds with no question. "n", or no terminal: nothing is built. Read what you
+approve: its `RUN` steps run as root in the image, and a personal overlay reaches all your projects. The file
+must be a real file, not a link.
+
+**See your overlays.** `nyia-claude --status` shows both, under "Docker Overlays": whether the file exists, its
+path, and its approval (`approved`, `changed since your approval`, `not approved`, or `refused`). It only
+reads: it asks nothing and builds nothing.
 
 ### Step 3: Use Your Custom Image
 
 ```bash
-# The build output shows the exact image name to use
+nyia-claude --flavor custom          # the image you just built (this project's, or your personal one)
+nyia-claude --flavor php-custom      # when you built it with --flavor php
+
+# Or by its exact name, shown at the end of the build
 nyia-claude --image nyiakeeper/claude-custom-my-app
 ```
 
-**Note:** You must use `--image` to select your custom image. Without it, the default image is used.
+**Note:** without one of these, the default image is used, with no overlay.
 
 > **Migration:** Users who built legacy custom images (`nyiakeeper/claude-custom`) before project scoping can still reference them via the `--image` flag.
 

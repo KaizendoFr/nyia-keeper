@@ -88,6 +88,9 @@ export NYIA_COMMAND_MODE_CLI=""
 export NYIA_CODEX_SANDBOX_CLI=""
 NYIA_CODEX_SANDBOX_ENV="${NYIA_CODEX_SANDBOX_ENV-${NYIA_CODEX_SANDBOX-}}"
 
+# Plan 488: --default-models (nyia-opencodev2): leave OpenCode's hosted free models as shipped for this launch.
+export NYIA_OPENCODEV2_DEFAULT_MODELS_CLI=""
+
 # Mount exclusions flags (simplified)
 export DISABLE_EXCLUSIONS="false"
 
@@ -102,6 +105,56 @@ NYIA_FORCE_OLD_IMAGE_CLI=""
 # Plan 383 R10: --launch-id names this launch's audit file (session-end/<id>.status). Not exported: a
 # reviewer peer or a later launch must not reuse it. Validated here; reserved by nyia_launch_reserve.
 NYIA_LAUNCH_ID_CLI=""
+
+# Plan 386: --run-skill <skill> <plan> and --run-timeout <minutes>, the unattended launch. A CLI flag only: no
+# config key, no environment variable, not exported (a reviewer peer or a later launch never inherits it), and
+# deliberately absent from --help and the completions. The BUILT-IN skill list is code, one readonly array. The
+# user may replace it with run-skills.conf in the Nyia home (Plan 478, lib/contract-run.sh): the parser checks
+# the SHAPE of the name only, the host checks decide what is allowed. Every refusal of this feature exits 73
+# (docs/AUTOMATE_CONTRACT.md section 10).
+NYIA_RUN_SKILL_CLI=""
+NYIA_RUN_PLAN_CLI=""
+NYIA_RUN_TIMEOUT_CLI=""
+# WHY the attribute, not "is it set": an inherited NYIA_RUN_SKILLS (a plain string from the environment) must
+# never be the list. Anything that is not our readonly array is dropped first; a second load keeps the array.
+if [[ "$(declare -p NYIA_RUN_SKILLS 2>/dev/null)" != "declare -ar NYIA_RUN_SKILLS="* ]]; then
+    unset NYIA_RUN_SKILLS 2>/dev/null || true
+    readonly -a NYIA_RUN_SKILLS=(nyia-plan-autoreview nyia-flow nyia-implement-plan nyia-code-review nyia-make-a-plan)
+fi
+
+# nyia_run_skill_ok <skill> - exactly one of the built-in list, compared whole (no glob, no prefix).
+nyia_run_skill_ok() {
+    local s
+    for s in "${NYIA_RUN_SKILLS[@]}"; do [[ "${1-}" == "$s" ]] && return 0; done
+    return 1
+}
+
+# nyia_run_skill_shape_ok <skill> - ^[a-z][a-z0-9-]{0,63}$ in the C locale (the shape of a name in the list file
+# and of a skill directory; no slash, no dot, so a name never leaves the skills directory).
+nyia_run_skill_shape_ok() {
+    local -x LC_ALL=C
+    [[ "${1-}" =~ ^[a-z][a-z0-9-]{0,63}$ ]]
+}
+
+# nyia_run_plan_ok <plan> - ^[0-9]{1,6}[a-z]?$ in the C locale (under a UTF-8 collation [a-z] and [0-9]
+# also match other scripts' letters and digits).
+nyia_run_plan_ok() {
+    local -x LC_ALL=C
+    [[ "${1-}" =~ ^[0-9]{1,6}[a-z]?$ ]]
+}
+
+# nyia_run_timeout_ok <minutes> - an integer from 5 to 720, no sign, no leading zero.
+nyia_run_timeout_ok() {
+    local -x LC_ALL=C
+    [[ "${1-}" =~ ^[1-9][0-9]{0,2}$ ]] && (( $1 >= 5 && $1 <= 720 ))
+}
+
+# nyia_terminal_can_ask - the ONE test every launch-time gate asks before it prompts. In an unattended
+# run no gate may prompt, even when the caller has a terminal: the answer must come from an earlier
+# approval, never from whoever happens to sit there.
+nyia_terminal_can_ask() {
+    [[ -z "${NYIA_RUN_SKILL_CLI:-}" && -t 0 && -t 2 ]]
+}
 
 # Plan 436: --role <name>, the role of THIS session (wins over the project and global `role` config).
 # Not exported and reset on every parse: a reviewer peer or a later launch never inherits it. Only the
@@ -202,7 +255,7 @@ get_global_arg_desc() {
     case "$1" in
         "--help,-h") echo "Show help information" ;;
         "--verbose,-v") echo "Enable verbose output (log level debug)" ;;
-        "--version") echo "Show installed version and exit" ;;
+        "--version,-V") echo "Show installed version and exit" ;;
         "--path") echo "Work on different project directory" ;;
         *) echo "" ;;
     esac
@@ -210,7 +263,7 @@ get_global_arg_desc() {
 
 # Get all global arguments
 get_global_args() {
-    echo "--help,-h --verbose,-v --version --path"
+    echo "--help,-h --verbose,-v --version,-V --path"
 }
 
 # Get description for assistant arguments
@@ -223,30 +276,32 @@ get_assistant_arg_desc() {
         "--flavor") echo "Select assistant flavor/variant (e.g., node, python, rust). Default from config: nyia config project|global flavor=<name>; this flag wins. custom and <flavor>-custom pick a local image and are never pulled" ;;
         "--list-flavors") echo "List available flavors for this assistant" ;;
         "--no-cache") echo "Force Docker rebuild without cache (use with --build or --build-custom-image)" ;;
-        "--status") echo "Show assistant status, configs, and available overlays" ;;
+        "--status") echo "Show assistant status, configs, and overlays (path, approval)" ;;
         "--list-images") echo "List all available Docker images for this assistant" ;;
         "--base-branch") echo "Specify Git base branch to work from" ;;
         "--work-branch") echo "Reuse existing work branch for your work" ;;
         "--create") echo "Create work branch if it doesn't exist (use with --work-branch)" ;;
         "--launch-id") echo "Name this launch's end-of-session audit file (docs/AUTOMATE_CONTRACT.md)" ;;
-        "--build-custom-image") echo "Build custom Docker image with your overlays (power users)" ;;
+        "--build-custom-image") echo "Build one image with your personal and project overlays (asks when one is new or changed)" ;;
         "--setup") echo "Interactive model/provider setup (OpenCode)" ;;
         "--login") echo "Authenticate using the assistant container" ;;
         "--force") echo "Force operation (bypass authentication checks with --login)" ;;
         "--check-requirements") echo "Check system requirements (Git, Docker, permissions)" ;;
         "--skip-checks") echo "Skip automatic requirements checking" ;;
         "--shell") echo "Start interactive bash shell in container" ;;
-        "--mcp-auth") echo "Authenticate an OAuth MCP server (opencode, native Linux only)" ;;
+        "--mcp-auth") echo "Authenticate an OAuth MCP server (opencode and opencodev2, native Linux only)" ;;
         "--set-api-key") echo "Helper to set OpenAI API key for team plan users" ;;
         "--disable-exclusions") echo "Disable mount exclusions for this session" ;;
-        "--web") echo "Start T3 Code (web UI) beside the session; claude and opencodev2 only, loopback only (Plans 459, 463)" ;;
+        "--web") echo "Start T3 Code (web UI) beside the session; claude and opencodev2 only, loopback only" ;;
+        "--require-audit") echo "Refuse to launch unless the audit log is ready (exit 76; also when audit_log=off)" ;;
         "--hide") echo "Keep Nyia's ignore rules out of the tracked .gitignore for this launch (hide_footprint=local)" ;;
         "--force-old-image") echo "Start an image older than this Nyia needs, for this launch only (UNSAFE: names the missing guards)" ;;
-        "--prompt,-p") echo "Explicit user prompt (deprecated flag, use interactive mode)" ;;
+        "--prompt,-p") echo "Start the session with this first prompt" ;;
         "--agent") echo "Select agent persona for this session (e.g., reviewer, planner)" ;;
         "--list-agents") echo "List available agent personas for this assistant" ;;
         "--list-skills") echo "List available skills for this assistant" ;;
         "--command-mode") echo "Set command approval mode for this session (safe or full)" ;;
+        "--default-models") echo "Keep OpenCode's own hosted free models for this launch (prompts may go to opencode.ai; nyia-opencodev2 only)" ;;
         "--codex-sandbox") echo "Codex's own sandbox in safe mode: auto (default), bwrap or apparmor" ;;
         "--rag") echo "Enable RAG codebase search (requires Ollama + NYIA_RAG_MODEL in config)" ;;
         "--rag-verbose") echo "Enable verbose debug logging for RAG indexing" ;;
@@ -256,26 +311,27 @@ get_assistant_arg_desc() {
 
 # Get all assistant arguments (for iteration)
 get_assistant_args() {
-    echo "--image --profile --role --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --launch-id --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --web --force-old-image --agent --list-agents --list-skills --rag --rag-verbose"
+    echo "--image --profile --role --flavor --list-flavors --no-cache --status --list-images --base-branch --work-branch,-w --create --launch-id --build-custom-image --egress --setup --login --check-requirements --skip-checks --shell --mcp-auth --set-api-key --disable-exclusions --hide --default-models --web --force-old-image --require-audit --agent --list-agents --list-skills --rag --rag-verbose"
 }
 
 # Get description for dispatcher arguments
 get_dispatcher_arg_desc() {
     case "$1" in
-        "config") echo "Configuration management (list, dump, view, get)" ;;
-        "list") echo "List available assistants (add --compact for one-line output)" ;;
+        "config") echo "Show and set settings (view, get, project|global key=value)" ;;
+        "list") echo "List the assistants (--compact: one line each)" ;;
         "status") echo "Show global Nyia Keeper status" ;;
-        "ps") echo "List Nyia's running containers (role, health, uptime)" ;;
-        "web") echo "List the running web UIs (--web sessions) and their address" ;;
-        "restart") echo "Restart a plan sentinel container (other roles are refused)" ;;
+        "ps") echo "List the running Nyia containers" ;;
+        "web") echo "List the running web UIs and their address" ;;
+        "restart") echo "Restart a plan sentinel container" ;;
         "exclusions") echo "Manage mount exclusions for security" ;;
         "workspace") echo "This project's multi-repository workspace (init, edit, status)" ;;
-        "addon") echo "Host add-ons: list, show and run team and own scripts on this machine" ;;
-        "protected-config") echo "Which config files of an assistant are read-only in sessions, and where to edit them" ;;
-        "mesh") echo "Internal review plumbing used by auto-review (not listed in help, Plan 460)" ;;
-        "profile") echo "Manage profiles: list, create (auth-only account, or --persona for its own content)" ;;
-        "plans") echo "Manage the plan store: migrate flat plans to per-plan directories, show layout" ;;
-        "todo") echo "Print the generated plan inventory (--write to refresh .nyiakeeper/todo.md)" ;;
+        "addon") echo "Host add-ons: list, show and run scripts on this machine" ;;
+        "audit") echo "The audit log: show, verify, status, stop (one sealed log of what the host observed)" ;;
+        "protected-config") echo "Config files of an assistant that are read-only in sessions" ;;
+        "mesh") echo "Internal review plumbing used by auto-review (not listed in help)" ;;
+        "profile") echo "Profiles: list, create (a separate account, or a persona)" ;;
+        "plans") echo "The plan store: migrate, status, decisions" ;;
+        "todo") echo "Print the plan inventory (--write saves it to .nyiakeeper/todo.md)" ;;
         "git-history") echo "Review/reconcile the assistant's commits under a history cutoff" ;;
         "update") echo "Update management (status, list, check, install)" ;;
         "rollback") echo "Rollback to previous version" ;;
@@ -287,7 +343,7 @@ get_dispatcher_arg_desc() {
 
 # Get all dispatcher arguments (for iteration)
 get_dispatcher_args() {
-    echo "config list status ps web restart exclusions workspace addon protected-config profile plans todo git-history update rollback completions logo"
+    echo "config list status ps web restart exclusions workspace addon audit protected-config profile plans todo git-history update rollback completions logo"
 }
 
 # === HELP SYSTEM ===
@@ -299,6 +355,17 @@ Nyia Keeper Multi-Assistant Infrastructure =^•ᆺ•^= ~nya!
 
 Usage:
   $script_name <command>                    # System management commands
+  $script_name help <command>               # Help for one command (also: <command> --help)
+
+Common tasks:
+  nyia-claude                          # Start an assistant in this project (also nyia-codex ...)
+  nyia-claude --login                  # Log in (once per assistant)
+  $script_name config project key=value      # Set a value for this project
+  $script_name exclusions lockdown     # Hide secrets from the assistants
+  $script_name update                  # Update Nyia Keeper
+  $script_name list                    # See which assistants are ready
+
+Assistants: nyia-claude, nyia-codex, nyia-opencode, nyia-opencodev2, nyia-vibe
 
 System Commands:
 EOF
@@ -310,12 +377,6 @@ EOF
     
     cat << EOF
 
-Assistant Access (use direct commands):
-  nyia-claude                                    # Start Claude session
-  nyia-codex                                     # Start Codex session
-  nyia-opencode                                 # Start OpenCode session
-  nyia-vibe                                      # Start Vibe session
-
 Global Options:
 EOF
     
@@ -326,52 +387,34 @@ EOF
     
     cat << EOF
 
-Examples:
-  $script_name list                             # List available assistants
-  $script_name list --compact                   # One-line assistant list
-  $script_name status                           # Show system status
-  $script_name clean                            # Clean old images
-  
-  nyia-claude                                    # Start Claude session
-  nyia-codex --build --dev                     # Build Codex dev image
-
 For assistant-specific help: nyia-<assistant> --help
 EOF
 }
 
-# Helper function for prompt customization help section
+# Helper function for prompt customization help section: a pointer, the details live in the docs.
 show_prompt_customization_help() {
     local assistant_name="$1"
 
     cat << EOF
 
 Prompt Customization:
-  Customize assistant behavior and communication style
-
-  Setup:
-    # Directory auto-created on first run
-    # Examples: ~/.config/nyiakeeper/prompts/*.example
-
-  Quick activation:
-    # Global customizations (all assistants)
-    cp ~/.config/nyiakeeper/prompts/base-overrides.md.example \\
-       ~/.config/nyiakeeper/prompts/base-overrides.md
-
-    # ${assistant_name}-specific customizations
-    cp ~/.config/nyiakeeper/prompts/${assistant_name}-overrides.md.example \\
-       ~/.config/nyiakeeper/prompts/${assistant_name}-overrides.md
-
-    # Edit and test
-    nano ~/.config/nyiakeeper/prompts/${assistant_name}-overrides.md
-    nyia-${assistant_name} --verbose
-
-  Customization levels:
-    Global: ~/.config/nyiakeeper/prompts/base-overrides.md
-    ${assistant_name}: ~/.config/nyiakeeper/prompts/${assistant_name}-overrides.md
-    Project: .nyiakeeper/prompts/{project,${assistant_name}}-overrides.md
-
-  Documentation: ~/.config/nyiakeeper/prompts/README.md
+  Add your own instructions for every assistant, or for ${assistant_name} only, in
+  ~/.config/nyiakeeper/prompts/ (examples and a README are created there on first run).
+  Read ~/.config/nyiakeeper/prompts/README.md first.
 EOF
+}
+
+# True when an option exists for this assistant: some options belong to one or two assistants only.
+_help_flag_applies() {
+    local flag="$1" assistant="$2"
+    case "$flag" in
+        --setup) [[ "$assistant" == opencode ]] ;;
+        --mcp-auth) [[ "$assistant" == opencode* ]] ;;
+        --set-api-key|--codex-sandbox) [[ "$assistant" == codex ]] ;;
+        --default-models) [[ "$assistant" == opencodev2 ]] ;;
+        --web) [[ "$assistant" == claude || "$assistant" == opencodev2 ]] ;;
+        *) return 0 ;;
+    esac
 }
 
 show_assistant_help() {
@@ -379,15 +422,9 @@ show_assistant_help() {
     local thematic_alias="${2:-assistant}"
     
     # Source shared functions for development mode detection
-    local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local script_dir; script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || true
     if [[ -f "$script_dir/../bin/common/shared.sh" ]]; then
         source "$script_dir/../bin/common/shared.sh"
-    fi
-    
-    # Get available overlay templates
-    local overlay_templates=""
-    if [[ -d "docker/overlay-templates" ]]; then
-        overlay_templates=$(ls -1 docker/overlay-templates/ 2>/dev/null | grep -v "README.md" | head -6)
     fi
     
     cat << EOF
@@ -400,55 +437,48 @@ Usage:
 Quick Start:
   nyia-${assistant_name} --status             # Show configuration & overlays
   nyia-${assistant_name}                      # Start interactive session
-  nyia-${assistant_name} --build-custom-image  # Build with your overlays
+  nyia-${assistant_name} --build-custom-image  # Build with your overlays (then: --flavor custom)
 EOF
 
     if ! declare -f is_development_mode >/dev/null 2>&1; then
     cat << EOF
 
-Power User Overlays:
-  Create overlay at: ~/.config/nyiakeeper/${assistant_name}/overlay/Dockerfile
-  Then run: nyia-${assistant_name} --build-custom-image
+Power User Overlays (your own tools in the image):
+  1. Write a Dockerfile at one of the two locations below, or at both
+  2. nyia-${assistant_name} --build-custom-image   # builds one image with every overlay it finds
+  3. nyia-${assistant_name} --flavor custom        # starts it; a launch without this uses no overlay
 
   Example overlay content:
+    ARG BASE_IMAGE
+    FROM \${BASE_IMAGE}
+    USER root
+    RUN apt-get update && apt-get install -y your-tools
+    USER node
 EOF
     fi
-    
-    # Show available overlay templates with descriptions
-    if [[ -n "$overlay_templates" ]]; then
-        echo "$overlay_templates" | while read -r template; do
-            case "$template" in
-                "python-latest") echo "    python-latest/    # Python with pytest, black, ruff, mypy" ;;
-                "php-82") echo "    php-82/          # PHP 8.2 with PHPUnit, PHPStan" ;;
-                "php-81") echo "    php-81/          # PHP 8.1 environment" ;;
-                "php-74") echo "    php-74/          # PHP 7.4 for legacy projects" ;;
-                "php-73") echo "    php-73/          # PHP 7.3 for legacy projects" ;;
-                "data-science") echo "    data-science/    # Jupyter, pandas, sklearn" ;;
-                "web-dev") echo "    web-dev/         # FastAPI, Django, Flask" ;;
-                *) echo "    $template/" ;;
-            esac
-        done
-    else
-        echo "    (No templates found in docker/overlay-templates/)"
-    fi
-    
     cat << EOF
 
-  Setup overlay from template:
-    cp docker/overlay-templates/python-latest/Dockerfile ~/.config/nyiakeeper/${assistant_name}/overlay/
-    nyia-${assistant_name} --build
-  
   Overlay locations (applied in order):
-    1. User config: ~/.config/nyiakeeper/${assistant_name}/overlay/Dockerfile
-    2. Project: ./.nyiakeeper/${assistant_name}/overlay/Dockerfile
+    1. Personal, for all your projects: ~/.config/nyiakeeper/${assistant_name}/overlay/Dockerfile
+    2. Project, for this one only: ./.nyiakeeper/${assistant_name}/overlay/Dockerfile
+  A session can write both files: Nyia shows a new or changed one and asks before it builds.
+  See them: nyia-${assistant_name} --status shows which overlays exist, where, and if you approved them.
 
 Operations:
   --shell                  # Interactive bash in container
   --login                  # Authenticate assistant
   --force                  # With --login: bypass the authentication check
   --prompt, -p <text>      # Start the session with this first prompt
-  --mcp-auth [name]        # OAuth an MCP server (opencode, native Linux only)
-  --status                 # Show current config & overlays
+  --status                 # Show current config, and your overlays: path and approval
+  --list-images            # List the Docker images available for this assistant
+EOF
+    if _help_flag_applies --mcp-auth "$assistant_name"; then
+        echo "  --mcp-auth [name]        # OAuth an MCP server (native Linux only)"
+    fi
+    cat << EOF
+  Short forms: -i --image, -f --flavor, -s --status, -L --login, -a --agent, -li --list-images,
+  -lf --list-flavors, -la --list-agents, -ls --list-skills.
+
 Branch Strategy (default: work on current branch):
   -w, --work-branch <name> # Switch to specific work branch
   --create                 # Create work branch if it doesn't exist
@@ -465,14 +495,20 @@ Skills:
   --list-skills            # List available skills (project, shared, team, global)
 
 Session Role:
-  --role <name>            # Role of this session: dev (default), devops, sysadmin, dba, general, chief-of-staff,
-                           #   or your own role file (docs/ROLES.md). --status shows the role in use.
+  --role <name>            # Role: dev (default), devops, sysadmin, dba, general, chief-of-staff,
+                           #   or your own role file (docs/ROLES.md). --status shows the role.
                            #   For every launch of a project: nyia config project role=<name>
 
 Command Approval Mode:
   --command-mode <mode>    # Set mode: safe (default) or full
+EOF
+    if _help_flag_applies --codex-sandbox "$assistant_name"; then
+        cat << EOF
   --codex-sandbox <s>      # Codex's sandbox in safe mode: auto (default), bwrap, apparmor
                            # apparmor needs Nyia's AppArmor profile, loaded once with sudo
+EOF
+    fi
+    cat << EOF
 
 Workspace Mode (Multi-Repository):
   Set up with: nyia workspace init | edit | status   (see: nyia workspace help)
@@ -486,8 +522,8 @@ Flavors:
   --flavor custom          # Select your locally built default-base custom image
   --flavor <base>-custom   # Select a local custom image (e.g. php-custom, php-react-custom)
   --list-flavors           # List available flavors for this assistant
-  Default from config: nyia config project|global flavor=<name> (also .nyiakeeper/shared/config/nyia.conf).
-  Order: --flavor > project > project shared > global. A custom selector is never pulled from a registry.
+  Default from config: nyia config project|global flavor=<name>.
+  Order: --flavor > project > project shared > global. A custom flavor is never pulled.
 
 Power User:
   --build-custom-image     # Build custom image with overlays
@@ -502,13 +538,13 @@ EOF
     cat << EOF
 
 Auto-review:
-  --reviewer <cli>         # Attach a second assistant that reviews your plans and code: codex | claude
+  --reviewer <cli>         # Attach a second assistant to review plans and code: codex | claude
                            #   (nyia-codex works too; repeatable). See docs/AUTOREVIEW.md
   --reviewer-image <ref>   # Image for the PRECEDING --reviewer (same meaning as --image)
-  --reviewer-flavor <name> # Flavor for the PRECEDING --reviewer (same meaning as --flavor, custom flavors included)
-                           #   Default: the reviewer's own default image; if you pass --image for the
-                           #   session, the reviewer follows it (nyiakeeper/claude:X -> nyiakeeper/codex:X)
-  --reviewer-strict        # Abort unless every --reviewer comes up (default: strict only when there is one)
+  --reviewer-flavor <name> # Flavor for the PRECEDING --reviewer (same meaning as --flavor)
+                           #   Default: the reviewer's own default image; with --image for the
+                           #   session, the reviewer follows it (nyiakeeper/claude:X -> codex:X)
+  --reviewer-strict        # Abort unless every --reviewer comes up (default: only with one)
 EOF
 
     # Add prompt customization help
@@ -519,16 +555,32 @@ EOF
 Configuration:
   --disable-exclusions     # Disable mount exclusions
   --hide                   # Hide Nyia's footprint: ignore rules in .git/info/exclude (this launch)
-  --web                    # Start T3 Code (web UI) beside the session; nyia-claude or nyia-opencodev2, --command-mode full, loopback only
+EOF
+    if _help_flag_applies --web "$assistant_name"; then
+        echo "  --web                    # Start T3 Code (web UI) beside the session (needs --command-mode full)"
+    fi
+    if _help_flag_applies --default-models "$assistant_name"; then
+        echo "  --default-models         # Keep OpenCode's own hosted free models for this launch (prompts may go to opencode.ai)"
+    fi
+    cat << EOF
   --force-old-image        # UNSAFE, this launch only: start an image older than this Nyia needs
-                           #   (session-config label too low). It prints the guards the image lacks,
-                           #   e.g. below 3 placeholder commits are NOT blocked. Never set by config.
+                           #   (session-config label too low). It prints the guards the image
+                           #   lacks. Never set by config.
+  --require-audit          # Refuse to launch unless the audit log is ready (exit 76; see nyia audit)
+                           # Without a terminal, a launch that needs your approval ends with exit 77
+                           # and prints the command to type once in a terminal
   --image <tag>           # Use specific image
   --profile <name>        # Named profile: separate account (auth-only keeps your content)
   --check-requirements    # Check system requirements
   --skip-checks           # Skip the automatic requirements check at launch
-  --setup                 # Interactive setup (OpenCode)
-  --set-api-key           # Helper to set API key
+EOF
+    if _help_flag_applies --setup "$assistant_name"; then
+        echo "  --setup                  # Interactive model and provider setup"
+    fi
+    if _help_flag_applies --set-api-key "$assistant_name"; then
+        echo "  --set-api-key            # Helper to set the OpenAI API key (team plan)"
+    fi
+    cat << EOF
 
 RAG (Codebase Search):
   --rag                    # Enable RAG codebase search (requires Ollama + NYIA_RAG_MODEL config)
@@ -545,10 +597,9 @@ Global Options:
   --path <dir>           # Work on different project
 
 Log level (nyia config project log_level=<critical|warning|debug>; default critical):
-  -v and NYIA_DEBUG=true switch on debug output at once, including the diagnostics before the project trust
-  gate. A log_level in the project or global config applies after the trust gate; env NYIA_LOG_LEVEL beats it.
-  Errors and security notices print at every level. Example: a fallback warning appears at warning and debug,
-  an image-selection progress line only at debug, and a legacy message not yet moved to a level at all levels.
+  -v and NYIA_DEBUG=true switch on debug output at once, including the diagnostics before the
+  project trust gate. A log_level in the project or global config applies after the trust gate;
+  env NYIA_LOG_LEVEL beats it. Errors and security notices print at every level.
 
 Examples:
   # Basic usage:
@@ -559,7 +610,7 @@ EOF
     if ! declare -f is_development_mode >/dev/null 2>&1; then
     echo ""
     echo "  # End-user examples:"
-    local registry=$(get_docker_registry)
+    local registry; registry="$(get_docker_registry)" || true
     cat << EOF
   cat > ~/.config/nyiakeeper/${assistant_name}/overlay/Dockerfile << 'OVERLAY'
 FROM ${registry}/nyiakeeper-${assistant_name}:latest
@@ -604,7 +655,7 @@ parse_dispatcher_args() {
             exclusion)  COMMAND="exclusions";  shift; REMAINING_ARGS=("$@"); return 0 ;;   # singular aliases → canonical (334)
             plan)       COMMAND="plans";       shift; REMAINING_ARGS=("$@"); return 0 ;;
             completion) COMMAND="completions"; shift; REMAINING_ARGS=("$@"); return 0 ;;
-            config|list|status|ps|web|restart|clean|exclusions|workspace|addon|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
+            config|list|status|ps|web|restart|clean|exclusions|workspace|addon|audit|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
                 COMMAND="$1"
                 shift
                 REMAINING_ARGS=("$@")
@@ -692,6 +743,7 @@ parse_assistant_args() {
                     echo "Usage: --role <name>   (dev, devops, sysadmin, dba, general, chief-of-staff, or your own role file)" >&2
                     exit 1
                 fi
+                # shellcheck disable=SC2034  # read by bin/common-functions.sh
                 NYIA_ROLE_CLI="$2"
                 shift 2
                 ;;
@@ -818,6 +870,26 @@ parse_assistant_args() {
                 MESH_REVIEWER_STRICT="true"
                 shift
                 ;;
+            --run-skill)
+                # Plan 386/478: both values checked here for their shape (the skill's name, the plan number or
+                # inbox id); the host checks then authorize the name against the built-in list or the user's
+                # list. The prompt is built later from these two values only (never from other command-line text).
+                if [[ $# -lt 3 ]] || ! nyia_run_skill_shape_ok "$2" || ! nyia_run_plan_ok "$3"; then
+                    echo "Error: --run-skill needs a skill name (^[a-z][a-z0-9-]{0,63}$) and a plan number (^[0-9]{1,6}[a-z]?$)" >&2
+                    exit 73
+                fi
+                NYIA_RUN_SKILL_CLI="$2"
+                NYIA_RUN_PLAN_CLI="$3"
+                shift 3
+                ;;
+            --run-timeout)
+                if ! nyia_run_timeout_ok "${2-}"; then
+                    echo "Error: --run-timeout needs a whole number of minutes from 5 to 720" >&2
+                    exit 73
+                fi
+                NYIA_RUN_TIMEOUT_CLI="$2"
+                shift 2
+                ;;
             --shell)
                 SHELL_MODE="true"
                 shift
@@ -826,6 +898,7 @@ parse_assistant_args() {
                 MCP_AUTH_MODE="true"
                 # An optional server name; anything starting with - is the next flag, not a name.
                 if [[ -n "${2:-}" && "${2:0:1}" != "-" ]]; then
+                    # shellcheck disable=SC2034  # read by bin/common-functions.sh
                     MCP_AUTH_NAME="$2"
                     shift
                 fi
@@ -848,8 +921,16 @@ parse_assistant_args() {
                 export NYIA_HIDE_FOOTPRINT_CLI="local"
                 shift
                 ;;
+            --default-models)
+                export NYIA_OPENCODEV2_DEFAULT_MODELS_CLI=1
+                shift
+                ;;
             --web)
                 export WEB_MODE="true"
+                shift
+                ;;
+            --require-audit)
+                NYIA_REQUIRE_AUDIT=1   # Plan 461: refuse to launch unless the audit log is ready
                 shift
                 ;;
             --force-old-image)
@@ -974,7 +1055,7 @@ parse_assistant_args() {
                 # Strict validation: reject unknown options
                 if [[ "$1" == -* ]]; then
                     # Source shared functions for development mode detection
-                    local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+                    local script_dir; script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || true
                     if [[ -f "$script_dir/../bin/common/shared.sh" ]]; then
                         source "$script_dir/../bin/common/shared.sh"
                     fi
@@ -1068,6 +1149,12 @@ parse_args() {
     # Reset all variables to defaults
     export SHOW_HELP="false"
     export SHOW_STATUS="false"
+    # Outside the dev block on purpose: the shipped edition reads these too, and a variable of the same name in the
+    # user's environment (DEV_MODE is a common one) must have no effect (Plan 509 R10).
+    export BUILD_IMAGE="false"
+    export DEV_MODE="false"
+    export BASE_IMAGE_OVERRIDE=""
+    unset MCP_AUTH_MODE FORCE_LOGIN
     export NO_CACHE="false"
     export VERBOSE="false"
     export LOGIN_ONLY="false"
@@ -1078,10 +1165,13 @@ parse_args() {
     # Plan 313f: reset per PARSE, not only per file load. The file-level initialisation alone left
     # these set across two parses in one process — my own SF-3 fix claimed "re-initialised on every
     # parse" and was not; the test that says so now exists (test_mesh_flags.bats).
-    MESH_REVIEWERS=""; MESH_REVIEWER_STRICT="false"
+    MESH_REVIEWERS=""
+    # shellcheck disable=SC2034  # read by bin/common-functions.sh
+    MESH_REVIEWER_STRICT="false"
     MESH_REVIEWER_IMAGES=""; MESH_REVIEWER_FLAVORS=""; MESH_LAST_REVIEWER=""
     export SHELL_MODE="false"
     export WEB_MODE="false"
+    export NYIA_OPENCODEV2_DEFAULT_MODELS_CLI=""
     export SET_API_KEY="false"
     export SETUP_MODE="false"
     export LIST_FLAVORS="false"
@@ -1091,7 +1181,13 @@ parse_args() {
     export DISABLE_EXCLUSIONS="false"
     export NYIA_HIDE_FOOTPRINT_CLI=""
     NYIA_FORCE_OLD_IMAGE_CLI=""
+    # shellcheck disable=SC2034  # read by bin/common-functions.sh
+    NYIA_REQUIRE_AUDIT=""   # Plan 461
+    # shellcheck disable=SC2034  # read by lib/host-git.sh
     NYIA_LAUNCH_ID_CLI=""
+    NYIA_RUN_SKILL_CLI=""; NYIA_RUN_TIMEOUT_CLI=""   # Plan 386
+    # shellcheck disable=SC2034  # read by lib/contract-run.sh
+    NYIA_RUN_PLAN_CLI=""
     export PROJECT_PATH=""
     _NYIA_PATH_ARG=""
     export FLAVOR=""
@@ -1121,7 +1217,45 @@ parse_args() {
 }
 
 # === VALIDATION ===
+# Plan 386 R1: --run-skill is a launch of its own. It needs --reviewer and shares the command line with no
+# other mode: every flag that replaces the session, prints something, builds, logs in or lowers a guard
+# is refused (exit 73), and --run-timeout means nothing without it.
+_validate_run_skill_args() {
+    local _rs_conflict=""
+    if [[ -z "${NYIA_RUN_SKILL_CLI:-}" ]]; then
+        if [[ -n "${NYIA_RUN_TIMEOUT_CLI:-}" ]]; then
+            echo "Error: --run-timeout only applies to --run-skill" >&2
+            exit 73
+        fi
+        return 0
+    fi
+    if [[ -z "${MESH_REVIEWERS:-}" ]]; then
+        echo "Error: --run-skill needs an attached reviewer (--reviewer <cli>)" >&2
+        exit 73
+    fi
+    [[ -n "$USER_PROMPT" ]] && _rs_conflict="--prompt"
+    [[ "$SHELL_MODE" == "true" ]] && _rs_conflict="--shell"
+    [[ "${MCP_AUTH_MODE:-false}" == "true" ]] && _rs_conflict="--mcp-auth"
+    [[ "$DISABLE_EXCLUSIONS" == "true" ]] && _rs_conflict="--disable-exclusions"
+    [[ "$MESH_WORKER" == "true" ]] && _rs_conflict="--mesh-worker"
+    [[ "${WEB_MODE:-false}" == "true" ]] && _rs_conflict="--web"
+    [[ "$LOGIN_ONLY" == "true" ]] && _rs_conflict="--login"
+    [[ "$SET_API_KEY" == "true" ]] && _rs_conflict="--set-api-key"
+    [[ "$SETUP_MODE" == "true" ]] && _rs_conflict="--setup"
+    [[ "${BUILD_IMAGE:-false}" == "true" || "${BUILD_CUSTOM_IMAGE:-false}" == "true" ]] && _rs_conflict="--build"
+    [[ "${DRY_RUN:-false}" == "true" ]] && _rs_conflict="--dry-run"
+    [[ "${NYIA_FORCE_OLD_IMAGE_CLI:-}" == "true" ]] && _rs_conflict="--force-old-image"
+    [[ "$SHOW_HELP" == "true" || "$SHOW_STATUS" == "true" || "$SHOW_VERSION" == "true" || "$LIST_IMAGES" == "true" \
+       || "$LIST_FLAVORS" == "true" || "$LIST_AGENTS" == "true" || "$LIST_SKILLS" == "true" \
+       || "${CHECK_REQUIREMENTS:-false}" == "true" ]] && _rs_conflict="an information flag"
+    if [[ -n "$_rs_conflict" ]]; then
+        echo "Error: --run-skill cannot be combined with $_rs_conflict" >&2
+        exit 73
+    fi
+}
+
 validate_args() {
+    _validate_run_skill_args
     # Validate and normalize paths if provided
     if [[ -n "$PROJECT_PATH" ]]; then
         # Plan 412: the same validator as the parser, again on the value it produced (idempotent) or
@@ -1170,6 +1304,7 @@ validate_args() {
         [[ "${MCP_AUTH_MODE:-false}" == "true" ]] && _web_conflict="--mcp-auth"
         [[ "$SET_API_KEY" == "true" ]] && _web_conflict="--set-api-key"
         [[ "$SETUP_MODE" == "true" ]] && _web_conflict="--setup"
+        [[ "${NYIA_OPENCODEV2_DEFAULT_MODELS_CLI:-}" == 1 ]] && _web_conflict="--default-models"
         # Flags that shape the claude TERMINAL session only: T3 starts its own claude from the policy, which
         # carries neither the persona nor the RAG server, so the UI would silently lack them. Refused, never
         # ignored. (--base-branch without --work-branch ran in the container's start-up, which --web now runs
@@ -1231,7 +1366,7 @@ validate_args() {
     # Validate flavor parameter
     if [[ -n "$FLAVOR" ]]; then
         # Source the validation function if not already available
-        local script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+        local script_dir; script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
         if [[ -f "$script_dir/../bin/common/shared.sh" ]] && ! declare -f validate_flavor_name >/dev/null; then
             source "$script_dir/../bin/common/shared.sh"
         fi
@@ -1340,15 +1475,21 @@ debug_args() {
     nyia_log_debug "PROJECT_PATH: $PROJECT_PATH"
     nyia_log_debug "COMMAND: $COMMAND"
     nyia_log_debug "ASSISTANT_NAME: $ASSISTANT_NAME"
-    nyia_log_debug "USER_PROMPT: $USER_PROMPT"
+    # Plan 455: the prompt and the raw arguments can hold a secret: print their size only.
+    if [[ -n "${USER_PROMPT-}" ]]; then
+        nyia_log_debug "USER_PROMPT: set (${#USER_PROMPT} chars)"
+    else
+        nyia_log_debug "USER_PROMPT: unset"
+    fi
     nyia_log_debug "NYIA_AGENT: $NYIA_AGENT"
     nyia_log_debug "LIST_AGENTS: $LIST_AGENTS"
     nyia_log_debug "LIST_SKILLS: $LIST_SKILLS"
     nyia_log_debug "NYIA_COMMAND_MODE_CLI: $NYIA_COMMAND_MODE_CLI"
     nyia_log_debug "NYIA_CODEX_SANDBOX_CLI: $NYIA_CODEX_SANDBOX_CLI"
+    nyia_log_debug "NYIA_OPENCODEV2_DEFAULT_MODELS_CLI: $NYIA_OPENCODEV2_DEFAULT_MODELS_CLI"
     nyia_log_debug "ENABLE_RAG: $ENABLE_RAG"
     nyia_log_debug "NYIA_RAG_MODEL: ${NYIA_RAG_MODEL:-<from config>}"
-    nyia_log_debug "REMAINING_ARGS: ${REMAINING_ARGS[*]}"
+    nyia_log_debug "REMAINING_ARGS: ${#REMAINING_ARGS[@]} args"
     nyia_log_debug "======================"
 }
 

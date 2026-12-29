@@ -8,6 +8,11 @@ repo_url: https://github.com/KaizendoFr/nyia-keeper
 repo_name: KaizendoFr/nyia-keeper
 docs_dir: docs
 
+# mkdocs reports a broken anchor at INFO only, which --strict does not see.
+validation:
+  links:
+    anchors: warn
+
 theme:
   name: material
   features:
@@ -57,6 +62,9 @@ nav:
       - Quick Start: QUICKSTART.md
       - Requirements: REQUIREMENTS.md
       - Installation: INSTALLATION.md
+  - Use cases:
+      - An assistant that runs its own test VM: USE_CASE_TEST_VM.md
+      - Without writing code, a chief of staff: CHIEF_OF_STAFF.md
   - Features:
       - Branch Management: BRANCH_MANAGEMENT.md
       - Profiles (accounts & personas): PROFILES.md
@@ -65,7 +73,9 @@ nav:
       - Workspace Mode: WORKSPACE.md
       - Team Sharing: TEAM_SHARING.md
       - Add-ons (host scripts): ADDONS.md
+      - Audit log (nyia audit): AUDIT_LOG.md
       - Web UI (nyia-claude --web): WEB_UI.md
+      - Use Nyia Keeper in Herdr: HERDR.md
       - Share a workspace with your team: SHARE_WORKSPACE.md
       - Output style and accessibility: OUTPUT_STYLE.md
       - Talk-to-me rules (copy them): TALK_TO_ME_RULES.md

@@ -98,7 +98,17 @@ The forms below work both as an exclusion and, with a `!` prefix, as an override
 
 **Wildcards:** `*`, `?` and `[...]` work. `*` can cross `/` (unlike gitignore). For most configs this makes no difference.
 
-**Depth:** the scan goes 5 levels deep. A file inside 5 or more nested directories (`a/b/c/d/e/x.key`) is not found by a file pattern. Exclude one of its parent directories instead.
+**Depth:** the scan goes 12 levels deep. A file inside 12 or more nested directories is not found by a file pattern. Exclude one of its parent directories instead, or set `EXCLUSION_MAX_DEPTH` in the host environment.
+
+**Links:** what a link points to is hidden too, when it is inside the project. Three cases:
+
+- **The link's own name matches.** With `.env -> envs/production`, the file `envs/production` is hidden, at any depth and also in a dependency directory. The launch prints one line that names the link and the target. A `!` line on the link's name (`!/.env`) keeps that link from hiding anything.
+- **A file below a linked directory matches by its path.** With `config -> vendor/config` and the line `config/prod.key`, the file `vendor/config/prod.key` is hidden.
+- **The target is a place the scan does not reach by itself** (in a dependency directory, or much deeper than the link). It is scanned for this link.
+
+To show such a file again, write the `!` line with its real path (`!vendor/config/prod.key`). A project with thousands of such links refuses to launch, with a message that names some of them, and never hides only a part.
+
+`**` in the middle of a pattern also stands for nothing: `a/**/b` matches `a/b`, `a/x/b` and `a/x/y/b`.
 
 **Quotes:** as in earlier versions, a matching pair of quotes is removed (`"my notes.txt"` is the name `my notes.txt`). So a name that really contains a pair of quotes or apostrophes, such as `it's a 'test'.key`, cannot be written as is: it becomes `its a test.key` and the file stays visible. Escape each quote with a backslash (`it\'s a \'test\'.key`) or use a glob (`it?s*.key`). A single, unpaired apostrophe (`it's.key`) is kept as written.
 
@@ -174,7 +184,7 @@ These hold credentials that Nyia parses **on the host** and forwards into the co
 allow-listed environment variables — no in-container code reads the raw file — so stubbing it is
 safe defense-in-depth and prevents the raw credential file from being read inside the container
 (for example by an automated reviewer). The stub applies on **every** launch: even with
-`--no-exclusions` / `ENABLE_MOUNT_EXCLUSIONS=false`, on cache hits, and regardless of
+`--disable-exclusions` / `ENABLE_MOUNT_EXCLUSIONS=false`, on cache hits, and regardless of
 `exclusions.conf` (a `!` re-include does not un-stub it). Files that Nyia genuinely reads
 in-container — `.nyiakeeper/private/network-allow.conf` (egress firewall) and
 `.nyiakeeper/cli-runner-access/id-runner` (sidecar SSH key) — are deliberately **not** stubbed.
@@ -296,18 +306,10 @@ nyia exclusions status           # Whether exclusions are enabled, and the confi
 
 ### The cache
 
-A launch saves its scan in Nyia's host-private run dir, outside every mounted directory: `~/.config/nyiakeeper/run/project-<sha256 of the project path>/excluded-files.cache` by default, with its `cache-meta` beside it. This is the only copy a launch trusts. No container can reach it, including one that mounts this project as a workspace repository or inside a larger project.
+A launch saves its scan in Nyia's host-private run dir, outside every mounted directory: `~/.config/nyiakeeper/run/project-<sha256 of the project path>/excluded-files.cache` by default, with its `cache-meta` beside it. No container can reach it, including one that mounts this project as a workspace repository or inside a larger project.
 
-`.nyiakeeper/.excluded-files.cache` and `.nyiakeeper/.cache-meta` are copies with the same content. The first is where the container sees the cache (read-only). Nyia never decides anything from them, so editing them changes nothing. The first launch after an upgrade scans again.
-
-The next launch reuses the cache only when all of these hold:
-
-- it is less than 60 seconds old (`NYIA_CACHE_TTL`, in seconds, set in the host environment);
-- `exclusions.conf` has not changed;
-- it was made in the same scan mode (deep scan on or off);
-- every path it lists still exists.
-
-Otherwise the launch scans again. A project's `exclusions.conf` is still read from the project: a session with write access to a member or nested project's `.nyiakeeper/` can change that conf for the next launch. Within those 60 seconds, a **new** secret file is not seen. When a valid cache exists, `nyia exclusions list` says so and how long it stays valid. Run `nyia exclusions list --recreate` to rebuild it now.
+`.nyiakeeper/.excluded-files.cache` and `.nyiakeeper/.cache-meta` are copies with the same content. The first is where the container sees the cache (read-only). Nyia never decides anything from them, so editing them changes nothing. 
+Every launch scans the project again; the saved list is never used to decide what to hide. So a secret file or a link made a second ago is seen. A project's `exclusions.conf` is still read from the project: a session with write access to a member or nested project's `.nyiakeeper/` can change that conf for the next launch. `nyia exclusions list --recreate` writes the list now, without a launch.
 
 ## Security Model
 
@@ -323,14 +325,27 @@ Files that are **not in git** and should not be: `.env` files listed in `.gitign
 | Control files | The cache lives outside the project and is mounted read-only, the conf and `.cache-meta` are stubs, `.nyiakeeper/` cannot be renamed | A session changing what the next launch hides |
 | Host launch checks | Refuses a symlinked, hard-linked or oddly named control file; host writes under `.nyiakeeper/` (launch, `nyia plans migrate`) refuse a planted link, with one exception (see Known limits) | A session planting files for the host to trust or overwrite |
 | Skip-worktree | Hides placeholders from `git status` and `git add` | Accidental staging of stubs |
-| Pre-commit guard | The image runs it before the repository's own pre-commit hook (nothing is written to `.git/hooks`). Blocks commits containing placeholder marker text | **Accidental** commit of stubs (advisory, see below) |
+| Pre-commit guard | The image runs it before the repository's own pre-commit hook (nothing is written to `.git/hooks`). Refuses a commit that holds placeholder text, or that changes, deletes or renames a file on the session's list of hidden files. A new placeholder that `git add -A` staged is left out of the commit, with one line | **Accidental** commit of a stub, or of the deletion of a hidden file (advisory, see below) |
 | System prompt | Instructs AI not to access excluded paths or their git history | AI curiosity |
 
 The AI never sees the real content of a hidden file.
 
+During a merge, cherry-pick or rebase, a hidden file may take the other side's version: that is real content from git. The guard covers the member repositories of a workspace too.
+
+Nyia writes the names it hides from `git status` in `.git/nyia-skip-worktree` and undoes exactly those at exit. A `skip-worktree` flag you set yourself stays. After a crash, the next session of the project undoes them. Flags left by a crashed session of beta.27 or older are not on that list: `git ls-files -v | grep '^S'` shows them, `git update-index --no-skip-worktree <file>` clears one.
+
 The pre-commit guard is **advisory**: it stops accidents, not a hostile session. Inside the container, `git commit --no-verify` or `git -c core.hooksPath=...` gets around it. The real guarantee is on the host: the launch checks and the mounts, which nothing inside the container can change.
 
 ### What exclusions don't protect
+
+**What Nyia takes care of, and what it does not:**
+
+| Where the secret is | Nyia's part |
+|---|---|
+| In a local file that git does not track | Nyia hides it. This is the supported case |
+| In a file that git tracks | Nyia hides the copy in the project folder, and helps to avoid accidents (skip-worktree, pre-commit guard, placeholders in git worktrees). The content stays readable in `.git`: this is a limit, not a bug |
+| In a file that git-crypt encrypts | Nyia hides the copy in the project folder and the key in `.git/git-crypt`. In `.git` the content is encrypted |
+| In git history | Yours to clean: rewrite the history, change the secret, or set a [Git History Cutoff](GIT_HISTORY_CUTOFF.md) |
 
 Files that were **ever committed to git history**. The `.git/` directory is mounted read-write inside the container (required for branch operations, commits, pushes, etc.), except its `config`, `hooks` and `commondir`, which are read-only. If a sensitive file was committed even once, the AI can access the original content through many git commands:
 
@@ -355,12 +370,39 @@ error: Your local changes to the following files would be overwritten by checkou
 
 `git stash` does not help ("No local changes to save"). This is expected: to switch to such a branch, exit the session and switch that branch on the host, then start a new session. Branches that do not change the file switch normally.
 
+### The `.git/` folder, and finding secrets by content
+
+Nyia never scans a folder named `.git`, at any depth. It is git's own database. A branch, a tag or a log is a file there, and a placeholder over it breaks git in the container.
+
+Hiding parts of `.git/` protects nothing. Committed content sits in the object store, whatever the file name is. A pattern in `exclusions.conf` that names `.git` or something inside it is ignored, with one warning line.
+
+Hiding works by file NAME only. It does not find a password or a token written inside a code file or a configuration file.
+
+[Gitleaks](https://github.com/gitleaks/gitleaks) finds secrets by content, in files and in git history. It is a good way to audit an existing repository BEFORE you open it with any LLM tool, Nyia or not.
+
+`nyia exclusions audit` runs Gitleaks for you and offers to hide the files it flags:
+
+```bash
+nyia exclusions audit            # the project in the current folder (or: audit <path>)
+```
+
+- Gitleaks runs from its official image (`ghcr.io/gitleaks/gitleaks`, pinned by version and digest in Nyia's source). Nyia does not ship it. The first run asks once before it pulls the image (about 25 MB); with no terminal, or an answer other than `y`, nothing is pulled and the manual `docker pull` line is shown.
+- The scan has no network, mounts the project read-only, and runs as your user with all capabilities dropped. Only the built-in Gitleaks rules are used: a `.gitleaks.toml`, a `.gitleaksignore` or a `gitleaks:allow` comment in the project cannot hide a finding.
+- It lists, per file, the path, the rule names and the number of findings. It never shows a secret value or the matched line, and it never prints or saves the scanner's own error output. A scan that fails is reported as failed, never as clean.
+- It then shows one root-anchored line per file that is not hidden yet and asks once: `[A]dd all`, `[E]dit` (the lines open in your `$VISUAL` or `$EDITOR`) or `[D]iscard`. Add all writes one marked block at the end of `.nyiakeeper/exclusions.conf`, after a backup (`exclusions.conf.bak.<time>`). A new plain line needs no approval at launch; it applies at the next launch. A second run proposes only the files that are not hidden yet.
+- Hiding a file hides ALL of it from the assistant. For a code file, the better fix is to move the secret out of the file.
+- A file more than 5 folders deep cannot be hidden by a file line. It is listed apart: hide a parent folder by hand.
+- A last line reports the git history: how many findings it holds (current files included) and the date of the newest one. If the history holds secrets, think about `git_history_cutoff` (below). Nothing is written for it.
+- Known limits: it is a helper, not a guarantee (Gitleaks misses secrets); it audits the project folder only, not each repository of a workspace; the publisher says Gitleaks is feature complete and moves to a successor. Run it on the host, with no session running.
+
+Old history may hold secrets while the recent history is clean. Then set a history cutoff, so the assistant sees only the clean part: see [Git History Cutoff](GIT_HISTORY_CUTOFF.md) (key `git_history_cutoff`). Choose a date at or after the commit that removed the last secret.
+
 ### User responsibility for git history
 
 If a secret was committed to git, you have several options:
 
 - **Rewrite history**: Tools like `git filter-repo` or `BFG Repo-Cleaner` can permanently remove sensitive files from all commits.
-- **Git-level encryption**: Some tools encrypt file content at the git blob level using clean/smudge filters. With such a setup, the working tree has decrypted files (which exclusions protect), but the `.git/` object store has encrypted blobs — so `git show HEAD:.env` returns encrypted data that is useless to the AI. This provides full coverage when combined with mount exclusions. Tool choice is up to you.
+- **Git-level encryption** (for example git-crypt): `.git` then holds the file encrypted, and `git show HEAD:.env` returns encrypted data. **This is not full coverage in an unlocked repository**: git-crypt keeps its key as a plain file in `.git/git-crypt/keys/`, and a session can read `.git`. With that key it can decrypt the file. To keep it out of reach, lock the repository (`git-crypt lock`) before you start a session. The image does not contain git-crypt, so in a session a new worktree, or a switch to a branch that changes an encrypted file, stops with `smudge filter git-crypt failed`.
 - **Rotate secrets**: If a secret was exposed in git history, consider it compromised and rotate it regardless of other mitigations.
 
 ### Best practice
@@ -369,10 +411,18 @@ Avoid committing sensitive files to git in the first place. Use `.gitignore` alo
 
 ### Known limits
 
+- **A git worktree made in a session holds placeholders; other copies made by git hold the real files.** With `git worktree add`, or an assistant's own worktree option, each hidden file is a placeholder that names its git object. Git keeps the real content through merge, rebase, stash, switch and commit. Git refuses an edited placeholder and an open conflict in a hidden file, with the command to use. New content that a session writes in place of a placeholder and never commits can be lost in a conflict (`git checkout -m`, `git stash pop`). What this does not cover:
+  - `git show`, `git clone` and `git archive`: the content stays in `.git`, and they give the real files;
+  - a file that exists only on another branch: it is not on the list of hidden files, so it is written;
+  - a path where the project's own `.gitattributes` sets a `filter` (`* -filter`, git-lfs, git-crypt): that one wins;
+  - a submodule checked out inside a worktree; a worktree made in a `--shell` container; a worktree that was there before the session.
+  A test that reads a hidden file fails in a worktree, as it does in the main folder. The filter prevents accidents: a session that wants to read `.git` can.
+- **git-crypt.** In an unlocked repository git-crypt keeps its key as a plain file in `.git/git-crypt/keys`. When exclusions are on, each launch hides every folder named `git-crypt` that has a `keys` folder: anywhere in a `.git` folder (submodules too), and elsewhere in the project and the workspace members. Outside `.git` it looks as deep as the scan for hidden files, and with the same dependency folders left out. A session that moves a repository to a place outside that range makes the next launch show its key (see the limit on moved files below). A key that appears while a session runs (you type `git-crypt unlock` on your computer) is readable until the next launch: stop the sessions of that project first. So in a session `git-crypt` finds no key. A git command that must do so for a file stops with an error: a checkout that changes it, `git add` of a new version, `git worktree add`, and `git status` when git wants to compare that file again. This is so even when you add the `git-crypt` program to your image. Do that work on the host. Your files on the host do not change. A launch stops, with the path, when it cannot read a part of a `.git` folder, or finds a link in place of `modules`, `worktrees` or `git-crypt`, or finds a key below a folder name that Docker cannot mount (with `:` or `,`). A key you exported to another place is a file like any other: add its name to your exclusions. The decrypted files themselves are hidden only if a pattern names them.
 - **Editing a hidden file on the host while a session runs.** Most editors, `git pull`, `git checkout` and `mv` save a file by replacing it (a rename). A running session then sees the **new** content of that file: a rotated secret, an edited `.env`, or `exclusions.conf` (which that session can then also edit for the next launch). Edit secrets and `exclusions.conf` only when no session is running, or restart the sessions afterwards.
-- **The project-root `.gitignore` upkeep no longer follows a link a session planted:** a linked `.gitignore`, or a linked `.git/info` directory, is refused and left untouched. The one exception is the fallback writer used only when Nyia's `footprint-policy.sh` library is missing from the install. The legacy `.nyarlathotia/` migration and the git-history cutoff re-clone no longer do. The migration runs on every launch, because a session can create `.nyarlathotia/`. It refuses a linked directory, skips links inside it, copies only the files `.nyiakeeper/` does not already have, and does not keep executable bits; a file others cannot read is copied private. The git-history cutoff shallow is no longer in the project at all (see below). Run `scripts/migrate-to-nyiakeeper.sh` (manual, it still uses `cp -a`) only with no session running.
+- **The project-root `.gitignore` upkeep no longer follows a link a session planted:** a linked `.gitignore`, or a linked `.git/info` directory, is refused and left untouched. The one exception is the fallback writer used only when Nyia's `footprint-policy.sh` library is missing from the install. The legacy `.nyarlathotia/` migration and the git-history cutoff re-clone no longer do. The migration runs on every launch, because a session can create `.nyarlathotia/`. It refuses a linked directory, skips links inside it, copies only the files `.nyiakeeper/` does not already have, and does not keep executable bits; a file others cannot read is copied private. The git-history cutoff shallow is no longer in the project at all (see below).
 - **Docker resolves each mount source when the container starts, and follows a link.** So the git-history cutoff shallow is kept in Nyia's host-private run dir, which no container can see, and every launch re-checks its mount sources right before `docker run`. A source must still exist and not be a link. A source inside another mounted directory (the `.nyiakeeper/` self-bind, the cache, a workspace repository inside the root) must have no link below that directory. Otherwise the launch is refused. The re-check narrows the window but does not close it: a session that swaps a source in the fraction of a second between the check and Docker reading it can still win. The re-check cannot see directories that only another running container mounts: for example, a project inside a workspace root that a session is using. Do not launch a project while a session of an enclosing workspace runs.
-- **The cache is trusted for up to 60 seconds.** A change to the file tree in that time (for example a hidden directory moved by a session) can be missed by a launch that reuses the cache. Every cached path must still exist, which catches deletions but not every change.
+- **A session can move a hidden file to a place where the scan does not look**, and the next launch shows it: into a dependency directory (`vendor/`, `node_modules/`; the deep scan does look there), into `.git/`, or deeper than 12 levels. A linked directory that itself lies inside a dependency directory is found only when another link leads there. A path that goes through a link and then up (`link/../other`) is not followed. When that matters, hide the directory at the top level of the project: that one cannot be moved from the container.
+- **A name that matches a pattern and is not valid UTF-8** (`cl\351.key` from an old Windows archive) cannot be hidden by Docker. The launch hides its parent directory, or refuses to start when the file is at the project root. Rename it on the host.
 - **A committed `exclusions.conf`** can stop `git checkout` inside the container (see [above](#a-committed-exclusionsconf-and-branch-switches)).
 - **Read-only projects** do not launch until Nyia can create its control files (see [Control files](#control-files)).
 - **A project path that contains `,`** cannot be launched (the read-only cache mount refuses it).
@@ -382,7 +432,7 @@ Avoid committing sensitive files to git in the first place. Use `.gitignore` alo
 
 ### What happens on upgrade
 
-- The first launch rebuilds the cache (format v7).
+- The first launch rewrites the list of hidden paths (format v7).
 - If your `exclusions.conf` has `!` lines, that launch prints a one-time notice: `!**/` overrides used to be ignored, and **now take effect**. Check them with `nyia exclusions list`: they may make files visible that were hidden before.
 - A directory pattern that names a dependency directory (`node_modules/`, `**/vendor/`) now hides it; before, it hid nothing. Each `rw` workspace repository (and each `ro` one inside an `rw` mount) gets a `.nyiakeeper/exclusions.conf` when it has none.
 - Patterns with a leading `/`, `**/` patterns at the project root, `**/a/b` patterns, lockdown configs and the built-in patterns that contain a `/` now hide what they say. Before, they hid less (lockdown configs hid nothing).

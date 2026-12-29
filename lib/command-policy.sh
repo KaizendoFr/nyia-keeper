@@ -42,7 +42,29 @@ declare -f _project_value_allowed >/dev/null 2>&1 || _project_value_allowed() {
 
 # _nyia_config_view_line <value> <source> — one `nyia config view` value, both parts escaped (Plan 410).
 _nyia_config_view_line() {
+    _NYIA_CFG_RAW_VALUE="$1"; _NYIA_CFG_RAW_SOURCE="$2"   # kept for `nyia config get`: one resolver, two outputs
     echo "$(nyia_show_config_text "$1") (source: $(nyia_show_config_text "$2"))"
+}
+
+# nyia_config_source_file <source label> [project path] — the file a source label of the resolvers
+# stands for, or "-" when it is no file (default, env, command line, a derived value).
+nyia_config_source_file() {
+    _nyia_config_source_file_set "$@"
+    echo "$_NYIA_CFG_FILE"
+}
+
+# Same, but sets _NYIA_CFG_FILE instead of printing (no subshell: `nyia config view` calls it per key).
+_nyia_config_source_file_set() {
+    local label="${1-}" project="${2:-}" config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"
+    _NYIA_CFG_FILE="-"
+    case "$label" in
+        global) _NYIA_CFG_FILE="$config_home/nyia.conf" ;;
+        global+[a-z]*) _NYIA_CFG_FILE="$config_home/${label#global+}.conf" ;;
+        project-global|project) [[ -z "$project" ]] || _NYIA_CFG_FILE="$project/.nyiakeeper/nyia.conf" ;;
+        project-private) [[ -z "$project" ]] || _NYIA_CFG_FILE="$project/.nyiakeeper/private/config/nyia.conf" ;;
+        project-shared|"project shared config") [[ -z "$project" ]] || _NYIA_CFG_FILE="$project/.nyiakeeper/shared/config/nyia.conf" ;;
+        project+[a-z]*) [[ -z "$project" ]] || _NYIA_CFG_FILE="$project/.nyiakeeper/${label#project+}.conf" ;;
+    esac
 }
 
 # === USER-MANAGEABLE KEY ALLOWLIST ===
@@ -62,6 +84,7 @@ readonly NYIA_USER_CONFIG_KEYS=(
     "NYIA_HIDE_FOOTPRINT"
     "NYIA_OUTPUT_EMOJI"
     "NYIA_ADDONS_ENABLED"
+    "NYIA_OPENCODE_DEFAULT_MODELS"
     "NYIA_LOG_LEVEL"
     "NYIA_LANGUAGE"
     "NYIA_DOCS_LANGUAGE"
@@ -71,10 +94,10 @@ readonly NYIA_USER_CONFIG_KEYS=(
     "NYIA_ROLE"
     "NYIA_FLAVOR"
     "NYIA_SCREEN_MODEL"
+    "NYIA_AUDIT_LOG"
 )
 
 # === VALID VALUES ===
-readonly NYIA_VALID_COMMAND_MODES=("safe" "full")
 readonly NYIA_DEFAULT_COMMAND_MODE="safe"
 readonly NYIA_DEFAULT_RAG_MODEL="nomic-embed-text"
 readonly NYIA_DEFAULT_TEAM_DIR=""
@@ -83,21 +106,21 @@ readonly NYIA_DEFAULT_WHATSUP_ENABLED="false"
 readonly NYIA_DEFAULT_WHATSUP_AUTO_READ="never"
 readonly NYIA_DEFAULT_AUTO_BRANCH="false"
 readonly NYIA_DEFAULT_GIT_HISTORY_CUTOFF=""
-readonly NYIA_VALID_NETWORK_EGRESS_POLICIES=("off" "restrict-local")
 readonly NYIA_DEFAULT_NETWORK_EGRESS_POLICY="off"
 # Plan 356: keep Nyia's footprint out of the repository. An ENUM rather than a boolean because the rule
 # SET differs per mode — `local` writes the repo's own .git/info/exclude, `global` writes the user's
 # global excludes file (which also covers a fresh clone where Nyia never ran) — and because
 # "hide_footprint=false" would read as a double negative.
-readonly NYIA_VALID_HIDE_FOOTPRINTS=("off" "local" "global")
+# shellcheck disable=SC2034  # a test compares the help text with it
+readonly NYIA_VALID_HIDE_FOOTPRINTS=("off" "local")   # "global" is not implemented: it is refused on write
 readonly NYIA_DEFAULT_HIDE_FOOTPRINT="off"
 readonly NYIA_DEFAULT_AUTH_PROFILE="default"
 # Plan 394: Unicode emojis in chat replies. ASCII emoticons are always allowed.
-readonly NYIA_VALID_OUTPUT_EMOJIS=("off" "on")
 readonly NYIA_DEFAULT_OUTPUT_EMOJI="off"
+readonly NYIA_DEFAULT_OPENCODE_DEFAULT_MODELS="false"   # Plan 488: the hosted free models of opencode.ai stay off
+readonly NYIA_DEFAULT_AUDIT_LOG="on"   # Plan 461: the audit log records host events unless switched off (global only)
 readonly NYIA_DEFAULT_ADDONS_ENABLED="false"   # Plan 458 R15: add-ons are off until enabled
 # Plan 453: how much the host launcher prints. critical < warning < debug, each includes the ones before it.
-readonly NYIA_VALID_LOG_LEVELS=("critical" "warning" "debug")
 readonly NYIA_DEFAULT_LOG_LEVEL="critical"
 # Plan 406: reply language and the language of Nyia's own project files. docs_language has no default:
 # unset, it follows the effective language. The value only SELECTS a row of this closed table; the prompt
@@ -176,6 +199,7 @@ _map_config_key_name() {
         hide_footprint) echo "NYIA_HIDE_FOOTPRINT" ;;
         output_emoji) echo "NYIA_OUTPUT_EMOJI" ;;
         addons_enabled) echo "NYIA_ADDONS_ENABLED" ;;
+        opencode_default_models) echo "NYIA_OPENCODE_DEFAULT_MODELS" ;;
         log_level) echo "NYIA_LOG_LEVEL" ;;
         language) echo "NYIA_LANGUAGE" ;;
         docs_language) echo "NYIA_DOCS_LANGUAGE" ;;
@@ -185,6 +209,7 @@ _map_config_key_name() {
         role) echo "NYIA_ROLE" ;;
         flavor) echo "NYIA_FLAVOR" ;;
         screen_model) echo "NYIA_SCREEN_MODEL" ;;
+        audit_log) echo "NYIA_AUDIT_LOG" ;;
         NYIA_COMMAND_MODE)  echo "NYIA_COMMAND_MODE" ;;
         NYIA_RAG_MODEL)     echo "NYIA_RAG_MODEL" ;;
         NYIA_TEAM_DIR)      echo "NYIA_TEAM_DIR" ;;
@@ -198,6 +223,7 @@ _map_config_key_name() {
         NYIA_HIDE_FOOTPRINT) echo "NYIA_HIDE_FOOTPRINT" ;;
         NYIA_OUTPUT_EMOJI) echo "NYIA_OUTPUT_EMOJI" ;;
         NYIA_ADDONS_ENABLED) echo "NYIA_ADDONS_ENABLED" ;;
+        NYIA_OPENCODE_DEFAULT_MODELS) echo "NYIA_OPENCODE_DEFAULT_MODELS" ;;
         NYIA_LOG_LEVEL) echo "NYIA_LOG_LEVEL" ;;
         NYIA_LANGUAGE) echo "NYIA_LANGUAGE" ;;
         NYIA_DOCS_LANGUAGE) echo "NYIA_DOCS_LANGUAGE" ;;
@@ -207,6 +233,7 @@ _map_config_key_name() {
         NYIA_ROLE) echo "NYIA_ROLE" ;;
         NYIA_FLAVOR) echo "NYIA_FLAVOR" ;;
         NYIA_SCREEN_MODEL) echo "NYIA_SCREEN_MODEL" ;;
+        NYIA_AUDIT_LOG) echo "NYIA_AUDIT_LOG" ;;
         *)             echo "" ;;
     esac
 }
@@ -269,9 +296,14 @@ validate_config_value() {
             fi
             ;;
         NYIA_TEAM_DIR)
-            # Any non-empty string is valid (directory path)
+            # An absolute directory path (the directory may not exist yet)
             if [[ -z "$value" ]]; then
                 echo "Error: team_dir cannot be empty. Use 'nyia config global team_dir=' to unset." >&2
+                return 1
+            fi
+            # A relative path would name a folder of whatever project the launch is typed in.
+            if [[ "$value" != /* ]]; then
+                echo "Error: team_dir must be an absolute path (start it with /), got '$(nyia_show_config_text "$value")'." >&2
                 return 1
             fi
             ;;
@@ -321,9 +353,9 @@ validate_config_value() {
             ;;
         NYIA_HIDE_FOOTPRINT)
             case "$value" in
-                off|local|global) ;;
+                off|local) ;;
                 *)
-                    echo "Error: Invalid hide_footprint value '$(nyia_show_config_text "$value")'. Valid values: off, local, global" >&2
+                    echo "Error: Invalid hide_footprint value '$(nyia_show_config_text "$value")'. Valid values: off, local" >&2
                     return 1
                     ;;
             esac
@@ -333,6 +365,15 @@ validate_config_value() {
                 true|false) ;;
                 *)
                     echo "Error: Invalid addons_enabled value '$(nyia_show_config_text "$value")'. Valid values: true, false" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
+        NYIA_OPENCODE_DEFAULT_MODELS)
+            case "$value" in
+                true|false) ;;
+                *)
+                    echo "Error: Invalid opencode_default_models value '$(nyia_show_config_text "$value")'. Valid values: true, false" >&2
                     return 1
                     ;;
             esac
@@ -379,6 +420,13 @@ validate_config_value() {
             # Plan 432. Global scope only (the write path refuses a project scope).
             if ! nyia_codex_sandbox_value_ok "$value"; then
                 echo "Error: Invalid codex_sandbox value '$(nyia_show_config_text "$value")'. Valid values: auto, bwrap, apparmor" >&2
+                return 1
+            fi
+            ;;
+        NYIA_AUDIT_LOG)
+            # Plan 461. Global scope only (the write path refuses a project scope).
+            if [[ "$value" != on && "$value" != off ]]; then
+                echo "Error: Invalid audit_log value '$(nyia_show_config_text "$value")'. Valid values: on, off" >&2
                 return 1
             fi
             ;;
@@ -661,6 +709,80 @@ resolve_and_export_command_mode() {
     export NYIA_COMMAND_MODE_SOURCE="${result#*	}"
 }
 
+# _nyia_egress_lines_ok <text> <regex prefix allowed before the key> — 0 when at most one line names the
+# egress key, and it is exactly KEY=off|restrict-local (quoted or not) or empty. WHY one: of two lines the
+# project reader takes the first and the global one the last.
+_nyia_egress_lines_ok() {
+    local line n=0 key=NYIA_NETWORK_EGRESS_POLICY v="(off|restrict-local)"
+    local sets="^[[:space:]]*(export[[:space:]]+)?${key}([^A-Za-z0-9_]|$)"      # also KEY: x and KEY x, with no =
+    local good="^[[:space:]]*${2}${key}=(\"${v}?\"|'${v}?'|${v})?[[:space:]]*$"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ $sets ]] || continue
+        [[ "$line" =~ $good ]] && (( ++n == 1 )) || return 1
+    done <<<"$1"
+}
+
+# nyia_egress_config_ok [project_path] — Plan 502 R2: 1 = do not launch. A mistyped policy (restrict_local,
+# on, a comment the safe parser keeps as part of the value, `export` or blanks it skips) used to leave the
+# network open with no word. The LINES are checked, so a value a reader drops is seen too; the global file is
+# sourced by bash, so its effective value is checked as well. The value is never printed.
+nyia_egress_config_ok() {
+    local project="${1:-}" config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}" f text v bad=""
+    f="$config_home/nyia.conf"
+    if [[ -f "$f" && -r "$f" ]]; then
+        v="$(_source_config_key "$f" NYIA_NETWORK_EGRESS_POLICY)" || v=""
+        if ! _nyia_egress_lines_ok "$(<"$f")" '(export[[:space:]]+)?' || [[ ! "$v" =~ ^(|off|restrict-local)$ ]]; then
+            bad="$f"
+        fi
+    fi
+    f="$project/.nyiakeeper/nyia.conf"
+    if [[ -z "$bad" && -n "$project" ]] && [[ -n "${_NYIA_PT_TEXT[$f]+x}" || -f "$f" ]]; then
+        # The same bytes the value is read from: the trust gate's, else the no-follow reader.
+        if [[ -n "${_NYIA_PT_TEXT[$f]+x}" ]]; then text="${_NYIA_PT_TEXT[$f]}"
+        else text="$(nyia_safe_read_project_conf "$f" 2>/dev/null)" || text=""; fi
+        _nyia_egress_lines_ok "$text" "" || bad="$f"
+    fi
+    [[ -n "$bad" ]] || return 0
+    echo "Error: NYIA_NETWORK_EGRESS_POLICY (network_egress_policy) in $(nyia_show_config_text "$bad") is not a valid value: not launching." >&2
+    echo "  Write it once: off or restrict-local, alone on its line, with = and no comment after it." >&2
+    return 1
+}
+
+# _resolve_project_egress_value <project> — the value in the project's own nyia.conf, "" when it sets none.
+_resolve_project_egress_value() {
+    local text line
+    text="$(nyia_safe_read_project_conf "$1/.nyiakeeper/nyia.conf" 2>/dev/null)" || return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*NYIA_NETWORK_EGRESS_POLICY=[\"\']?([a-z-]+) ]] && { printf '%s' "${BASH_REMATCH[1]}"; return 0; }
+    done <<<"$text"
+}
+
+# _nyia_egress_no_lost_policy <assistant> <project> — 1 when a file that no launch reads for this key asks for restrict-local:
+# an ASSISTANT file (`nyia config <scope> <assistant> network_egress_policy=restrict-local` wrote it and said "Set" until
+# Plan 502), or the project's private or shared nyia.conf (other keys are read there). That user believes the network is
+# restricted. Called only when the policy that counts is not restrict-local. The shared file is the team's: it does not
+# stop a project whose own nyia.conf gives a value.
+_nyia_egress_no_lost_policy() {
+    local f text scope at
+    for at in global project private shared; do
+        scope=project; [[ "$at" != global ]] || scope=global
+        [[ "$scope" == global || -n "$2" ]] || continue
+        case "$at" in
+            private|shared) f="$2/.nyiakeeper/$at/config/nyia.conf" ;;
+            *) [[ -n "$1" ]] && f="$(get_config_target_file "$scope" "$1" "$2")" || continue ;;
+        esac
+        [[ -f "$f" ]] || continue
+        [[ "$at" != shared || -z "$(_resolve_project_egress_value "$2")" ]] || continue
+        if [[ "$scope" == global ]]; then text="$(cat -- "$f" 2>/dev/null)" || text=""
+        else text="$(nyia_safe_read_project_conf "$f" 2>/dev/null)" || text=""; fi
+        [[ $'\n'"$text" =~ $'\n'[[:space:]]*(export[[:space:]]+)?NYIA_NETWORK_EGRESS_POLICY[[:space:]]*=[[:space:]]*[\"\']?restrict-local ]] || continue
+        echo "Error: $(nyia_show_config_text "$f") asks for network_egress_policy=restrict-local, but the policy is not read from that file: not launching with an open network." >&2
+        echo "  Set it where it is read: nyia config $scope network_egress_policy=restrict-local. Then remove the line from that file." >&2   # 410-safe: scope is project|global
+        return 1
+    done
+    return 0
+}
+
 # Convenience: resolve and export the effective network egress policy (Plan 280a).
 # Sets NYIA_EFFECTIVE_EGRESS_POLICY (off|restrict-local) for the launch path to read.
 # Must be called directly (not in a subshell) for the export to persist.
@@ -668,7 +790,9 @@ resolve_and_export_egress_policy() {
     local assistant_name="${1:-}"
     local project_path="${2:-}"
     local policy
+    nyia_egress_config_ok "$project_path" || return 1   # Plan 502 R2: every caller refuses
     policy=$(resolve_config_value_raw "NYIA_NETWORK_EGRESS_POLICY" "$assistant_name" "$project_path")
+    [[ "$policy" == restrict-local ]] || _nyia_egress_no_lost_policy "$assistant_name" "$project_path" || return 1
     export NYIA_EFFECTIVE_EGRESS_POLICY="${policy:-off}"
 }
 
@@ -701,6 +825,31 @@ get_effective_command_mode_source() {
 }
 
 # === INTERNAL HELPERS ===
+
+# nyia_check_global_config <assistant> — 1 = do not launch: a global config file exists and cannot be read
+# as a whole. WHY: _source_config_key hides bash's error, so one missing quote dropped every setting below
+# it, a host-wide restrict-local included, and the launch went on without a word.
+nyia_check_global_config() {
+    local config_home="${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}" f err team
+    for f in "$config_home/nyia.conf" "$config_home/${1:-nyia}.conf"; do
+        [[ -e "$f" ]] || continue
+        if [[ ! -f "$f" || ! -r "$f" ]]; then
+            echo "Error: cannot read your global config file $f. Its settings (network, command mode, ...) would be ignored: not launching." >&2
+            return 1
+        fi
+        if ! err="$("$BASH" -n -- "$f" 2>&1)"; then
+            echo "Error: your global config file $f has a syntax error. Settings in it would be ignored: not launching." >&2
+            echo "  $(nyia_show_config_text "${err%%$'\n'*}")" >&2
+            echo "  Often a missing closing quote. Correct the file and launch again." >&2
+            return 1
+        fi
+    done
+    team="$(_source_config_key "$config_home/nyia.conf" NYIA_TEAM_DIR)" || team=""
+    if [[ -n "$team" && "$team" != /* ]]; then
+        echo "Warning: team_dir '$(nyia_show_config_text "$team")' is ignored: it must be an absolute path. Set it with: nyia config global team_dir=/path/to/team" >&2
+    fi
+    return 0
+}
 
 # Source a global config file and extract a specific key value.
 # Used for levels 4-5 (user-controlled global files where source is safe).
@@ -790,6 +939,100 @@ readonly NYIA_USERNS_SYSCTL_NAME="kernel.apparmor_restrict_unprivileged_userns"
 
 nyia_codex_sandbox_value_ok() { case "${1-}" in auto|bwrap|apparmor) return 0 ;; esac; return 1; }
 
+# === OpenCode V2: hosted free models (Plan 488) ===
+# ONE rule, on the host, from trusted sources only. It decides a single thing: does Nyia ADD its own denial
+# of the hosted provider "opencode" for this launch? It never says the provider is available: the user's
+# own global disabled_providers entries are always carried to the container, whatever any flag or key says.
+
+# nyia_opencodev2_add_denial <flag 0|1> <project false|true|none> <user true|false> <optin 0|1> -> add | skip
+# <project> is the project's own value (a project can set it like any project setting, no approval). <optin> is 1 when the
+# user's global opencode.json has a disabled_providers list without "opencode".
+nyia_opencodev2_add_denial() {
+    if [[ "${1:-}" == 1 ]]; then echo skip; return 0; fi
+    if [[ "${2:-}" == false ]]; then echo add; return 0; fi
+    if [[ "${3:-}" == true || "${2:-}" == true || "${4:-}" == 1 ]]; then echo skip; return 0; fi
+    echo add
+}
+
+# _nyia_oc2_list <root> <rel> -> sets _NYIA_OC2_L (the denied names that look like a provider id, as a JSON
+# array) and _NYIA_OC2_FULL (1 when the file was a plain list of valid names). Returns 0 accepted, 2 absent,
+# 1 refused or not a usable list.
+_nyia_oc2_list() {
+    local text rc=0
+    _NYIA_OC2_L="[]"; _NYIA_OC2_FULL=0
+    declare -f nyia_read_control_classified >/dev/null 2>&1 || return 1
+    text="$(nyia_read_control_classified "$1" "$2" 1048576; rc=$?; printf x; exit "$rc")" || rc=$?
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    text="${text%x}"
+    _NYIA_OC2_L="$(jq -c 'if type == "object" and (.disabled_providers | type) == "array"
+            and all(.disabled_providers[]; type == "string")
+          then [.disabled_providers[] | select(test("^[A-Za-z0-9._-]{1,64}$"))] | .[:64]
+          else error("no") end' <<< "$text" 2>/dev/null)" || { _NYIA_OC2_L="[]"; return 1; }
+    jq -e --argjson l "$_NYIA_OC2_L" '(.disabled_providers | length) == ($l | length)' <<< "$text" >/dev/null 2>&1 \
+        && _NYIA_OC2_FULL=1
+    return 0
+}
+
+# nyia_opencodev2_global_state <root> <trusted 0|1> -> sets _NYIA_OC2_OPTIN (0|1), _NYIA_OC2_DENY (JSON array
+# of the user's own denied providers, valid names only, both files merged) and _NYIA_OC2_BOTH (1 when
+# opencode.json and opencode.jsonc both exist: the opt-in is then ignored). <root> is the host copy the
+# session sees (the protected store); <trusted> is 0 when that is not a protected copy: no opt-in then.
+nyia_opencodev2_global_state() {
+    local root="$1" trusted="${2:-0}" f rc found=0 one="" union="[]"
+    _NYIA_OC2_OPTIN=0; _NYIA_OC2_DENY="[]"; _NYIA_OC2_BOTH=0
+    for f in opencode.json opencode.jsonc; do
+        rc=0; _nyia_oc2_list "$root" "$f" || rc=$?
+        [[ "$rc" -eq 2 ]] && continue
+        found=$((found + 1))
+        union="$(jq -cn --argjson a "$union" --argjson b "$_NYIA_OC2_L" '$a + ($b - $a)')"
+        [[ "$rc" -eq 0 && "$_NYIA_OC2_FULL" -eq 1 ]] && one="$_NYIA_OC2_L" || one=""
+    done
+    _NYIA_OC2_DENY="$union"
+    [[ "$found" -eq 2 ]] && { _NYIA_OC2_BOTH=1; return 0; }
+    [[ "$trusted" == 1 && "$found" -eq 1 && -n "$one" ]] || return 0
+    jq -e 'index("opencode") == null' <<< "$one" >/dev/null 2>&1 && _NYIA_OC2_OPTIN=1
+    return 0
+}
+
+# _nyia_oc2_project_value <project> -> sets _NYIA_OC2_PROJ (false | true | none) and _NYIA_OC2_SRC. A project
+# value (source project-global) simply applies, true or false.
+_nyia_oc2_project_value() {
+    local r v
+    _NYIA_OC2_PROJ=none
+    r="$(_resolve_whatsup_config NYIA_OPENCODE_DEFAULT_MODELS "$NYIA_DEFAULT_OPENCODE_DEFAULT_MODELS" "${1:-}")"
+    v="${r%%	*}"; _NYIA_OC2_SRC="${r#*	}"
+    [[ "$_NYIA_OC2_SRC" == project-global ]] || return 0
+    [[ "$v" == true || "$v" == false ]] && _NYIA_OC2_PROJ="$v"
+    return 0
+}
+
+# nyia_opencodev2_launch_policy <project> <root> <trusted 0|1> -> sets NYIA_OC2_ADD (1|0) and NYIA_OC2_DENY
+# (JSON array) for the container, and prints the launch lines. A typed --default-models counts here
+# (NYIA_OPENCODEV2_DEFAULT_MODELS_CLI=1).
+nyia_opencodev2_launch_policy() {
+    local flag=0 user why="" denied=0 res
+    [[ "${NYIA_OPENCODEV2_DEFAULT_MODELS_CLI:-}" == 1 ]] && flag=1
+    user="$(_nyia_pt_global_value NYIA_OPENCODE_DEFAULT_MODELS 2>/dev/null)"; [[ "$user" == true ]] || user=false
+    _nyia_oc2_project_value "$1"
+    nyia_opencodev2_global_state "$2" "${3:-0}"
+    res="$(nyia_opencodev2_add_denial "$flag" "$_NYIA_OC2_PROJ" "$user" "$_NYIA_OC2_OPTIN")"
+    NYIA_OC2_DENY="$_NYIA_OC2_DENY"
+    [[ "$res" == add ]] && NYIA_OC2_ADD=1 || NYIA_OC2_ADD=0
+    [[ "$_NYIA_OC2_BOTH" == 1 ]] && echo "Nyia Keeper: both opencode.json and opencode.jsonc are in your global OpenCode config: the hosted-models opt-in is ignored" >&2
+    [[ "$NYIA_OC2_ADD" == 1 ]] && return 0
+    jq -e 'index("opencode") != null' <<< "$NYIA_OC2_DENY" >/dev/null 2>&1 && denied=1
+    if [[ "$flag" == 1 ]]; then why="--default-models"
+    elif [[ "$_NYIA_OC2_PROJ" == true ]]; then why="opencode_default_models=true in this project"
+    elif [[ "$user" == true ]]; then why="opencode_default_models=true in your config"
+    else why="your global opencode.json"; fi
+    if [[ "$denied" == 1 ]]; then
+        echo "Nyia Keeper: hosted free models of opencode.ai stay OFF: your global opencode.json lists \"opencode\" in disabled_providers (Nyia never removes it; $why)" >&2
+    else
+        echo "Nyia Keeper: hosted free models of opencode.ai are ON ($why): prompts may go to opencode.ai" >&2
+    fi
+    return 0
+}
+
 # nyia_host_restricts_userns [sysctl file] — prints restricted | open | unknown.
 # Missing file = open (an older kernel or no AppArmor). Exactly "0\n" = open, exactly "1\n" = restricted;
 # anything else (unreadable, empty, garbage, "1" without its newline) = unknown, which the warnings treat
@@ -810,6 +1053,7 @@ nyia_host_restricts_userns() {
 # Measured (step 2): the kernel's profile list is root-only, but policy/profiles/<name>.<n>/name is
 # readable by any user. unknown = no readable AppArmor interface (no AppArmor on this host, macOS,
 # Docker Desktop): Docker is never asked, so "Docker unavailable" can never read as "absent".
+# shellcheck disable=SC2120  # the argument is optional: only tests give one
 nyia_codex_profile_state() {
     local d="${1:-${_NYIA_APPARMOR_POLICY_DIR:-/sys/kernel/security/apparmor/policy/profiles}}" f n
     [[ -d "$d" && -r "$d" && -x "$d" ]] || { echo unknown; return 0; }
@@ -908,6 +1152,7 @@ nyia_codex_profile_dev_note() {
 
 # nyia_codex_print_profile_fix [indent] — the fix block on stderr; the dev note in yellow on a terminal,
 # never red and never stopping anything.
+# shellcheck disable=SC2120  # the indent is optional
 nyia_codex_print_profile_fix() {
     local note
     nyia_codex_profile_fix_lines "${1-    }" >&2
@@ -1017,10 +1262,11 @@ nyia_codex_sandbox_prepare() {
     [[ "$eff" == apparmor && "$prof" == unknown ]] \
         && echo "Nyia Keeper: cannot check whether the AppArmor profile $NYIA_CODEX_APPARMOR_PROFILE is loaded (no readable AppArmor interface here); Docker refuses to start the container if it is not." >&2
     [[ "$req" == auto && "$eff" == apparmor ]] && note=", auto: Nyia's AppArmor profile is loaded"
+    # shellcheck disable=SC2034  # read by bin/common-functions.sh
     NYIA_CODEX_SANDBOX_STRATEGY="$eff"
     # Plan 460 R11: the strategy line is a detail (debug), except when auto chose apparmor (the user should
     # know the profile is in use); a blocked sandbox prints its red lines below anyway.
-    local sbline="Codex sandbox: $eff (source: $(nyia_show_config_text "$src")$note)"
+    local sbline; sbline="Codex sandbox: $eff (source: $(nyia_show_config_text "$src")$note)" || true
     if [[ -n "$note" ]] || ! declare -f nyia_log_debug >/dev/null 2>&1; then
         echo "$sbline" >&2
     else
@@ -1133,7 +1379,7 @@ nyia_codex_requirement_check() {
 # Plan 460 R6, way P: a plain codex session in safe mode on a host that blocks the sandbox. The launch
 # goes on (rc 2).
 _nyia_codex_req_error_way_p() {   # <host state>
-    local l="Codex prerequisite: ERROR. This host blocks Codex's sandbox ($(_nyia_codex_host_reason "${1-}")): in safe mode Codex will run no command."
+    local l; l="Codex prerequisite: ERROR. This host blocks Codex's sandbox ($(_nyia_codex_host_reason "${1-}")): in safe mode Codex will run no command." || true
     if [[ -t 2 ]]; then printf '\033[31m%s\033[0m\n' "$l" >&2; else printf '%s\n' "$l" >&2; fi   # red on a terminal (R6)
     printf '%s\n' "  Nyia's AppArmor profile lets Codex's sandbox create its user namespace and its mounts inside the container." \
                   "  What it changes on your host: docs/CONFIGURATION.md, section \"Codex on hosts that restrict user namespaces\"." >&2
@@ -1177,7 +1423,7 @@ _nyia_codex_req_warn_host() {   # <way S|P>
 
 # Rule 9, way S: a host that blocks the sandbox and the effective strategy bwrap. One complete fix per case.
 _nyia_codex_req_fail_blocked() {   # <requested> <profile state> <source> <host state>
-    local set="codex_sandbox=bwrap (set by: $(_nyia_codex_src_words "${3-}"))"
+    local set; set="codex_sandbox=bwrap (set by: $(_nyia_codex_src_words "${3-}"))" || true
     {
         echo "Codex prerequisite: FAIL. This host blocks the sandbox that Codex needs ($(_nyia_codex_host_reason "${4-}")). A codex screen proves that sandbox when it starts, so this launch would be refused later."
         case "${1-}:${2-}" in
@@ -1256,14 +1502,18 @@ write_config_value() {
     fi
 
     if [[ -f "$file_path" ]]; then
-        # Check if key already exists in file
-        if grep -q "^${key}=" "$file_path" 2>/dev/null; then
+        # Check if key already exists in file. The network policy may stand there only once, in one form, or no launch
+        # starts (_nyia_egress_lines_ok): so a line written by hand in another form is replaced, and a second one goes.
+        local has="^${key}=" once=""
+        if [[ "$key" == NYIA_NETWORK_EGRESS_POLICY ]]; then has="^[[:space:]]*(export[[:space:]]+)?${key}([^A-Za-z0-9_]|\$)"; once=1; fi
+        if grep -qE "$has" "$file_path" 2>/dev/null; then
             # Update existing key — use safe line-by-line rewrite (no sed -i portability issues)
             local temp_file
             temp_file="$(mktemp)"
             while IFS= read -r line || [[ -n "$line" ]]; do
-                if [[ "$line" =~ ^${key}= ]]; then
-                    echo "${key}=\"${value}\""
+                if [[ "$line" =~ $has ]]; then
+                    [[ "$once" == 2 ]] || echo "${key}=\"${value}\""
+                    [[ -z "$once" ]] || once=2
                 else
                     echo "$line"
                 fi
@@ -1378,6 +1628,13 @@ read_effective_config_value() {
             local src="${result#*	}"
             _nyia_config_view_line "$val" "$src"
             ;;
+        NYIA_OPENCODE_DEFAULT_MODELS)
+            local result
+            result=$(_resolve_whatsup_config "NYIA_OPENCODE_DEFAULT_MODELS" "$NYIA_DEFAULT_OPENCODE_DEFAULT_MODELS" "$project_path")
+            local val="${result%%	*}"
+            local src="${result#*	}"
+            _nyia_config_view_line "$val" "$src"
+            ;;
         NYIA_OUTPUT_EMOJI)
             local result
             result=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
@@ -1439,6 +1696,12 @@ read_effective_config_value() {
             local val="${result%%	*}"
             local src="${result#*	}"
             _nyia_config_view_line "$val" "$src"
+            ;;
+        NYIA_AUDIT_LOG)
+            # Plan 461: GLOBAL only (no project_path): a project file cannot switch the audit off.
+            local result
+            result=$(_resolve_whatsup_config "NYIA_AUDIT_LOG" "$NYIA_DEFAULT_AUDIT_LOG" "")
+            _nyia_config_view_line "${result%%	*}" "${result#*	}"
             ;;
         NYIA_SCREEN_MODEL)
             # Plan 444 R4: per assistant, global only. Without an assistant there is no single value.
@@ -1521,6 +1784,16 @@ resolve_config_value_raw() {
             r=$(_resolve_whatsup_config "NYIA_ADDONS_ENABLED" "$NYIA_DEFAULT_ADDONS_ENABLED" "$project_path")
             echo "${r%%	*}"
             ;;
+        NYIA_AUDIT_LOG)
+            local r
+            r=$(_resolve_whatsup_config "NYIA_AUDIT_LOG" "$NYIA_DEFAULT_AUDIT_LOG" "")   # Plan 461: global only
+            echo "${r%%	*}"
+            ;;
+        NYIA_OPENCODE_DEFAULT_MODELS)
+            local r
+            r=$(_resolve_whatsup_config "NYIA_OPENCODE_DEFAULT_MODELS" "$NYIA_DEFAULT_OPENCODE_DEFAULT_MODELS" "$project_path")
+            echo "${r%%	*}"
+            ;;
         NYIA_OUTPUT_EMOJI)
             local r
             r=$(_resolve_whatsup_config "NYIA_OUTPUT_EMOJI" "$NYIA_DEFAULT_OUTPUT_EMOJI" "$project_path")
@@ -1563,6 +1836,7 @@ resolve_config_value_raw() {
 # ignored, without the value. Read by a --reviewer launch only (lib/reviewer-launcher.sh), handed to
 # each container that screens with that supplier as NYIA_MESH_SCREEN_MODEL. The shape is the screen
 # engine's MESH_SCREEN_MODEL_RE (lib/mesh-sentinel.sh), kept equal by a test.
+# shellcheck disable=SC2034  # read by lib/config-commands.sh
 readonly NYIA_SCREEN_MODEL_ASSISTANTS="claude codex"
 
 # nyia_screen_model_value_ok <value> — an id or alias of the engine's shape, or `default`. LC_ALL=C: under
@@ -1743,6 +2017,30 @@ _resolve_team_dir_config() {
     printf '%s\t%s\n' "$dir" "$source_label"
 }
 
+
+# The "Team Directory" section of `nyia status`, shared by the dev and the installed dispatcher.
+nyia_show_team_status() {
+    local team_result
+    team_result=$(_resolve_team_dir_config)
+    local team_path="${team_result%%$'\t'*}"
+    echo "Team Directory:"
+    if [[ -n "$team_path" ]]; then
+        echo "  Path: $team_path"
+        if [[ -d "$team_path" ]]; then
+            local skill_count=0 agent_count=0 prompt_count=0
+            [[ -d "$team_path/skills" ]] && skill_count=$(find "$team_path/skills" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+            [[ -d "$team_path/agents" ]] && agent_count=$(find "$team_path/agents" -mindepth 1 -maxdepth 1 -type f ! -name '.*' 2>/dev/null | wc -l)
+            [[ -d "$team_path/prompts" ]] && prompt_count=$(find "$team_path/prompts" -mindepth 1 -maxdepth 1 -type f ! -name '.*' 2>/dev/null | wc -l)
+            echo "  Status: Available"
+            echo "  Skills: $skill_count, Agents: $agent_count, Prompts: $prompt_count"
+        else
+            echo "  Status: Directory not found"
+        fi
+    else
+        echo "  Not configured (use: nyia config global team_dir=/path/to/shared)"
+    fi
+    echo ""
+}
 
 # Unified resolver for NYIA_WORKSPACE_SYNC
 # Precedence: workspace.conf directive > global config > default (false)

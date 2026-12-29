@@ -95,7 +95,7 @@ echo "$RULESET" | nft -f - || _fatal "nft failed to apply the egress ruleset"
 # inheritable + ambient cap sets and set no-new-privs so the drop is robust even if a
 # future image adds file capabilities to a binary on the exec path.
 # The session's HOME: the image runs as root, and setpriv keeps the environment (VM 2026-11-03 D1).
-export HOME="$(egress_target_home "$NYIA_TARGET_UID")"
+HOME="$(egress_target_home "$NYIA_TARGET_UID")" || true; export HOME
 exec setpriv \
     --reuid "$NYIA_TARGET_UID" --regid "$NYIA_TARGET_GID" --clear-groups \
     --bounding-set=-net_admin --inh-caps=-all --ambient-caps=-all --no-new-privs \

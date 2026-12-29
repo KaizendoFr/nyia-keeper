@@ -6,7 +6,8 @@ How Nyia Keeper manages Git branches for AI-assisted development.
 
 By default, Nyia Keeper works on your **current branch** — no new branch is created. If you're on a protected branch (main/master), it prompts you for a branch name.
 
-**Key principle**: AI work is never done directly on protected branches (main, master, plus any you configure).
+**Key principle**: Nyia asks for a work branch when you launch on a protected branch. It checks once, at launch.
+Protected branches are main, master, plus any you configure.
 
 **Why it's a hard requirement.** This isn't only about undoing the AI — it's a forcing function for
 *you*: git every time, on a work branch, protected branches guarded from the start, so an inattentive
@@ -173,7 +174,8 @@ nyia-claude --work-branch feature/api --create
 
 ## Protected Branches
 
-Nyia Keeper prevents direct work on protected branches.
+At launch, Nyia Keeper asks before it starts a session on a protected branch. The check runs once, at
+launch: inside the session nothing stops a `git checkout main` followed by a commit.
 
 ### Hardcoded (always protected)
 

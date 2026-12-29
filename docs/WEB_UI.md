@@ -9,7 +9,7 @@ normal assistant container, beside the terminal session. You use it in a browser
 | OpenCode V2 (`nyia-opencodev2`) | works (see "OpenCode V2" below) |
 | codex, vibe, OpenCode V1 | not supported |
 
-OpenCode V2 (`nyia-opencodev2`) is in the Nyia Keeper dev checkout only: an installed release does not have this command yet.
+OpenCode V2 (`nyia-opencodev2`) is part of the release, beside OpenCode V1.
 
 ## Start
 

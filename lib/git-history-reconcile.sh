@@ -96,9 +96,51 @@ _ghr_copy_has_pointer() {
     return 1
 }
 
-# _ghr_pending_in_copy <real_repo> <copy> — the SHAs the copy's HEAD reaches that the real repo lacks.
+# _ghr_stash_entries <copy> — every stash entry (Plan 510 R5), one sha per line. WHY the log file too: `git
+# reflog show` leaves out an entry whose object is gone and says nothing; from the file it makes the walk fail.
+_ghr_stash_entries() {
+    local copy="$1" file="$1/.git/logs/refs/stash" listed="" old new rest rc=0
+    nyia_host_git "$copy" rev-parse -q --verify refs/stash >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        listed="$(nyia_host_git "$copy" log -g --format=%H refs/stash -- 2>/dev/null)" || return 3
+        listed+=$'\n'"$(nyia_host_git "$copy" rev-parse --verify refs/stash 2>/dev/null)" || return 3
+    elif [[ "$rc" -ne 1 ]]; then
+        return 3
+    fi
+    if [[ -e "$file" ]]; then
+        [[ -r "$file" ]] || return 3
+        while read -r old new rest || [[ -n "$old" ]]; do
+            [[ "$new" =~ ^[0-9a-f]{40,64}$ ]] || return 3
+            [[ "$new" =~ ^0+$ ]] || listed+=$'\n'"$new"
+        done < "$file"
+    fi
+    printf '%s\n' "$listed" | awk 'NF && !seen[$0]++'
+}
+
+# _ghr_unreached <real_repo> <shas> — those that no ref of the real repository reaches (Plan 510 R6: an
+# object that is there proves nothing, a failed import leaves it too). Two git calls, not one per commit.
+_ghr_unreached() {
+    local real="$1" shas="$2" answer sha kind have="" lost="" n=0
+    [[ -n "$shas" ]] || return 0
+    answer="$(printf '%s\n' "$shas" | nyia_host_git "$real" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null)" || return 3
+    while read -r sha kind; do
+        [[ -n "$sha" ]] || continue
+        n=$((n + 1))
+        if [[ "$kind" == commit ]]; then have+="$sha"$'\n'; else echo "$sha"; fi
+    done <<< "$answer"
+    [[ "$n" -eq "$(printf '%s\n' "$shas" | grep -c .)" ]] || return 3   # an answer cut short is no answer
+    [[ -n "$have" ]] || return 0
+    lost="$(printf '%s' "$have" | nyia_host_git "$real" rev-list --stdin --not --all 2>/dev/null)" || return 3
+    [[ -z "$lost" ]] || printf '%s\n' "$lost"
+}
+
+# _ghr_pending_in_copy <real_repo> <copy> [detail file] — Plan 510 R5: the ONE list of what is pending: every
+# commit that the copy's branches, HEAD or any stash entry reach and no ref of the real repository reaches,
+# newest first, without the helper commits git makes for a stash. 3 = it cannot be worked out. The walk in
+# the copy gets no name or id of the real repository: it ends at the shallow boundary.
+# The detail file gets "kind<TAB>name<TAB>count<TAB>sha" lines: where the pending commits are.
 _ghr_pending_in_copy() {
-    local real="$1" copy="$2" sha shas rc=0
+    local real="$1" copy="$2" detail="${3:-}" rc=0 stash all others parents unreached sha rest p
     local -x GIT_NO_REPLACE_OBJECTS=1   # box-written replace refs must not steer host git
     # A host git call that FAILS is unknown (3), never "nothing pending" (Plan 450 round 3, RV3-1).
     nyia_host_git_inspect "$copy" >/dev/null 2>&1 || return 3
@@ -106,22 +148,81 @@ _ghr_pending_in_copy() {
     # A Nyia-built shallow always has a commit at HEAD: rc 1 means an unreadable or emptied branch ref
     # (the box wrote it), so it is unknown too, never "no commit" (Plan 450 round 4, RV4-1).
     [[ "$rc" -eq 0 ]] || return 3
-    shas="$(nyia_host_git "$copy" rev-list HEAD 2>/dev/null)" || return 3
+    stash="$(_ghr_stash_entries "$copy")" || return 3
+    all="$(printf '%s' "${stash:+$stash$'\n'}" | nyia_host_git "$copy" rev-list --stdin HEAD --all 2>/dev/null)" || return 3
+    unreached="$(_ghr_unreached "$real" "$all")" || return 3
+    local -A pending=() helper=()
+    while IFS= read -r sha; do [[ -z "$sha" ]] || pending["$sha"]=1; done <<< "$unreached"
+    if [[ -n "$stash" && -n "$unreached" ]]; then
+        # Parents 2 and 3 of a stash entry hold its index and untracked files, unless a branch has them too.
+        parents="$(printf '%s\n' "$stash" | nyia_host_git "$copy" rev-list --no-walk --parents --stdin 2>/dev/null)" || return 3
+        others="$(nyia_host_git "$copy" rev-list HEAD --exclude=refs/stash --all 2>/dev/null)" || return 3
+        while read -r _ _ rest; do
+            for p in $rest; do helper["$p"]=1; done
+        done <<< "$parents"
+        while IFS= read -r sha; do [[ -z "$sha" ]] || unset "helper[$sha]"; done <<< "$others"
+        for sha in ${helper[@]+"${!helper[@]}"}; do unset "pending[$sha]"; done
+    fi
     while IFS= read -r sha; do
-        [[ -z "$sha" ]] && continue
-        nyia_host_git "$real" cat-file -e "${sha}^{commit}" 2>/dev/null || echo "$sha"
-    done <<< "$shas"
+        [[ -n "$sha" && -n "${pending[$sha]+x}" ]] && echo "$sha"
+    done <<< "$all"
+    [[ -z "$detail" ]] || _ghr_pending_detail "$copy" "$stash" > "$detail" || return 3
     return 0
 }
 
-# _ghr_scan_child <real> <shallow> <copy dir> — runs in the timed child: copy, isolation check, pending SHAs.
+# _ghr_pending_detail <copy> <stash shas> — called by _ghr_pending_in_copy (its `pending` set is in scope).
+# A ref whose tip is not pending has nothing pending: a real ref that reaches it reaches all before it.
+_ghr_pending_detail() {
+    local copy="$1" stash="$2" refs ref tip peeled head="" rc=0 sha
+    head="$(nyia_host_git "$copy" symbolic-ref -q HEAD 2>/dev/null)" || rc=$?
+    [[ "$rc" -le 1 ]] || return 3
+    if [[ -z "$head" ]]; then
+        tip="$(nyia_host_git "$copy" rev-parse --verify HEAD 2>/dev/null)" || return 3
+        _ghr_detail_line "$copy" detached HEAD "$tip" || return 3
+    fi
+    refs="$(nyia_host_git "$copy" for-each-ref --format='%(refname) %(objectname) %(*objectname)' 2>/dev/null)" || return 3
+    while read -r ref tip peeled; do
+        [[ -n "$ref" && "$ref" != refs/stash ]] || continue
+        if [[ "$ref" == refs/heads/* ]]; then _ghr_detail_line "$copy" branch "${ref#refs/heads/}" "$tip" || return 3
+        else _ghr_detail_line "$copy" other "$ref" "${peeled:-$tip}" || return 3; fi
+    done <<< "$refs"
+    while IFS= read -r sha; do
+        [[ -n "$sha" && -n "${pending[$sha]+x}" ]] && printf 'stash\t-\t1\t%s\n' "$sha"
+    done <<< "$stash"
+    return 0
+}
+
+_ghr_detail_line() {   # <copy> <kind> <name> <tip> — one line, only when the tip is pending
+    local list sha n=0
+    [[ -n "${pending[$4]+x}" ]] || return 0
+    list="$(nyia_host_git "$1" rev-list "$4" 2>/dev/null)" || return 3
+    while IFS= read -r sha; do [[ -n "$sha" && -n "${pending[$sha]+x}" ]] && n=$((n + 1)); done <<< "$list"
+    printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$n" "$4"
+}
+
+# _ghr_print_detail <detail file> — Plan 510 R5: one line per branch, one for a detached HEAD, one with the
+# number of stash entries. Names are box-written: shown escaped.
+_ghr_print_detail() {
+    local kind name n sha stashes=0
+    while IFS=$'\t' read -r kind name n sha; do
+        case "$kind" in
+            branch) echo "    on branch $(nyia_show_config_text "$name"): $n commit(s)" ;;
+            detached) echo "    on a detached HEAD: $n commit(s)" ;;
+            other) echo "    on $(nyia_show_config_text "$name"): $n commit(s)" ;;
+            stash) stashes=$((stashes + 1)) ;;
+        esac
+    done < "$1"
+    [[ "$stashes" -eq 0 ]] || echo "    stash entries: $stashes"
+}
+
+# _ghr_scan_child <real> <shallow> <copy dir> [detail file] — runs in the timed child: copy, isolation check, pending SHAs.
 # The copy dir is made (and removed) by the parent: a child killed by the timeout leaves nothing behind.
 _ghr_scan_child() {
     local copy="$3" rc=0
     [[ -d "$copy" ]] || return 3
     _ghr_make_copy "$2" "$copy" || return $?
     verify_protected_shallow_git "$copy" >/dev/null 2>&1 || return 4
-    _ghr_pending_in_copy "$1" "$copy" || rc=3
+    _ghr_pending_in_copy "$1" "$copy" "${4:-}" || rc=3
     return "$rc"
 }
 
@@ -137,21 +238,21 @@ _ghr_run_timed() {
     case "$rc" in 0|3|4) return "$rc" ;; *) return 3 ;; esac
 }
 
-# _ghr_scan <real_repo> <shallow_dir> — prints the pending SHAs (newest first). rc 0 = checked, 3 = unknown
+# _ghr_scan <real_repo> <shallow_dir> [detail file] — prints the pending SHAs (newest first). rc 0 = checked, 3 = unknown
 # (nothing may be assumed: keep the shallow, authorize no rebuild), 4 = not isolated. No shallow = 0.
 _ghr_scan() {
     [[ -d "$2/.git" || -L "$2/.git" ]] || return 0
     local tmp rc=0
     tmp="$(mktemp -d)" || return 3
-    _ghr_run_timed _ghr_scan_child "$1" "$2" "$tmp" || rc=$?
+    _ghr_run_timed _ghr_scan_child "$1" "$2" "$tmp" "${3:-}" || rc=$?
     rm -rf -- "$tmp"
     return "$rc"
 }
 
 # detect_pending_shallow_commits <real_repo> <shallow_dir>
-# Prints (newest-first) the SHAs present in the shallow's HEAD but NOT in the real repo — the assistant's
-# un-reconciled commits. Prints nothing when there is no shallow, nothing is pending, or the shallow cannot
-# be read safely (callers that must tell those apart use _ghr_scan). Checks object presence, not ancestry.
+# Prints (newest-first) the assistant's un-reconciled commits (see _ghr_pending_in_copy). Prints nothing when
+# there is no shallow, nothing is pending, or the shallow cannot be read safely (callers that must tell those
+# apart use _ghr_scan).
 detect_pending_shallow_commits() {
     _ghr_scan "$1" "$2" || true
 }
@@ -230,8 +331,9 @@ _ghr_imports() {
 # _ghr_status_shallow <project> <shallow> <label> — one shallow's lines. Sets _GHR_OPEN=1 when something
 # is pending or unknown (the caller's "none" line depends on it).
 _ghr_status_shallow() {
-    local out rc=0 count
-    out="$(_ghr_scan "$1" "$2")" || rc=$?
+    local out rc=0 count detail
+    detail="$(mktemp)" || detail=""   # no detail file = no lines per branch; the check itself still runs
+    out="$(_ghr_scan "$1" "$2" "$detail")" || rc=$?
     echo "  $3 $2"
     if [[ "$rc" -ne 0 ]]; then
         echo "  Pending: unknown (the check failed, timed out or the session is not isolated; nothing is deleted or rebuilt)"
@@ -239,37 +341,22 @@ _ghr_status_shallow() {
     elif [[ -n "$out" ]]; then
         count=$(printf '%s\n' "$out" | grep -c .)
         echo "  Pending: $count un-reconciled commit(s) in the protected session"
+        [[ -z "$detail" ]] || _ghr_print_detail "$detail"
         echo "  Review:  nyia git-history reconcile"
         _GHR_OPEN=1
     elif [[ "$3" == Moved:* ]]; then
         _ghr_rm_hint "$2" "$1"
     fi
+    rm -f -- "$detail"
 }
 
-# _ghr_all_in_real <dir> <real_repo> — 0 only when every commit any ref of <dir> reaches (rev-list --all,
-# stash included) is in the real repo. Checked on a private copy; anything unclear = 1 (no rm line).
-_ghr_all_in_real_child() {
-    local real="$1" copy="$3" sha shas
-    local -x GIT_NO_REPLACE_OBJECTS=1
-    [[ -d "$copy" ]] || return 3
-    _ghr_make_copy "$2" "$copy" || return 3
-    verify_protected_shallow_git "$copy" >/dev/null 2>&1 || return 3
-    # A failed git call is "not all in real" (no rm line), never an empty list (RV3-1).
-    nyia_host_git_inspect "$copy" >/dev/null 2>&1 || return 3
-    shas="$(nyia_host_git "$copy" rev-list --all 2>/dev/null)" || return 3
-    while IFS= read -r sha; do
-        [[ -z "$sha" ]] && continue
-        nyia_host_git "$real" cat-file -e "${sha}^{commit}" 2>/dev/null || return 3
-    done <<< "$shas"
-    return 0
-}
+# _ghr_all_in_real <dir> <real_repo> — 0 only when the check ran and nothing in <dir> is pending; anything
+# unclear = 1 (no rm line).
 _ghr_all_in_real() {
-    local tmp rc=0
-    [[ -n "$2" ]] || return 1
-    tmp="$(mktemp -d)" || return 1
-    _ghr_run_timed _ghr_all_in_real_child "$2" "$1" "$tmp" >/dev/null 2>&1 || rc=$?
-    rm -rf -- "$tmp"
-    return "$rc"
+    local out
+    [[ -n "$2" && -d "$1/.git" ]] || return 1
+    out="$(_ghr_scan "$2" "$1" 2>/dev/null)" || return 1
+    [[ -z "$out" ]]
 }
 
 # _ghr_rm_hint <dir> <real_repo> — the exact command the USER may run to free a set-aside dir that holds nothing
@@ -277,7 +364,7 @@ _ghr_all_in_real() {
 # with %q: it is built from names a project controls.
 _ghr_rm_hint() {
     local q
-    # Only when no ref of the copy (branches, tags, stash) holds a commit the real repo lacks.
+    # Only when nothing in it is pending (Plan 510 R6).
     _ghr_all_in_real "$1" "${2:-}" || return 0
     printf -v q '%q' "$1"
     printf '  Nothing pending here. If no session still uses it, you can free the space yourself: rm -rf -- %s\n' "$q" | _ghr_clean
@@ -311,7 +398,7 @@ _ghr_aside_report() {
     for d in ${disc[@]+"${disc[@]}"}; do
         rc=0; out="$(_ghr_scan "$1" "$d")" || rc=$?
         if [[ "$rc" -ne 0 ]]; then echo "  Discarded $d: could not be checked, kept"
-        elif [[ -n "$out" ]]; then echo "  Discarded $d: still holds commits the real repo lacks, kept"
+        elif [[ -n "$out" ]]; then echo "  Discarded $d: still holds commits that no ref of the real repository reaches, kept"
         else _ghr_rm_hint "$d" "$1"; fi
     done
 }
@@ -385,10 +472,12 @@ _ghr_review_one() {
     # real tip). $pending stays unquoted so each SHA is a separate rev.
     nyia_host_git "$copy" log --oneline --no-decorate --no-walk $pending 2>/dev/null | _ghr_clean | sed 's/^/  /'
     echo ""
-    real_tip=$(nyia_host_git "$project" rev-parse "refs/heads/$branch" 2>/dev/null)
+    real_tip=$(nyia_host_git "$project" rev-parse --verify -q "refs/heads/$branch" 2>/dev/null)
     if [[ -n "$real_tip" ]]; then
         echo "Diff vs real $(nyia_show_config_text "$branch") ($real_tip):"
-        { nyia_host_git "$copy" diff "${real_tip}..HEAD" 2>/dev/null | _ghr_clean; [[ "${PIPESTATUS[0]}" -eq 0 ]]; } \
+        # A changed submodule pointer must show (the wrapper hides submodules by default). `dirty` compares
+        # commits only, so git never enters the nested repository (Plan 499 R5).
+        { nyia_host_git "$copy" diff --submodule=short --ignore-submodules=dirty "${real_tip}..HEAD" 2>/dev/null | _ghr_clean; [[ "${PIPESTATUS[0]}" -eq 0 ]]; } \
             || echo "  (real tip not in shallow — history diverged on the host)"
     fi
     echo ""
@@ -438,6 +527,30 @@ _ghr_next_step() {
     local qr="${ref@Q}"
     printf '  git merge %s\n' "$qr" | _ghr_clean
     echo "  git cherry-pick <sha>   # individual commits"
+}
+
+# _ghr_by_hand <project> <shallow> <detail file> — Plan 510 R5a: what the apply did not import, each with the
+# command that brings it over into a new branch nyia-kept/... (a ref must reach it to count as imported).
+# Names and paths are box- or project-controlled: %q for the shell. GIT_NO_LAZY_FETCH: the folder is
+# box-written; its upload-pack must not fetch a missing object with a program its config names.
+_ghr_by_hand() {
+    local kind name n sha qp qd qn head=0 new what
+    printf -v qp '%q' "$1"; printf -v qd '%q' "$2/.git"
+    while IFS=$'\t' read -r kind name n sha; do
+        case "$kind" in
+            branch) what="branch $(nyia_show_config_text "$name") ($n commit(s))"; new="nyia-kept/$name-${sha:0:12}" ;;
+            detached) what="detached HEAD ($n commit(s))"; new="nyia-kept/detached-${sha:0:12}" ;;
+            other) what="$(nyia_show_config_text "$name") ($n commit(s))"; new="nyia-kept/ref-${sha:0:12}" ;;
+            stash) what="stash entry ${sha:0:12}"; new="nyia-kept/stash-${sha:0:12}" ;;
+            *) continue ;;
+        esac
+        [[ "$head" -eq 1 ]] || { echo ""; echo "Not imported, still pending. To bring each one over by hand:"; head=1; }
+        printf -v qn '%q' "$new"
+        echo "  $what"
+        printf '    GIT_NO_LAZY_FETCH=1 git -C %s fetch --no-tags %s %s && git -C %s branch %s %s\n' \
+            "$qp" "$qd" "$sha" "$qp" "$qn" "$sha" | _ghr_clean
+        [[ "$kind" != stash ]] || printf '    then, to take the stashed changes: git -C %s stash apply %s\n' "$qp" "$sha" | _ghr_clean
+    done < "$3"
 }
 
 # _ghr_apply_one <project> <copy> <label> — import the copy's HEAD. 0 = imported, 1 = failed (said why).
@@ -522,24 +635,41 @@ _ghr_reconcile_one() {
         nyia_host_git_inspect "$copy" >/dev/null 2>&1 || true
         echo "git-history: cannot resolve shallow branch${NYIA_HG_REASON:+: $NYIA_HG_REASON}" >&2
         rm -rf -- "$copy"; return 1; }
-    pending="$(_ghr_pending_in_copy "$project" "$copy")" || {
-        echo "git-history: could not check the protected session at $s for pending commits (unknown, not none); it was left as it is." >&2
-        rm -rf -- "$copy"; return 1; }
+    local detail="$copy/pending-detail"
+    pending="$(_ghr_pending_in_copy "$project" "$copy" "$detail")" || {
+        _ghr_unknown "$s"; rm -rf -- "$copy"; return 1; }
     if [[ -n "$pending" ]]; then
         _GHR_FOUND=1
         if [[ "$mode" == review ]]; then
             _git_history_review "$project" "$s" "$branch" "$pending" "$copy" "$label"
-            echo "To import (non-destructive):  nyia git-history reconcile --apply"
+            echo "Where they are:"
+            _ghr_print_detail "$detail"
+            echo "To import the current branch (non-destructive):  nyia git-history reconcile --apply"
             echo "To set them aside:            nyia git-history reconcile --discard   (kept on disk, never deleted)"
         else
             local lock
             lock="$(_git_history_lock "$s")" || { rm -rf -- "$copy"; return 1; }
-            _ghr_apply_one "$project" "$copy" "$s" || rc=1
+            # Only the current branch is imported; a detached HEAD is not one (R5a).
+            if grep -qF -- "branch"$'\t'"$branch"$'\t' "$detail"; then
+                _ghr_apply_one "$project" "$copy" "$s" || rc=1
+            else
+                echo "Nothing to import from the current branch of the protected session $s."
+            fi
+            # Asked again after the import: what a ref now reaches is no longer pending.
+            if pending="$(_ghr_pending_in_copy "$project" "$copy" "$detail")"; then
+                _ghr_by_hand "$project" "$s" "$detail"
+            else
+                _ghr_unknown "$s"; rc=1
+            fi
             _git_history_unlock "$lock"
         fi
     fi
     rm -rf -- "$copy"
     return "$rc"
+}
+
+_ghr_unknown() {   # <shallow>
+    echo "git-history: could not check the protected session at $1 for pending commits (unknown, not none); it was left as it is." >&2
 }
 
 # Discard = move every shallow aside under a name the scans skip. Plan 450 R1: Nyia never deletes one, so

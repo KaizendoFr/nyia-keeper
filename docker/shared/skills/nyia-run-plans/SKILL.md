@@ -42,14 +42,15 @@ Based on conflict analysis, propose:
 - **Parallel batches**: which plans run simultaneously
 - **Sequenced plans**: which must run after others (and why)
 - **Verification strategy**: run tests once after all plans, or per-batch
-- **Isolation method**: worktree-isolated subagents for parallel plans
+- **Isolation method**: one worktree per parallel plan, made with `git worktree add` (section E)
 
 Get user approval before proceeding.
 
 ## D) Preflight
 
 Before any execution:
-1. Verify clean git state (`git status` — no uncommitted changes)
+1. Verify clean git state (`git status --porcelain -- . ':(exclude,glob).nyiakeeper/**/plans/*/reviews/.publish.lock'`
+   prints nothing: no uncommitted changes)
 2. Capture current branch name (restore point)
 3. Confirm each plan has `Status: Ready` in its `plans/NNN-slug/plan.md` (`.nyiakeeper/todo.md` is the generated inventory; if stale, read the `Status:` lines directly)
 4. If dirty worktree or uncommitted changes, STOP and ask user to commit or stash
@@ -57,7 +58,8 @@ Before any execution:
 ## E) Execute
 
 For each parallel batch:
-1. Launch one worktree-isolated subagent per plan, with its model named (see "Subagent model" below)
+1. Make one worktree per plan: `git worktree add -b <new branch> <folder>`. The files that Nyia hides are placeholders
+   there: never edit them. Then launch one subagent per plan, told to work in that folder only, with its model named (see "Subagent model" below)
 2. Each subagent: read the plan, implement all steps, commit in worktree
 3. Wait for all subagents in the batch to complete
 4. Present results — NEVER auto-merge without explicit user approval

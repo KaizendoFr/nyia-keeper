@@ -27,10 +27,11 @@ API_KEY_ENV="MISTRAL_API_KEY"
 
 # === RAG SETTINGS ===
 # Embedding model for codebase search (requires Ollama on host)
-# Options: nomic-embed-text (768d, fast), mxbai-embed-large (1024d, accurate)
+# Default model: nomic-embed-text (768d, fast)
 # To use: nyia-vibe --rag
 # Install model: ollama pull nomic-embed-text
-NYIA_RAG_MODEL="nomic-embed-text"
+# Unset: the value of `nyia config global rag_model=...` applies (default nomic-embed-text).
+# NYIA_RAG_MODEL="nomic-embed-text"
 
 
 # === DISPLAY METADATA (Plan 35 — shown by `nyia list`) ===

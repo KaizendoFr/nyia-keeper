@@ -54,36 +54,6 @@ append_decision() {
     printf '%s' "$entry" >> "$f"   # single write (S4): small append is atomic on the supported local FS
 }
 
-# read_decisions <N> — print plan N's decisions.md; non-zero if none.
-read_decisions() {
-    local n="$1" f
-    f="$(decisions_file "$n")" || return 1
-    [[ -f "$f" ]] || return 1
-    cat "$f"
-}
-
-# add_decision_cli <N> --by X --topic T --question Q [--options O] --decision D [--supersedes S]
-#   The safe WRITE path (library only — the user-facing `decision add` command was removed by Plan 337; the
-#   file format in docs/PLAN_FILE_CONTRACT.md is the contract): parse named flags and dispatch to the
-#   hardened append_decision (required-field + actor + ISO-date validation, secret redaction, injection-proof
-#   grammar). Unknown flags are rejected; missing required fields are rejected by append_decision.
-add_decision_cli() {
-    local n="$1"; shift 2>/dev/null || true
-    local by="" topic="" q="" opts="" dec="" sup=""
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --by)         by="$2";    shift 2 ;;
-            --topic)      topic="$2"; shift 2 ;;
-            --question)   q="$2";     shift 2 ;;
-            --options)    opts="$2";  shift 2 ;;
-            --decision)   dec="$2";   shift 2 ;;
-            --supersedes) sup="$2";   shift 2 ;;
-            *) printf 'add_decision_cli: unknown option %s\n' "$1" >&2; return 2 ;;
-        esac
-    done
-    append_decision "$n" "$by" "$topic" "$q" "$opts" "$dec" "$sup"
-}
-
 # _emit_decision — render one parsed entry to stdout, honoring the --by / --since filters.
 #   Uses the caller's locals (id/date/by/topic/q/dec/sup, want_by/since). Returns without printing if filtered.
 _emit_decision() {
@@ -109,7 +79,7 @@ _emit_decision() {
 # carry escape sequences): non-printables stripped, truncated to 60 chars.
 _dec_warn_line() {
     local t; t="$(LC_ALL=C tr -d '\000-\037\177' <<<"$3")"; t="${t:0:60}"
-    printf 'warning: malformed entry at %s:%s: %s\n' "$1" "$2" "$t" >&2
+    printf 'warning: malformed entry at %s:%s: %s\n' "$(nyia_show_config_text "$1")" "$2" "$t" >&2
 }
 
 # render_decisions <file> [--by <actor>] [--since <ISO-date>] — read-only, TOLERANT (Plan 337). Print each
@@ -156,7 +126,7 @@ show_decisions() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --by|--since) pass+=("$1" "$2"); shift 2 ;;
-            -*) printf 'show_decisions: unknown option %s\n' "$1" >&2; return 2 ;;
+            -*) printf 'Unknown option for nyia plans decisions: %s (see nyia plans --help)\n' "$1" >&2; return 2 ;;
             *) n="$1"; shift ;;
         esac
     done
@@ -174,13 +144,4 @@ show_decisions() {
     done
     [[ "$any" -eq 0 ]] && printf 'No decisions recorded in any plan.\n'
     return "$rc"
-}
-
-# count_decisions <N> — number of decision entries (0 if the file is absent/empty).
-count_decisions() {
-    local n="$1" f c
-    f="$(decisions_file "$n")" || return 1
-    [[ -f "$f" ]] || { echo 0; return 0; }
-    c="$(grep -c '^## D' "$f" 2>/dev/null)" || c=0   # grep -c exits 1 on zero matches → don't abort (S2)
-    echo "$c"
 }

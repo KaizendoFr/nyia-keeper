@@ -34,8 +34,8 @@ if [[ -n "${_NYIA_MESH_PROVENANCE_SH_LOADED:-}" ]]; then
 fi
 _NYIA_MESH_PROVENANCE_SH_LOADED=1
 
-# THE single round enumerator. Echoes "<n> <path>" per round, ascending. Exit 0 = a well-formed,
-# gap-free sequence (possibly empty); 1 = the set is STRUCTURALLY broken and must not be trusted.
+# THE single round enumerator. Echoes "<n> <path>" per round, ascending. Exit 0 = a well-formed
+# set (possibly empty, possibly with gaps, each named on stderr: see Plan 439 below); 1 = the set is STRUCTURALLY broken and must not be trusted.
 #
 # ⚠️ WHY A DIRECTORY SCAN AND NOT A SEQUENTIAL WALK. Three places used to enumerate rounds with three
 # different semantics, and two of them walked `while [[ -f round-$r.md ]]` — which stops at the first
@@ -455,7 +455,9 @@ _mesh_hmac_stdin() {
     command -v python3 >/dev/null 2>&1 || { _mesh_err "mesh sign: python3 not available - cannot HMAC without putting the key in argv"; return 1; }
     [[ -n "$_MESH_RUN_KEY" ]] || { _mesh_err "mesh sign: no run key loaded"; return 1; }
     exec {kfd}< <(printf '%s' "$_MESH_RUN_KEY")
-    out=$(python3 -c 'import hmac, hashlib, os, sys
+    # -I: without it Python looks for modules in the current directory first, so a hmac.py in the project ran
+    # here, on the host, and could read the key.
+    out=$(python3 -I -c 'import hmac, hashlib, os, sys
 key = os.read(3, 65536)
 sys.stdout.write(hmac.new(key, sys.stdin.buffer.read(), hashlib.sha256).hexdigest())' 3<&"$kfd" 2>/dev/null)
     exec {kfd}<&-

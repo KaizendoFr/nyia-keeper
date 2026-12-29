@@ -94,4 +94,3 @@ Prompt override files cannot remove the style. It is Nyia's base behaviour, not 
 ## Limits
 
 - The rules guide a model. They do not guarantee every answer.
-- Vibe: the composed prompt includes the style, but it does not reach the Vibe model yet.

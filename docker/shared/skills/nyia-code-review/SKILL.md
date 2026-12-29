@@ -47,6 +47,9 @@ write; run alone, this skill does one pass (H).
    a precondition stop, no round file): "plan N has no `## Requirements` bullets: add a
    `## Requirements` section with one `- R<n> ...` bullet per requirement, re-review the plan
    (plan autoreview), then run the review again". No round can be valid without them.
+   **Ids mixed or repeated** (some bullets carry an id and some do not, or an id is used twice): it prints
+   no id and says why on stderr → the same stop, before the self-check and before any reviewer, with that
+   reason: fix the ids in `## Requirements`, re-review the plan, run the review again.
 2. **Check.** Re-read each requirement and check it against the diff: the FULL implementation diff
    (under `/nyia-flow`: `git diff <base>..HEAD`, base from `approved.txt`; run alone: the plan's
    changed files, B.2).
@@ -96,14 +99,16 @@ conversation history.
 5. **Fallback.** The mapped model is refused or unavailable → the next model of that nature, and log
    `second reviewer: <model> refused, using <next>`. A background launch answers "launched" at once, even
    for a refused model: wait for the agent's completion notification before you read any review file;
-   a notification with status failed means refused. No model left, or every attempt refused →
+   a notification with status failed means refused. Codex: after `spawn_agent`, call `wait_agent` before
+   you end your turn, else Codex ends the sub-agent and its result is lost. No model left, or every attempt refused →
    **self-triage**: you run the review template yourself and log, word for word,
    `second reviewer: none, self-triage (<reason>)`. A self-triage is never presented as independent.
    The Agent result names no model (Plan 398 step 3): say "requested model", never "confirmed model".
 
 ### C.2 The reviewer prompt
 
-**Task prompt template:**
+**Task prompt template** (`{plan_dir}` = the folder of the plan's `plan.md`, under `.nyiakeeper/plans/` or
+`.nyiakeeper/shared/plans/`):
 
 ```
 You are a pragmatic code reviewer. Your job:
@@ -111,11 +116,11 @@ You are a pragmatic code reviewer. Your job:
 2. Read all changed files identified in the plan's Implementation Steps
 3. Cross-reference with `git diff --name-only` output if provided
 4. Review the code using these priorities: correctness, security, robustness, style (in that order)
-5. Write your review to: .nyiakeeper/plans/{N}-{slug}/reviews/code-review-plan-{N}.md (create reviews/ if missing)
+5. Write your review to: {plan_dir}/reviews/code-review-plan-{N}.md (create reviews/ if missing)
 
 CONSTRAINTS (strictly enforced):
 - You may READ any file in the repository
-- You may WRITE ONLY to .nyiakeeper/plans/{N}-{slug}/reviews/code-review-plan-{N}.md
+- You may WRITE ONLY to {plan_dir}/reviews/code-review-plan-{N}.md
 - Do NOT modify source files, tests, or any other files
 - Do NOT make git commits
 
@@ -150,7 +155,7 @@ Output format for the review file:
 ```
 and, from round 2 on, the list of must-fix items the implementer declined with their reasons (I.4).
 
-After the subagent completes, read `.nyiakeeper/plans/{N}-{slug}/reviews/code-review-plan-{N}.md` and present the findings to the user.
+After the subagent completes, read `{plan_dir}/reviews/code-review-plan-{N}.md` and present the findings to the user.
 
 **Fallback**: If no subagent tool is available, proceed directly to section D using the loaded context (self-triage, C.1 step 5).
 
@@ -177,9 +182,13 @@ nyia_plan_req_ids() {   # <plan.md> -> the requirement ids, one per line, sorted
     local -x LC_ALL=C req ids n
     req=$(sed -n '/^## Requirements/,/^## /p' "${1}" | sed '/^## /d')
     ids=$(printf '%s\n' "$req" | sed -nE 's/^- (\*\*)?(R[0-9]+[a-z]?)([^0-9a-z].*)?$/\2/p')
+    n=$(printf '%s\n' "$req" | grep -c '^- ')
     if [ -z "$ids" ]; then
-        n=$(printf '%s\n' "$req" | grep -c '^- ')
         [ "$n" -gt 0 ] && ids=$(seq 1 "$n" | sed 's/^/R/')
+    elif [ "$(printf '%s\n' "$ids" | wc -l)" -ne "$n" ]; then   # an unnumbered bullet would never be checked
+        echo "some requirement bullets carry an id and some do not" >&2; return 0
+    elif [ -n "$(printf '%s\n' "$ids" | sort | uniq -d)" ]; then
+        echo "a requirement id is used twice" >&2; return 0
     fi
     printf '%s\n' "$ids" | sed '/^$/d' | sort
 }

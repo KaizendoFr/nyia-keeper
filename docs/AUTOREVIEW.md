@@ -14,7 +14,7 @@ The reviewer is chosen when the session starts. It cannot be added later. Withou
 commands below stop at once and tell you so. See [CLI_REFERENCE.md](CLI_REFERENCE.md) for the flag.
 
 Every plan and every review is also read by a safety check before it moves. A plan that the check blocks
-never reaches the reviewer, and a review that it blocks never reaches you. The reason stays on your
+is never sent to the reviewer, and a review that it blocks never reaches you. The reason stays on your
 machine: run `nyia mesh why <task id>` there to read it.
 
 ## `/nyia-plan-autoreview N`: review the plan

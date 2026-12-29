@@ -15,11 +15,14 @@
 
 _nyia() {
     local -a commands global_flags
+    # Every key of nyia config (the same 22 as the help and the code; a test keeps them equal)
+    local config_keys="command_mode rag_model team_dir workspace_sync whatsup_enabled whatsup_auto_read auto_branch git_history_cutoff network_egress_policy auth_profile hide_footprint output_emoji addons_enabled opencode_default_models log_level language docs_language autoreview_max_rounds autoreview_second_opinion_after codex_sandbox role flavor screen_model audit_log"
     commands=(
-        'config:Configuration management (list, dump, view, get)'
+        'config:Show and set settings (view, get, project|global key=value)'
         'exclusions:Manage mount exclusions for security'
         'workspace:Multi-repository workspace of this project (init, edit, status)'
         'addon:Host add-ons: list, show and run team and own scripts'
+        'audit:The audit log: show, verify, status, stop'
         'protected-config:Config files of an assistant that are read-only in sessions'
         'profile:Manage per-assistant auth profiles'
         'git-history:Manage the git-history cutoff'
@@ -41,6 +44,7 @@ _nyia() {
         '--help:Show help information'
         '--verbose:Enable verbose output'
         '--version:Show installed version'
+        '-V:Show installed version'
         '--path:Work on different project directory'
     )
 
@@ -71,9 +75,31 @@ _nyia() {
                     list)
                         compadd -- --show-origin
                         ;;
+                    get)
+                        compadd -- ${=config_keys} --assistant --show-origin
+                        ;;
                     project|global)
-                        # Plan 453: log_level and its three values
-                        compadd -- --yes log_level=critical log_level=warning log_level=debug
+                        # Keys, and (after key=) the values of a key that has a fixed list.
+                        local _cur="${words[CURRENT]}" _key _vals=""
+                        if [[ "$_cur" == *=* ]]; then
+                            _key="${_cur%%=*}"
+                            case "$_key" in
+                                command_mode) _vals="safe full" ;;
+                                network_egress_policy) _vals="off restrict-local" ;;
+                                hide_footprint) _vals="off local" ;;
+                                output_emoji) _vals="off on" ;;
+                                audit_log) _vals="on off" ;;
+                                log_level) _vals="critical warning debug" ;;
+                                workspace_sync|whatsup_enabled|auto_branch|addons_enabled|opencode_default_models) _vals="true false" ;;
+                                whatsup_auto_read) _vals="kickoff never" ;;
+                                codex_sandbox) _vals="auto bwrap apparmor" ;;
+                                role) _vals="dev devops sysadmin dba general chief-of-staff" ;;
+                            esac
+                            compadd -- ${(@)${=_vals}/#/${_key}=}
+                        else
+                            compadd -- --yes
+                            compadd -S '=' -- ${=config_keys}
+                        fi
                         ;;
                 esac
             fi
@@ -86,6 +112,7 @@ _nyia() {
                     'status:Check exclusion system status'
                     'patterns:Show active patterns'
                     'lockdown:Scan project, generate exclude-everything config'
+                    'audit:Find secrets by content (Gitleaks), offer to hide those files'
                     'help:Show exclusions help'
                 )
                 _describe 'exclusions command' excl_cmds
@@ -97,6 +124,9 @@ _nyia() {
                     lockdown)
                         compadd -- --force --workspace
                         ;;
+                    audit)
+                        compadd -- --path --help
+                        ;;
                 esac
             fi
             ;;
@@ -106,6 +136,16 @@ _nyia() {
                 compadd -- list show run help
             elif (( CURRENT == 4 )) && [[ "${words[3]}" == run || "${words[3]}" == show ]]; then
                 compadd -- ${(f)"$(nyia addon list 2>/dev/null | cut -f1 | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$')"}
+            fi
+            ;;
+        audit)
+            # Plan 461: the audit log
+            if (( CURRENT == 3 )); then
+                compadd -- show verify status stop help
+            elif [[ "${words[3]}" == show && "${words[CURRENT-1]}" == --stream ]]; then
+                compadd -- keeper automate
+            elif [[ "${words[3]}" == show && "${words[CURRENT-1]}" != --launch ]]; then
+                compadd -- --stream --launch
             fi
             ;;
         workspace)
@@ -150,6 +190,22 @@ _nyia() {
             elif (( CURRENT >= 4 )) && [[ "${words[3]}" == "reconcile" ]]; then
                 compadd -- --apply --discard
             fi
+            ;;
+        plans)
+            if (( CURRENT == 3 )); then
+                compadd -- migrate status decisions help
+            elif (( CURRENT >= 4 )) && [[ "${words[3]}" == "migrate" ]]; then
+                compadd -- --dry-run --yes
+            fi
+            ;;
+        todo)
+            (( CURRENT == 3 )) && compadd -- --write --print
+            ;;
+        list)
+            (( CURRENT == 3 )) && compadd -- --compact
+            ;;
+        help)
+            (( CURRENT == 3 )) && compadd -- ${commands%%:*}
             ;;
         update)
             if (( CURRENT == 3 )); then
@@ -200,7 +256,11 @@ _nyia_assistant() {
         '--reviewer-strict:Abort unless every --reviewer peer comes up'
         '--reviewer-image:Image for the preceding --reviewer (same meaning as --image)'
         '--reviewer-flavor:Flavor for the preceding --reviewer (same meaning as --flavor)'
-        '--mcp-auth:Authenticate an OAuth MCP server (opencode, native Linux only)'
+        '--mcp-auth:Authenticate an OAuth MCP server (opencode and opencodev2, native Linux only)'
+        '--prompt:Start the session with this first prompt'
+        '-p:Start the session with this first prompt'
+        '--version:Show installed version'
+        '-V:Show installed version'
         '--image:Select specific Docker image'
         '--profile:Named auth profile (multiple accounts per assistant)'
         '--role:Role of this session (dev, devops, sysadmin, dba, general, chief-of-staff or your own)'
@@ -223,8 +283,10 @@ _nyia_assistant() {
         '--launch-id:Name this launch audit file (session-end/<id>.status)'
         '--disable-exclusions:Disable mount exclusions for this session'
         '--hide:Keep Nyia ignore rules in .git/info/exclude for this launch (hide_footprint=local)'
+        '--default-models:Keep OpenCode V2 hosted free models for this launch (nyia-opencodev2 only)'
         '--web:Start T3 Code (web UI) on this launch; claude and opencodev2 only, loopback only'
         '--force-old-image:UNSAFE - start an image older than this Nyia needs, this launch only'
+        '--require-audit:Refuse to launch unless the audit log is ready (exit 76)'
         '--skip-checks:Skip automatic requirements checking'
         '--rag:Enable RAG codebase search'
         '--rag-verbose:Enable verbose debug logging for RAG'
@@ -234,6 +296,9 @@ _nyia_assistant() {
         '--setup:Interactive model/provider setup'
         '--set-api-key:Helper to set API key'
     )
+
+    # OpenCode V2 has no --setup: do not offer it there
+    [[ "${words[1]:t}" == nyia-opencodev2 ]] && flags=("${(@)flags:#--setup:*}")
 
     # Handle value completion for specific flags
     case "${words[CURRENT-1]}" in
@@ -250,7 +315,7 @@ _nyia_assistant() {
             compadd -- dev devops sysadmin dba general chief-of-staff
             return
             ;;
-        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id)
+        --image|--profile|--flavor|--agent|--path|--base-branch|--work-branch|-w|--launch-id|--prompt|-p)
             # These take a value — no static completions
             return
             ;;
@@ -263,9 +328,7 @@ _nyia_assistant() {
 compdef _nyia nyia
 
 # Register for all known assistant commands
-for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-vibe; do
+for _nyia_asst in nyia-claude nyia-codex nyia-opencode nyia-opencodev2 nyia-vibe; do
     compdef _nyia_assistant "$_nyia_asst"
 done
 unset _nyia_asst
-# Plan 448 R13: OpenCode V2 is a dev-checkout assistant for now; registered only where its launcher exists.
-if (( $+commands[nyia-opencodev2] )); then compdef _nyia_assistant nyia-opencodev2; fi

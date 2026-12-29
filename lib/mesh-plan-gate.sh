@@ -44,8 +44,8 @@ readonly MPG_SCORE_SECONDS=660           # > the entrypoint's own 600 s deadline
 readonly MPG_IMAGE_DEFAULT="nyiakeeper/sentinel:latest"
 # Plan 420: the sentinel container's memory limit, MEASURED (decisions.md D-20261103-memory-limit):
 # the model's need with the prompt cache off, plus 1 GiB headroom. Never below the need: a lower limit
-# only OOM-kills the model. = SPOOL_SENTINEL_MEMORY in lib/reviewer-spool.sh (drift-tested). Each
-# --reviewer session runs its own sentinel, so two sessions use twice this.
+# only OOM-kills the model. = SPOOL_SENTINEL_MEMORY in lib/reviewer-spool.sh (drift-tested). Used by
+# `nyia mesh gate` only: since Plan 439 a --reviewer session runs no such sentinel.
 readonly MPG_SENTINEL_MEMORY="3g"
 # Plan 420: the sentinel image's contract (LABEL org.nyia.sentinel-contract in docker/sentinel/Dockerfile).
 # 1 = the prompt cache is off and the model is watched (restart once, then down). An image built before
@@ -654,7 +654,7 @@ mesh_plan_gate_verify_canonical() {
     store=$(_mpg_store_dir "$project") || { echo "NONE (the host verdict store is not usable)"; return "$MPG_RC_NONE"; }
     _mpg_canonical_sha "$MPG_PATH" "$base" || { echo "NONE ($MPG_CAUSE)"; return "$MPG_RC_NONE"; }
     if ! rec=$(_mpg_canon_get "$store" "$MPG_CSHA"); then
-        echo "NONE (no canonical verdict for this content - canonical sha256 ${MPG_CSHA:0:16}…; the watch-mode sentinel writes it when it scores a review request)"
+        echo "NONE (no canonical verdict for this content - canonical sha256 ${MPG_CSHA:0:16}…; run: nyia mesh gate <plan>)"
         return "$MPG_RC_NONE"
     fi
     read -r v m p t <<<"$rec"

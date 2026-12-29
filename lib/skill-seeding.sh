@@ -79,7 +79,7 @@ seed_builtin_skills() {
 # Nyia's base dirs on upgrade; user-defined and team skills are never touched.
 NYIA_SKILL_RENAMES="pair-review:nyia-plan-review do-a-plan:nyia-make-a-plan kickoff:nyia-kickoff checkpoint:nyia-checkpoint code-review:nyia-code-review implement-plan:nyia-implement-plan make-a-plan:nyia-make-a-plan overlay:nyia-overlay plan-review:nyia-plan-review plan-status:nyia-plan-status run-plans:nyia-run-plans share:nyia-share show-decisions:nyia-show-decisions whatsup:nyia-whatsup"
 
-# remove_stale_shipped_skills <nyia_home> [team_dir] [dry] [quiet]
+# remove_stale_shipped_skills <nyia_home> [team_dir] [dry]
 #   For every old shipped name in NYIA_SKILL_RENAMES: delete <home>/skills/<old> (Nyia's global dir) and <old> in every
 #   known assistant dir and persona profile (<home>/<cli>/skills, <home>/profiles/*/<cli>/skills). Those directories
 #   are Nyia-managed and Nyia's shipped skills were never edited in place (user decision 2026-08-27, Plan 338): every
@@ -102,7 +102,7 @@ _ss_delete_pinned() {
 }
 
 remove_stale_shipped_skills() {
-    local home="$1" team="${2:-}" dry="${3:-0}" quiet="${4:-0}" pair old new a d cand removed=0 verb="removed"
+    local home="$1" team="${2:-}" dry="${3:-0}" pair old new a d cand removed=0 verb="removed"
     [[ -n "$home" && -d "$home" ]] || return 0                       # never rm -rf with an empty/absent home
     [[ "$dry" == "1" ]] && verb="would remove"
     for pair in $NYIA_SKILL_RENAMES; do

@@ -12,12 +12,13 @@ maintain it.)
 
 ## Data source — reuse, never re-derive
 
-Status is owned by the generated inventory. Do NOT re-read or re-infer it plan-by-plan.
+Status is each plan's `Status:` line. For private plans the generated inventory already holds it.
 
-1. **Status + id + slug**: read `.nyiakeeper/todo.md` — the generated inventory (one line per plan,
-   worst-status first), written by the host at launch and after the session. If it is missing or older than
-   the plans, read each `plans/NNN-slug/plan.md` line-2 `Status:` instead (read-only; never write `todo.md`).
-   A plan with no `Status:` line counts as `Draft`. This is the single source of truth for each plan's `Status:`.
+1. **Status + id + slug**: read `.nyiakeeper/todo.md` — the generated inventory of **private plans only** (one
+   line per plan, sorted by number), written by the host at launch and after the session. Also read the
+   `Status:` line of each `.nyiakeeper/shared/plans/NNN-slug/plan.md`: shared plans are not in it. If it is
+   missing or older than the plans, read each `plans/NNN-slug/plan.md` line-2 `Status:` instead (read-only;
+   never write `todo.md`). A plan with no `Status:` line counts as `Draft`.
 2. **Roadmap label** (optional axis): each plan may carry an optional free-text `Roadmap:` line near the
    top (e.g. `Roadmap: mvp`). Read it directly from the plan — the first non-fenced `Roadmap:` line, the
    value up to any trailing ` #` comment. (The shipped `read_plan_roadmap` in `plan-resolution.sh` defines
@@ -63,7 +64,7 @@ Columns: **id · purpose (concise) · status** (and a **roadmap** group when any
   via a filter (e.g. "run `/nyia-plan-status done` for the 40 completed"). The ~15 threshold is a guideline,
   not a hard rule — favor a view the user can scan.
 
-Order rows worst-status-first (`Blocked Active Review Ready Draft Done Dropped`), same as the generated inventory.
+Order rows worst-status-first (`Blocked Active Review Ready Draft Done Dropped`).
 
 ## Single-plan drill-down (`/nyia-plan-status <N>`)
 

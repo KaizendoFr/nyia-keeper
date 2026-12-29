@@ -457,7 +457,7 @@ _pm_copy_tree() {
 #   (blocked/orphan → detection stays active); 1 on backup/copy/verify failure (before any source removed).
 #   NYIA_ARCHIVE_DIR (default: <parent of dir>/.plan-archive) + NYIA_MIGRATION_ID make the backup path deterministic.
 execute_migration() {
-    local dir="${1:-$NYIA_PLANS_DIR}" l action src dest srchash dsthash remnant=0 c
+    local dir="${1:-$NYIA_PLANS_DIR}" l action src dest srchash dsthash remnant=0
     local -a plan=()
     # The default archive is the store's sibling, spelled without '..' (the safe writer refuses that).
     local archive_dir="${NYIA_ARCHIVE_DIR:-}" parent="${dir%/}"

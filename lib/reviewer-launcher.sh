@@ -46,6 +46,8 @@ readonly REVIEWER_RC_STRICT_ABORT=3
 # Registry (host memory only).
 _RV_NAMES=(); _RV_PIDS=(); _RV_CLIS=(); _RV_STARTED=(); _RV_FAILED=()
 _RV_RUNDIR=""; _RV_TORN=""
+_RV_SCREENS_PENDING=""                  # Plan 515: 1 until every screen is ready; the teardown then keeps the logs
+_RV_SESSION_NAME=""                     # Plan 482: the principal's container, stopped by name if the launcher is hung up
 # Bounds given to an attached reviewer: the worker's own ceilings (lib/mesh.sh MESH_CEIL_*).
 # The idle bound of ONE run may be tightened from the env (Plan 381: the VM check and the owner harness
 # shorten it to see a restart). Digits only (read as decimal: 0099 is 99), never above the worker's
@@ -70,8 +72,9 @@ _rv_say_debug() {
 # ALWAYS stderr. Code review MF-3 (2026-10-08): print_warning writes to STDOUT, and reviewer_validate_set
 # is captured with $(…) — so a de-dup warning became fifteen bogus "reviewers" and the launch died on
 # `nyia-⚠️`. The unit test missed it because print_warning is undefined under bats.
-_rv_warn() { if declare -f print_warning >/dev/null 2>&1; then print_warning "$*" >&2; else echo "WARNING: $*" >&2; fi; }
-_rv_err()  { if declare -f print_error   >/dev/null 2>&1; then print_error   "$*" >&2; else echo "ERROR: $*" >&2; fi; }
+# `|| true`: a write to a dead terminal (closed pane) fails and must not end a teardown under `set -e`.
+_rv_warn() { if declare -f print_warning >/dev/null 2>&1; then print_warning "$*" >&2 || true; else echo "WARNING: $*" >&2 || true; fi; return 0; }
+_rv_err()  { if declare -f print_error   >/dev/null 2>&1; then print_error   "$*" >&2 || true; else echo "ERROR: $*" >&2 || true; fi; return 0; }
 
 # Normalize + validate the reviewer list. Echoes the de-duplicated, ordered list on success.
 # $1 = principal CLI, $2.. = reviewers as typed (`codex` or `nyia-codex`).
@@ -190,6 +193,7 @@ reviewer_image_identity_check() {
     expected=$(_rv_host_identity_lines) || return 1
     while read -r want name; do paths+=("$REVIEWER_IDENTITY_IMAGE_DIR/$name"); done <<< "$expected"
     NYIA_LABEL_ARGS=(); declare -F nyia_container_label_args >/dev/null 2>&1 && nyia_container_label_args helper   # Plan 421
+    # shellcheck disable=SC2046  # word splitting wanted: these functions print docker options
     answer=$(docker run --rm --network none $(nyia_local_only_pull_args 2>/dev/null) ${NYIA_LABEL_ARGS[@]+"${NYIA_LABEL_ARGS[@]}"} --entrypoint sha256sum "$image" "${paths[@]}" 2>/dev/null) || true
     while read -r want name; do
         got=$(awk -v path="$REVIEWER_IDENTITY_IMAGE_DIR/$name" '$2 == path || $2 == "*" path { print $1; exit }' <<< "$answer")
@@ -260,6 +264,33 @@ reviewer_resolve_screen_models() {   # <project> <main assistant> <reviewer...>
     return 0
 }
 
+# _rv_on_exit - the EXIT handler while peers run: the teardown, then the handler that was there before (the role-copy
+# cleanup, the audit catch-all) with the same status. The shell's exit status is unchanged.
+_RV_EXIT_PREV=""
+_rv_on_exit() {
+    local _st=$?
+    set +e
+    reviewer_teardown
+    if [[ -n "$_RV_EXIT_PREV" ]]; then
+        (exit "$_st")
+        eval "$_RV_EXIT_PREV"
+    fi
+    exit "$_st"
+}
+
+# _rv_exit_trap_install - the handler already on EXIT is kept and runs after the teardown. The environment wrappers
+# (_nyia_env_*) are not kept: they are installed later and chain to this handler, so keeping one would loop.
+_rv_exit_trap_install() {
+    local cur="" _cmd=""
+    cur="$(trap -p EXIT)"
+    if [[ -n "$cur" ]]; then
+        local -a _w=(); eval "_w=($cur)"; _cmd="${_w[2]:-}"
+        case "$_cmd" in _rv_on_exit|_nyia_env_*) _cmd="" ;; esac
+    fi
+    _RV_EXIT_PREV="$_cmd"
+    trap _rv_on_exit EXIT
+}
+
 # Launch the peers and gate on readiness. Sets the registry globals; returns 0 when the policy is
 # satisfied, REVIEWER_RC_STRICT_ABORT when it is not (peers already torn down in that case).
 # $1 principal CLI, $2 project path, $3 principal image ("" = default), $4 wrapper dir (bin/),
@@ -286,13 +317,13 @@ reviewer_launch_peers() {
     # peer would run under a name teardown does not know. $RANDOM keeps two launches from the same
     # shell apart (and shrinks the window in which a stale same-named container could satisfy readiness).
     local stem; stem=$(basename "$project" | tr -c 'a-zA-Z0-9._\n-' '-' | tr '[:upper:]' '[:lower:]'); stem="${stem:0:40}"
-    _RV_NAMES=(); _RV_PIDS=(); _RV_CLIS=(); _RV_STARTED=(); _RV_FAILED=(); _RV_TORN=""
+    _RV_NAMES=(); _RV_PIDS=(); _RV_CLIS=(); _RV_STARTED=(); _RV_FAILED=(); _RV_TORN=""; _RV_SCREENS_PENDING=""
     # Traps go in BEFORE the first peer exists (code review MF-1: a Ctrl-C during the readiness wait
     # used to kill this process with no handler and orphan every peer). INT/TERM tear down and exit.
     # HUP too: closing the terminal window hangs up the whole foreground group. The principal's own
     # trap (cleanup_env_file) covers EXIT/INT/TERM/QUIT but not HUP, so without this a closed terminal
     # left the reviewer running until its own time bound.
-    [[ -n "${REVIEWER_NO_EXIT_TRAP:-}" ]] || { trap '_rv_on_signal INT' INT; trap '_rv_on_signal TERM' TERM; trap '_rv_on_signal HUP' HUP; trap reviewer_teardown EXIT; }
+    [[ -n "${REVIEWER_NO_EXIT_TRAP:-}" ]] || { trap '_rv_on_signal INT' INT; trap '_rv_on_signal TERM' TERM; trap '_rv_on_signal HUP' HUP; _rv_exit_trap_install; }
     for i in "${!reviewers[@]}"; do
         rv="${reviewers[$i]}"
         wrapper="$wrapper_dir/nyia-$rv"
@@ -352,7 +383,7 @@ reviewer_launch_peers() {
     for rv in "${_RV_FAILED[@]:-}"; do
         [[ -n "$rv" ]] || continue
         _rv_err "reviewer peer '$rv' did not come up — its log: $_RV_RUNDIR/peer-$rv.log"
-        tail -n 5 "$_RV_RUNDIR/peer-$rv.log" 2>/dev/null | sed 's/^/    /' >&2
+        tail -n 5 "$_RV_RUNDIR/peer-$rv.log" 2>/dev/null | _rv_log_lines >&2
     done
     # Policy (R3, D-20261008-313F-CALL-POLICY): N=1 is strict by nature; N>1 continues unless strict.
     if (( n_ok == 0 )) || { [[ "$strict" == "true" ]] && (( n_ok < n_req )); }; then
@@ -371,7 +402,7 @@ reviewer_launch_peers() {
 # it tries fails: say so when it attaches. The review itself is then marked reviewer-command-blocked.
 _rv_load_command_policy() {
     declare -F nyia_codex_reviewer_commands_blocked >/dev/null 2>&1 && return 0
-    local _cp="$(dirname "${BASH_SOURCE[0]}")/command-policy.sh"
+    local _cp; _cp="$(dirname "${BASH_SOURCE[0]}")/command-policy.sh"
     [[ -f "$_cp" ]] || _cp="$HOME/.local/lib/nyiakeeper/command-policy.sh"
     # shellcheck disable=SC1090
     [[ -f "$_cp" ]] && source "$_cp" 2>/dev/null
@@ -385,7 +416,50 @@ _rv_codex_attach_notice() {   # <project>
     nyia_codex_print_profile_fix    # Plan 460 R5: the commands themselves, not a pointer
 }
 
+# Plan 482 R2: from the first signal on, later ones are held. HUP and PIPE are IGNORED: a closed pane sends
+# HUP twice, the second to the whole process group, and a caught HUP is reset to default in every child, so
+# it killed the docker command the teardown was running (an inspect that "failed" skipped a screen). An
+# ignore is inherited by the children. INT, TERM and QUIT stay a caught no-op. (A write to a dead
+# terminal must not raise SIGPIPE either.)
+_rv_hold_signals() { trap '' HUP PIPE; trap ':' INT TERM QUIT; }
+
+# Plan 482 R3: the launch calls this right before it starts the principal's docker client. It answers 0 only
+# for a launch that has --reviewer peers (the client is then started in the background and waited on, so a
+# trapped signal is acted on at once) and records the container name for the teardown.
+reviewer_session_note() {   # <container name>
+    (( ${#_RV_NAMES[@]} > 0 )) || return 1
+    _RV_SESSION_NAME="$1"
+    return 0
+}
+# The client came back by itself: the container is gone with it (--rm), nothing to stop by name.
+reviewer_session_done() { _RV_SESSION_NAME=""; }
+
+# Stop the principal's container by name, bounded: a killed client does not stop its container. No
+# `timeout` command: it cannot run a shell function (a stub) and macOS has none. Started FIRST but in the
+# background (_rv_stop_session_start), reaped at the END of the teardown (_rv_stop_session_reap), so its
+# 10-15 s do not delay the containers that have no client process (the screens, the peers): those are the
+# ones nothing else ends.
+_RV_STOP_PID=""
+_rv_stop_session_start() {
+    local n="$_RV_SESSION_NAME"
+    [[ -n "$n" ]] || return 0
+    _RV_SESSION_NAME=""
+    docker stop -t 10 "$n" >/dev/null 2>&1 &
+    _RV_STOP_PID=$!
+}
+_rv_stop_session_reap() {
+    local p="$_RV_STOP_PID" t=0
+    [[ -n "$p" ]] || return 0
+    _RV_STOP_PID=""
+    while kill -0 "$p" 2>/dev/null && (( t < 75 )); do sleep 0.2; t=$((t + 1)); done
+    kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
+    wait "$p" 2>/dev/null || true
+    return 0
+}
+
 _rv_on_signal() {   # <SIGNAME>
+    set +e   # the launcher runs under `set -e`: a failed write must not end the teardown
+    _rv_hold_signals
     _rv_warn "reviewer launcher: $1 received — tearing the reviewer peers down"
     reviewer_teardown
     case "$1" in INT) exit 130 ;; HUP) exit 129 ;; *) exit 143 ;; esac
@@ -460,7 +534,7 @@ reviewer_launch_sentinel() {   # <project> <principal CLI> <reviewers that came 
         local why; why=$(mesh_plan_gate_exit_cause "$(docker inspect -f '{{.State.ExitCode}}' "$_RV_SENT_NAME" 2>/dev/null)")
         [[ -n "$why" ]] && _rv_err "  $why"
     fi
-    docker logs --tail 4 "$_RV_SENT_NAME" 2>&1 | sed 's/^/    /' >&2 || true
+    docker logs --tail 4 "$_RV_SENT_NAME" 2>&1 | _rv_log_lines >&2 || true
     _rv_err "reviewer launcher: the plan sentinel is part of autoreview and is not available — aborting the launch (strict)"
     reviewer_teardown
     return "$REVIEWER_RC_STRICT_ABORT"
@@ -538,10 +612,24 @@ _rv_start_screen() {
         "$wrapper" "${args[@]}" </dev/null >"$log" 2>&1 || rc=$?
     if (( rc != 0 )) || ! _rv_container_exists "$name"; then
         _rv_err "screen '$role' ($a) did not start — its log: $log"
-        tail -n 5 "$log" 2>/dev/null | sed 's/^/    /' >&2
+        tail -n 5 "$log" 2>/dev/null | _rv_log_lines >&2
         return 1
     fi
     _rv_follow_screen "$root" "$name"
+}
+
+# Plan 515: the screens did not all come up (a failure, or Ctrl-C while waiting). The teardown removes the containers,
+# and used to remove the logs too, so the reason was lost. Add what each container printed to its log, cleaned first
+# (control characters), then without the marked why lines. A container writes this text: say so in the file.
+_rv_save_screen_output() {
+    local i log
+    [[ -n "$_RV_RUNDIR" && -d "$_RV_RUNDIR" ]] || return 0
+    for i in "${!_RV_SCREENS[@]}"; do
+        log="$_RV_RUNDIR/screen-${_RV_SCREEN_ROLES[$i]/:/-}.log"
+        [[ ! -L "$log" ]] && _rv_container_exists "${_RV_SCREENS[$i]}" || continue
+        { echo "--- output of the container (untrusted text) ---"
+          docker logs --tail 200 "${_RV_SCREENS[$i]}" 2>&1 | _rv_log_lines | grep -v "^    $SPOOL_WHY_MARK "; } >> "$log" 2>/dev/null || true
+    done
 }
 
 # $1 project, $2 principal CLI, $3 principal image ("" = default), $4 wrapper dir, $5.. the reviewers
@@ -553,6 +641,7 @@ reviewer_launch_screens() {
     [[ -n "$root" && -d "$root" ]] || { _rv_err "screens: no spool (the reviewers were not provisioned)"; return 1; }
     _rv_load_mesh_lib || return 1
     declare -f mesh_screen_identity >/dev/null 2>&1 || { _rv_err "screens: the screen library is not installed"; return 1; }
+    _RV_SCREENS_PENDING=1
     _RV_LAUNCHER_ID=$(reviewer_spool_launcher_id "$$") || { _rv_err "screens: cannot identify this launch"; return 1; }
     sid="$(date -u +%Y%m%dt%H%M%S)-$$-$RANDOM"
     # R12: what an earlier launch of this project left behind is collected first.
@@ -582,8 +671,16 @@ reviewer_launch_screens() {
     _rv_start_screen "$mode" "$principal" "$project" "$wrapper_dir" "$image" "$root" "${reviewers[*]}" "$principal" "$sid" \
         || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
     _rv_wait_screens "$root" "$since" "$principal" || { reviewer_teardown; return "$REVIEWER_RC_STRICT_ABORT"; }
+    _RV_SCREENS_PENDING=""
     declare -f nyia_host_event >/dev/null 2>&1 && { nyia_host_event "$project" INFO mesh.launcher.screens_attached "launcher: screens attached (plan: ${reviewers[*]}, review: $mode)" component=mesh "project=${project##*/}" || true; }
     return 0
+}
+
+# Log lines of a container, for the owner's terminal: colour codes out, then printable ASCII only, bounded and
+# indented (Plan 504 R9). A container writes its own log, so its lines may hold any terminal control sequence.
+_rv_log_lines() {
+    local esc=$'\033'
+    LC_ALL=C sed "s/${esc}\\[[0-9;]*m//g" | LC_ALL=C tr -cd '\n\040-\176' | LC_ALL=C cut -c1-512 | sed 's/^/    /'
 }
 
 # _rv_screen_unsafe_help <container> - why a codex screen refused, and the fix for THAT reason. The screen's probe
@@ -635,14 +732,14 @@ _rv_wait_screens() {   # <root> <since> <principal>
             if [[ "$st" == down ]]; then
                 _rv_err "the $kind screen${rv:+ of $rv} is down ($cause)"
                 [[ "$cause" != screen-unsafe ]] || _rv_screen_unsafe_help "${_RV_SCREENS[$i]}"
-                docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>&1 | grep -v "^$SPOOL_WHY_MARK " | sed 's/^/    /' >&2 || true
+                docker logs --tail 8 "${_RV_SCREENS[$i]}" 2>&1 | grep -v "^$SPOOL_WHY_MARK " | _rv_log_lines >&2 || true
                 return 1
             fi
             if ! _rv_container_running "${_RV_SCREENS[$i]}"; then
                 _rv_err "the $kind screen${rv:+ of $rv} exited before it was ready"
                 # Plan 441 R6: its own last words say why (e.g. the restrict-local firewall could not be
                 # applied: "FATAL (egress firewall): ..."). Never a marked why line.
-                docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>&1 | grep -v "^$SPOOL_WHY_MARK " | sed 's/^/    /' >&2 || true
+                docker logs --tail 4 "${_RV_SCREENS[$i]}" 2>&1 | grep -v "^$SPOOL_WHY_MARK " | _rv_log_lines >&2 || true
                 return 1
             fi
             pending=1
@@ -715,9 +812,22 @@ _rv_mark_session_ended() { _rv_write_spool_marker "$1" session.ended; }
 
 reviewer_teardown() {
     [[ -z "$_RV_TORN" ]] || return 0
+    # Plan 482 R3: hold the signals for the WHOLE teardown, whoever called it. A hangup during the normal-end
+    # teardown used to reach a handler that found _RV_TORN set, returned at once and exited 129: the screens
+    # step was cut and two detached screens stayed. The previous traps are put back at the end; a call from a
+    # handler saved the held state already, so restoring it keeps the hold (that shell is exiting anyway).
+    local _rv_saved_traps
+    _rv_saved_traps=$(trap -p HUP INT TERM QUIT PIPE)
+    _rv_hold_signals
     _RV_TORN=1
     local i name pid rc failed=0 present=0
+    # Plan 482 (owner, 2026-12-20): Ctrl-C is held while this runs; say so, or the silence looks like a hang.
+    _rv_say "Stopping the reviewer and the screens. Ctrl-C does nothing until this ends." 2>/dev/null || true
+    # Plan 482 R3: the principal's stop starts first (in the background) and is reaped last; the containers
+    # without a client process (screens, sentinel, peers) are not held up by it.
+    _rv_stop_session_start
     # Plan 439: the screens first (stop and wait, drain, store, remove).
+    [[ -z "$_RV_SCREENS_PENDING" ]] || _rv_save_screen_output
     _rv_teardown_screens || { failed=1; present=1; }
     # The plan sentinel first: stop its container by the name THIS process chose, then its relay.
     if [[ -n "$_RV_SENT_NAME" ]]; then
@@ -757,6 +867,7 @@ reviewer_teardown() {
         # 0 = bounded run finished; 143/130 = we stopped it; anything else is a peer failure.
         case "$rc" in 0|130|137|143) ;; *) failed=1; _rv_warn "reviewer peer '${_RV_CLIS[$i]}' exited $rc — log: $_RV_RUNDIR/peer-${_RV_CLIS[$i]}.log" ;; esac
     done
+    _rv_stop_session_reap
     if (( ${#_RV_NAMES[@]} > 0 )); then
         for i in "${!_RV_NAMES[@]}"; do
             _rv_container_exists "${_RV_NAMES[$i]}" && { _rv_err "reviewer peer container still present after teardown: ${_RV_NAMES[$i]}"; failed=1; present=1; }
@@ -767,11 +878,13 @@ reviewer_teardown() {
     # Keep the per-peer logs unless EVERY peer both came up and ended cleanly. An interrupted launch
     # (Ctrl-C during the readiness wait, measured on the VM 2026-10-08) used to wipe the one file that
     # said why the peer never started.
-    if (( failed == 0 )) && (( ${#_RV_STARTED[@]} == ${#_RV_NAMES[@]} )) \
+    if [[ -z "$_RV_SCREENS_PENDING" ]] && (( failed == 0 )) && (( ${#_RV_STARTED[@]} == ${#_RV_NAMES[@]} )) \
        && [[ -n "$_RV_RUNDIR" && -d "$_RV_RUNDIR" && "$_RV_RUNDIR" == */nyia-mesh-run.* ]]; then
         rm -rf "${_RV_RUNDIR:?}"
     elif [[ -n "$_RV_RUNDIR" && -d "$_RV_RUNDIR" ]]; then
         _rv_warn "reviewer peer logs kept at $_RV_RUNDIR"
     fi
+    trap - HUP INT TERM QUIT PIPE
+    [[ -z "$_rv_saved_traps" ]] || eval "$_rv_saved_traps"
     return 0
 }

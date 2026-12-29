@@ -39,6 +39,10 @@ nyia git-history reconcile --apply    # import into refs/nyia-shallow/<branch> (
 3. **Mount** — the shallow `.git` is layered over the container's project `.git`
    (`-v <shallow>/.git:<project>/.git:rw`). The working tree stays the real project;
    only history is truncated.
+   Staged changes of your repository show as staged in the box. When your index holds content that the
+   shallow does not have (a staged new or changed file, an unresolved merge), the box gets the index of its own
+   HEAD instead, the launch says so in one line, and those changes show as unstaged there. Your own index is
+   never written.
 4. **In-container backstop** — the entrypoint asserts the mounted `.git` is shallow
    and alternate-free when a cutoff is active, and refuses to run otherwise.
 
@@ -76,11 +80,41 @@ but importing them is always an **explicit, reviewed action — never automatic*
 
 | Command | What it does |
 | --- | --- |
-| `nyia git-history status` | Show the cutoff, every shallow (the current one and those moved aside), the pending commits and the imports that are not yet merged into the real branch. It also prints how many set-aside folders there are and how much disk they use, and, for each one with nothing pending, the exact `rm -rf -- <path>` line you may run yourself (Nyia never runs it). In a workspace it prints `pending=`, `unknown=` and `imported-not-merged=` per repo. |
+| `nyia git-history status` | Show the cutoff, every shallow (the current one and those moved aside), the pending commits (one line per branch, one for a detached HEAD, one with the number of stash entries) and the imports that are not yet merged into the real branch. It also prints how many set-aside folders there are and how much disk they use, and, for each one with nothing pending, the exact `rm -rf -- <path>` line you may run yourself (Nyia never runs it). In a workspace it prints `pending=`, `unknown=` and `imported-not-merged=` per repo. |
 | `nyia git-history reconcile` | **Review (default, read-only):** list pending commits + `git diff` vs your real tip. No writes. |
-| `nyia git-history reconcile --apply` | Import pending commits into `refs/nyia-shallow/<branch>` (namespaced, non-forced, one atomic ref write). Your real branches, working tree and stash are untouched; it prints a command you run yourself (see below). |
+| `nyia git-history reconcile --apply` | Import the pending commits of the **current branch** into `refs/nyia-shallow/<branch>` (namespaced, non-forced, one atomic ref write). Your real branches, working tree and stash are untouched; it prints a command you run yourself (see below), and names everything it did not import. |
 | `nyia git-history reconcile --discard` | Set the protected sessions aside under a name the scans skip (`.discarded-...`). **Nothing is deleted**: you remove the folder yourself. The real repository is never modified. |
 | `nyia git-history rebuild` | Rebuild the shallow — **only when nothing is pending and the pending check could run**. The old shallow is moved aside, not deleted. |
+
+### What is pending
+
+A commit of the protected session is **pending** while no ref of your repository (branch, tag, stash,
+`refs/nyia-shallow*`) reaches it. That the object is already in your repository does not count. Pending
+work is looked for on every branch of the session, on a detached HEAD, on its other refs and in **every
+stash entry**. The helper commits Git makes for a stash are not counted. A commit on two branches counts on
+each line and once in the total. A commit you took over by merge is no longer pending; one you cherry-picked
+has a new id, so the original still is. The same holds for your own commits: if you amend or rebase a commit
+that the session was built with, the old one shows as pending until the folder is removed.
+
+Commits that nothing in the session reaches any more (after a `git reset`, or a detached HEAD that was left)
+are not counted.
+
+When the check cannot be done (a Git command fails, an object is missing, a ref is broken), the answer is
+"unknown", never "nothing pending": no `rm` line is printed and the folder stays.
+
+### Getting the other work back by hand
+
+`--apply` imports the current branch only. For each other branch, a detached HEAD and each stash entry it
+prints a command of this form, with the paths and names filled in:
+
+```bash
+GIT_NO_LAZY_FETCH=1 git -C <project> fetch --no-tags <folder>/.git <commit> && git -C <project> branch nyia-kept/<name> <commit>
+git -C <project> stash apply <commit>     # only for a stash entry, when you want its changes
+```
+
+`<folder>` is the protected session, current or set aside; `nyia git-history status` prints it, and a launch
+that sets aside a session with pending work says where it went. The folder was written by the box: use an up
+to date Git.
 
 `--apply` prints one command, pinned to the commit it imported. It rechecks when you run it:
 nothing staged, you are on the same branch, HEAD is an ancestor of the import; only then it runs
@@ -114,6 +148,10 @@ next launch nyia detects pending commits, **says so in one line**, and, when the
 the host since. When the cutoff changed (or the shallow cannot be verified), the shallow is moved aside, a new
 one is built, and the line names `nyia git-history reconcile`. Either way nothing is deleted.
 A `rebuild` over pending commits is refused, never the launch itself.
+
+The pending check walks the session's history since the cutoff, then asks your repository once which of
+those commits its refs reach. That second step can walk history older than the cutoff, so its time grows with
+the size of your repository, not only with the cutoff.
 
 If you remove a project's cutoff, or move its date earlier, the next launch **asks you first**: a session can
 write the project config, so a weaker cutoff needs your approval. It also asks for every change it cannot compare (date to tag, tag to date, tag to tag, a moved tag, an invalid value). It compares with the cutoff your host
@@ -167,11 +205,18 @@ own un-rotated-secret risk, and its own `git_history_cutoff` config.
 
 ## Safety guarantees
 
-- **Fail-closed**: a cutoff that cannot be built/verified refuses the launch.
+- **Fail-closed**: a cutoff that cannot be built/verified refuses the launch. So does a cutoff that is set
+  while the library that applies it is missing (a damaged install).
 - **No auto-merge / no auto-push**: reconcile is always explicit; imports are
   namespaced and non-forced; the real repo is only ever changed by *your* git commands.
 - **No data loss**: Nyia never deletes a shallow (a replaced one is moved aside); a launch over pending
   commits keeps them; rebuild refuses to run over pending work or when the check could not run.
 - **Known limits**: moved folders pile up until you remove them; a reused shallow does not show your newer
   host commits to the box; an `ro` member masks only its own top-level `.git`, so repos nested deeper inside it keep their history visible; the pending check is bounded by a timeout, and "unknown" is never read as "nothing pending".
+- **Repositories inside the project**: the cutoff covers the project's own `.git`, and in a workspace the
+  declared members. Another repository inside (a clone in a sub-folder, a linked worktree, a submodule) is not
+  covered: the launch prints one warning line with its path and goes on. It is found when its `.git` lies at
+  most 12 folder levels below the project (`EXCLUSION_MAX_DEPTH`). As in the exclusion scan, dependency
+  folders (`node_modules`, `vendor`, `site-packages`, `__pycache__`, `.venv`, `venv`, `target`) are not
+  searched unless the scan is in deep mode.
 - **Out of scope**: remote/network handling (covered by the egress policy feature).

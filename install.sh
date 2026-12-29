@@ -212,6 +212,32 @@ if ! curl -fL --retry 3 --retry-delay 1 -o "$TARBALL_FILE" "$TARBALL_URL"; then
     exit 1
 fi
 
+# Nothing is unpacked before the tarball matches the published sha256; any doubt stops here.
+if ! curl -fL --retry 3 --retry-delay 1 -o "$TARBALL_FILE.sha256" "$TARBALL_URL.sha256"; then
+    echo "❌ Failed to download the release checksum; nothing was installed"
+    echo "   URL: $TARBALL_URL.sha256"
+    exit 1
+fi
+EXPECTED_SHA=$(awk 'NR==1{print $1}' "$TARBALL_FILE.sha256")
+if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "❌ The release checksum file is empty or not a SHA-256; nothing was installed"
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA=$(sha256sum "$TARBALL_FILE" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA=$(shasum -a 256 "$TARBALL_FILE" | awk '{print $1}')
+else
+    echo "❌ Neither sha256sum nor shasum found, cannot verify the download; nothing was installed"
+    exit 1
+fi
+if [[ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
+    echo "❌ Checksum mismatch: the downloaded tarball is not the published one; nothing was installed"
+    echo "   Expected: $EXPECTED_SHA"
+    echo "   Got:      $ACTUAL_SHA"
+    exit 1
+fi
+
 tar -xzf "$TARBALL_FILE" -C "$TEMP_DIR"
 
 echo "🔧 Running real installer..."

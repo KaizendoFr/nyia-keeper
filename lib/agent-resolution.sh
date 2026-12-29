@@ -234,62 +234,7 @@ list_agents() {
     return 0
 }
 
-# Check if a specific agent exists (for validation)
-agent_exists() {
-    local assistant_cli="$1"
-    local agent_name="$2"
-    local project_path="$3"
-    local nyiakeeper_home="$4"
-    local team_dir="${5:-}"
-
-    # Codex: always "exists" (guidance-only, no file check)
-    if [[ "$assistant_cli" == "codex" ]]; then
-        return 0
-    fi
-
-    local dirs
-    dirs=$(get_agent_dirs "$assistant_cli" "$project_path" "$nyiakeeper_home" "$team_dir")
-    local project_dir
-    project_dir=$(echo "$dirs" | sed -n '1p')
-    local shared_dir
-    shared_dir=$(echo "$dirs" | sed -n '2p')
-    local team_agents_dir
-    team_agents_dir=$(echo "$dirs" | sed -n '3p')
-    local global_dir
-    global_dir=$(echo "$dirs" | sed -n '4p')
-
-    local patterns
-    patterns=$(get_agent_file_pattern "$assistant_cli")
-
-    # Disable glob expansion so patterns like *.md don't expand in for loops
-    local restore_glob=false
-    if [[ -o noglob ]]; then
-        restore_glob=false
-    else
-        restore_glob=true
-        set -f
-    fi
-
-    # Check project-local first, then shared, then team, then global (precedence order)
-    for dir in "$project_dir" "$shared_dir" "$team_agents_dir" "$global_dir"; do
-        if [[ -n "$dir" && -d "$dir" ]]; then
-            for pattern in $patterns; do
-                local ext="${pattern#\*}"
-                if [[ -f "$dir/${agent_name}${ext}" ]]; then
-                    [[ "$restore_glob" == "true" ]] && set +f
-                    return 0
-                fi
-            done
-        fi
-    done
-
-    # Restore glob expansion
-    [[ "$restore_glob" == "true" ]] && set +f
-    return 1
-}
-
 # Export functions
 export -f get_agent_dirs
 export -f get_agent_file_pattern
 export -f list_agents
-export -f agent_exists

@@ -125,7 +125,7 @@ handle_addon_command() {
         show) _addon_show "$@" || rc=$? ;;
         run)  _addon_run "$@" || rc=$? ;;
         help|--help|-h) addon_help ;;
-        *) echo "Unknown add-on command: $(_nyia_addon_esc "$sub")" >&2; addon_help >&2; rc=2 ;;
+        *) echo "Unknown add-on command: $(_nyia_addon_esc "$sub") (see nyia addon --help)" >&2; rc=2 ;;
     esac
     nyia_addon_cleanup
     return "$rc"

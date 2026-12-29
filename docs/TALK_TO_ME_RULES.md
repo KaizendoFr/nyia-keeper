@@ -1,5 +1,16 @@
 # Talk-to-me rules
 
+## What these rules are for
+
+An AI assistant often answers with long text, hidden assumptions and open questions. These rules ask it for the
+opposite: the result first, short sentences, nothing implied, and tables you answer line by line. They help readers
+who lose the thread in long answers (ADHD, dyslexia, tired or hurried people) and anyone who prefers plain answers.
+
+To use them with any assistant, paste them into the assistant's instruction file or custom-instructions box. The
+section "How to use it" at the end of this page lists where for five tools.
+
+[Download the rules as a plain-text file](talk-to-me-rules.txt) (the rules only, no page text).
+
 Rules that make an AI assistant easier to read and to answer. They were written for neurodivergent readers, ADHD first, and they suit everyone: short answers, the result first, nothing implied, and tables you can answer line by line. Copy them into any AI tool and try them for a day. You need nothing else.
 
 They come from [Nyia Keeper](https://nyia-keeper.com), a tool that runs AI coding assistants in containers. Nyia gives this style to every assistant it starts; this page adds two rules, inference labels and "Coming back".

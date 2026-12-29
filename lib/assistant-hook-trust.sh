@@ -142,7 +142,8 @@ _nyia_aht_print_snapshot() {
 }
 
 # _nyia_aht_can_ask — both ends are a terminal. A seam for the tests.
-_nyia_aht_can_ask() { [[ -t 0 && -t 2 ]]; }
+# Plan 386: one shared test (lib/cli-parser.sh nyia_terminal_can_ask): an unattended run never prompts, terminal or not.
+_nyia_aht_can_ask() { if declare -F nyia_terminal_can_ask >/dev/null 2>&1; then nyia_terminal_can_ask; else [[ -t 0 && -t 2 ]]; fi; }
 
 # _nyia_aht_approve <record root> <record name> — show, ask in a terminal, refuse without one.
 _nyia_aht_approve() {
@@ -150,8 +151,9 @@ _nyia_aht_approve() {
     echo "Nyia Keeper: these assistant hooks are new or changed since you last approved them. They run commands in your sessions:" >&2
     _nyia_aht_print_snapshot
     if ! _nyia_aht_can_ask; then
-        echo "Nyia refuses to start: there is no terminal to ask. Launch once from a terminal, or remove these hooks." >&2
-        return 1
+        nyia_refuse_no_terminal "the assistant hooks listed above" "they run commands in your sessions, and they are new or changed since you last approved them" \
+            "$(nyia_launch_command "${PROJECT_PATH:-$PWD}")"
+        return $?
     fi
     printf 'Did you set these, and do you trust them? [y/N] ' >&2
     IFS= read -r answer || answer=""
@@ -191,7 +193,7 @@ nyia_assistant_hook_gate() {
     [[ "${NYIA_MESH_PEER:-}" != 1 ]] || return 0
     NYIA_AHT_ASSISTANT="$1"; NYIA_AHT_GLOBAL="$2"
     [[ -n "$(_nyia_aht_sources "$1" global)" ]] || return 0
-    _nyia_aht_gate_scope "$1" global "$2" || return 1
+    _nyia_aht_gate_scope "$1" global "$2" || return $?
     _nyia_aht_gate_scope "$1" project "$3"
 }
 

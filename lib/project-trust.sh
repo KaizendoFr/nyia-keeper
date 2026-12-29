@@ -47,7 +47,8 @@ declare -gA _NYIA_PT_NOTICED  # path -> 1 once its notice was printed
 NYIA_PT_ASSISTANTS="claude codex opencode opencodev2 vibe"
 
 # === SEAMS (tests override them) ===
-_nyia_pt_tty() { [[ -t 0 && -t 2 ]]; }
+# Plan 386: one shared test (lib/cli-parser.sh nyia_terminal_can_ask): an unattended run never prompts, terminal or not.
+_nyia_pt_tty() { if declare -F nyia_terminal_can_ask >/dev/null 2>&1; then nyia_terminal_can_ask; else [[ -t 0 && -t 2 ]]; fi; }
 _nyia_pt_hook() { :; }   # <phase> — a test replaces a file between a check and its use
 
 # _nyia_pt_can_ask — 0 when this process may ask the user: a launch asked for it (_NYIA_PT_ASK), it is not
@@ -171,8 +172,6 @@ _nyia_pt_approve() {
 }
 
 # === BASELINES (R2a: the value with NO project tier) ===
-
-_nyia_pt_global_conf() { printf '%s/nyia.conf' "${NYIA_CONFIG_HOME:-${HOME}/.config/nyiakeeper/config}"; }
 
 # _nyia_pt_global_value <key> [assistant] — the host's value (CLI/host env excluded), "" when unset.
 _nyia_pt_global_value() {
@@ -349,13 +348,11 @@ nyia_pt_gate_cutoff() {
         0)
             last="$REPLY"
             [[ "$valid" -ne 1 || "$last" != "$canon" ]] || return 0
-            if _nyia_pt_cutoff_weaker "$last" "$canon" "$valid" && ! _nyia_pt_cutoff_confirm "$repo" "$last" "$now"; then
-                return 1
-            fi
+            if _nyia_pt_cutoff_weaker "$last" "$canon" "$valid"; then _nyia_pt_cutoff_confirm "$repo" "$last" "$now" || return $?; fi
             ;;
         2)
             _nyia_pt_say "the record of the git history cutoff of $(nyia_show_config_text "$repo") does not verify (altered or unreadable)."
-            _nyia_pt_cutoff_confirm "$repo" "(unknown)" "$now" || return 1
+            _nyia_pt_cutoff_confirm "$repo" "(unknown)" "$now" || return $?
             ;;
     esac
     # An invalid value is not recorded (the launch refuses it later, at the tag/date check).
@@ -379,8 +376,91 @@ _nyia_pt_cutoff_confirm() {
         _nyia_pt_say "not launching. Restore the cutoff, or answer y to accept the new one."
         return 1
     fi
-    _nyia_pt_say "refusing to launch: no terminal to ask. Restore the cutoff, or launch in a terminal and approve the change."
+    nyia_refuse_no_terminal "git_history_cutoff of $1" "more git history would be visible to the session; to refuse the change, put the old value back" \
+        "$(nyia_launch_command "${PROJECT_PATH:-$1}")"
+}
+
+# === A PROJECT'S OWN PROTECTION THAT DISAPPEARS (audit 2026-12-23, GUARDS-1) ===
+# WHY: a session can delete `network_egress_policy=restrict-local` or `command_mode=safe` from the project config.
+# No widening VALUE is left to approve then: the weaker global value simply applies. So the host remembers, per
+# project, that the project itself set the protection. The record is one host-private file; its presence says so.
+
+_nyia_pt_kept_name() { _nyia_pt_name keep "$1|${2:-}"; }   # <key> [assistant]
+
+# _nyia_pt_kept <project> <key> [assistant] — 0 when this host remembers that protection.
+_nyia_pt_kept() {
+    local name path
+    name="$(_nyia_pt_kept_name "$2" "${3:-}")" && path="$(_nyia_trust_path_peek "$1" "$name")" || return 1
+    [[ -e "$path" || -L "$path" ]]
+}
+
+_nyia_pt_forget() { local name; name="$(_nyia_pt_kept_name "$2" "${3:-}")" && _nyia_pt_revoke "$1" "$name"; }
+
+# nyia_pt_gate_protection <ask|note> <project> [assistant]... — records the protections the project sets now. With
+# "ask", one that was recorded and no longer applies is asked about: yes forgets it, "no" or no terminal = 1.
+nyia_pt_gate_protection() {
+    local mode="$1" project="$2" a
+    shift 2
+    _nyia_pt_protection_one "$mode" "$project" NYIA_NETWORK_EGRESS_POLICY "" || return $?
+    for a in "$@"; do
+        [[ -z "$a" ]] || _nyia_pt_protection_one "$mode" "$project" NYIA_COMMAND_MODE "$a" || return $?
+    done
+}
+
+_nyia_pt_protection_one() {
+    local mode="$1" project="$2" key="$3" a="$4" r value src strong=0 line name
+    if [[ "$key" == NYIA_COMMAND_MODE ]]; then
+        line="command_mode=safe"
+        r="$(resolve_command_mode "$a" "$project")" || return 1
+        value="${r%%$'\t'*}"; [[ "$value" == full ]] || strong=1
+    else
+        line="network_egress_policy=restrict-local"
+        r="$(_resolve_whatsup_config "$key" off "$project")" || return 1
+        value="${r%%$'\t'*}"; [[ "$value" != restrict-local ]] || strong=1
+    fi
+    src="${r#*$'\t'}"
+    [[ "$src" != cli-override ]] || return 0      # typed for this launch: the project value does not matter
+    if (( strong )); then
+        [[ "$src" == project* ]] && ! _nyia_pt_kept "$project" "$key" "$a" || return 0
+        name="$(_nyia_pt_kept_name "$key" "$a")" && printf '%s' "$line" | nyia_trust_record_put "$project" "$name" 2>/dev/null \
+            || _nyia_pt_say "could not remember that this project sets $line: its removal would not be noticed."
+        return 0
+    fi
+    [[ "$mode" == ask ]] && _nyia_pt_kept "$project" "$key" "$a" || return 0
+    # A project value that is weaker than the global one is in use only because the user approved it (the settings
+    # gate, just before): that answer covers this too, so it is never asked twice.
+    if [[ "$src" == project* && -n "$(nyia_pt_entry "$key" "$value" "$project" "$a")" ]]; then
+        _nyia_pt_forget "$project" "$key" "$a"; return 0
+    fi
+    _nyia_pt_say "this project had $line${a:+ for $a}. That protection is gone: the value is now $(nyia_show_config_text "$value") (source: $(nyia_show_config_text "$src"))."
+    echo "  A container session can write the project config. To put it back: nyia config project $line" >&2
+    if ! _nyia_pt_can_ask; then
+        nyia_refuse_no_terminal "$project/.nyiakeeper/nyia.conf" "the project's own $line is gone; to put it back: nyia config project $line" \
+            "$(nyia_launch_command "$project")"
+        return $?
+    fi
+    if _nyia_pt_ask "Launch without $line?"; then
+        _nyia_pt_forget "$project" "$key" "$a"
+        return 0
+    fi
+    _nyia_pt_say "not launching. Put the line back, or answer y at the next launch."
     return 1
+}
+
+# _nyia_pt_protection_written <project> <rel> <key> <value> — `nyia config project` changed a value: the user's own
+# act. What it switches off is forgotten (no question later), what it switches on is remembered at once.
+_nyia_pt_protection_written() {
+    local project="$1" rel="$2" key="$3" value="$4" a
+    local -a as=()
+    read -ra as <<< "$NYIA_PT_ASSISTANTS"
+    for a in "${as[@]}"; do [[ "$rel" != ".nyiakeeper/$a.conf" ]] || as=("$a"); done
+    case "$key=$value" in
+        NYIA_NETWORK_EGRESS_POLICY=restrict-local|NYIA_COMMAND_MODE=safe) ;;
+        NYIA_NETWORK_EGRESS_POLICY=*) _nyia_pt_forget "$project" "$key" ;;
+        NYIA_COMMAND_MODE=*) for a in "${as[@]}"; do _nyia_pt_forget "$project" "$key" "$a"; done ;;
+        *) return 0 ;;
+    esac
+    nyia_pt_gate_protection note "$project" "${as[@]}"
 }
 
 # === SETTINGS FILES (nyia.conf, <assistant>.conf, private/ and shared/config/nyia.conf) ===
@@ -483,7 +563,7 @@ nyia_pt_gate_settings() {
     while IFS= read -r rel <&3; do
         _nyia_pt_gate_settings_file "$project" "$rel" "$@" || return 1
     done 3< <(nyia_pt_settings_rels "$@")
-    return 0
+    nyia_pt_gate_protection ask "$project" "$@"
 }
 
 # nyia_pt_gate_member_settings <repo> — the gate for a NON-consolidated workspace member's own
@@ -626,6 +706,7 @@ nyia_pt_write_project_conf() {
     else
         echo "Note: $(nyia_show_config_text "$rel") had values not approved on this host; they stay unapproved, and the next launch in a terminal asks about them." >&2
     fi
+    _nyia_pt_protection_written "$project" "$rel" "$key" "$value" || true   # the file is written: never an error now
     return 0
 }
 
@@ -764,7 +845,7 @@ nyia_pt_gate_exclusions() {
         [[ "$pair" == verified && "$copy" == "$text" ]] || approve=true
     else
         nyia_pt_excl_compare "$a" "$n" || true
-        local shown="$(nyia_show_config_text "$base/$rel")"
+        local shown; shown="$(nyia_show_config_text "$base/$rel")" || true
         if [[ "$mode" != check ]] && _nyia_pt_can_ask; then
             _nyia_pt_say "$shown changed in a way that shows more files to your sessions."
             if [[ "$pair" == broken ]]; then
@@ -834,7 +915,8 @@ _nyia_pt_excl_snapshot() {
 # .nyiakeeper/), as a path relative to <base>, NUL-terminated. The dependency dirs are not entered (as the
 # standard scan). OWNER-3: their control files get the root's protections in-container.
 nyia_pt_nested_nyia_dirs() {
-    local base="$1" m depth=$(( ${EXCLUSION_MAX_DEPTH:-5} + 1 ))
+    local base="$1" m depth
+    depth=$(( ${EXCLUSION_MAX_DEPTH:-${EXCLUSION_DEFAULT_MAX_DEPTH:-99}} + 1 ))     # no constant loaded: look deeper, never less
     while IFS= read -r -d '' m; do
         m="${m#"$base"/}"
         [[ "$m" == */.nyiakeeper ]] || continue
@@ -844,26 +926,41 @@ nyia_pt_nested_nyia_dirs() {
         -o -type d -name .nyiakeeper -print0 -prune 2>/dev/null)
 }
 
-# === PROJECT OVERLAY (OWNER-4, R4b) ===
+# === OVERLAYS, project and user (OWNER-4, R4b) ===
 
 # nyia_pt_gate_overlay <project> <assistant> — REPLY = a host-private copy of the verified project overlay
 # Dockerfile (the build reads only that copy). An unapproved one shows the diff against the last approved
 # copy (or the whole file) and asks; no terminal or "no" = 1 (not built).
 nyia_pt_gate_overlay() {
-    local project="$1" a="$2" rel=".nyiakeeper/$2/overlay/Dockerfile" name text rc=0 copy="" tmp
+    local rel=".nyiakeeper/$2/overlay/Dockerfile"
+    _nyia_pt_gate_overlay_file "$1" "$rel" "$rel" "the project overlay" "this project overlay"
+}
+
+# nyia_pt_gate_user_overlay <assistant> — the same for the user's own overlay, used by every project. WHY: its
+# folder is the assistant's shared config folder, which every session can write (audit 2026-12-23, PATHS-1).
+# The record is kept for that folder, in the same host-only state dir as a project's.
+# shellcheck disable=SC2088  # the ~ is text shown to the user, not a path to open
+nyia_pt_gate_user_overlay() {
+    _nyia_pt_gate_overlay_file "$HOME/.config/nyiakeeper/$1" overlay/Dockerfile \
+        "~/.config/nyiakeeper/$1/overlay/Dockerfile" "your personal overlay" "this personal overlay, for all your projects"
+}
+
+# _nyia_pt_gate_overlay_file <base> <rel> <shown path> <what> <question> — the gate of both overlays.
+_nyia_pt_gate_overlay_file() {
+    local base="$1" rel="$2" shown="$3" what="$4" ask="$5" name text rc=0 copy="" tmp
     REPLY=""
-    _nyia_pt_read_under "$project" "$rel" 1048576 || rc=$?
-    (( rc == 0 )) || { _nyia_pt_say "cannot read the project overlay $(nyia_show_config_text "$project/$rel") safely (a link, a second hard link, over 1 MiB or unreadable)"; return 1; }
+    _nyia_pt_read_under "$base" "$rel" 1048576 || rc=$?
+    (( rc == 0 )) || { _nyia_pt_say "cannot read $what $(nyia_show_config_text "$base/$rel") safely (a link, a second hard link, over 1 MiB or unreadable)"; return 1; }
     text="$REPLY"
     name="$(_nyia_pt_name overlay "$rel")" || return 1
-    rc=0; printf '%s' "$text" | nyia_trust_record_check "$project" "$name" || rc=$?
+    rc=0; printf '%s' "$text" | nyia_trust_record_check "$base" "$name" || rc=$?
     _nyia_pt_hook "overlay-after-check"
     if (( rc != 0 )); then
-        _nyia_pt_say "the project overlay $rel is not approved on this host. A container session can write it; its RUN steps run when the image builds."
+        _nyia_pt_say "$what $shown is not approved on this host. A container session can write it; its RUN steps run when the image builds."
         local crc=0
-        _nyia_pt_side_read "$project" "$name.copy" || crc=1
+        _nyia_pt_side_read "$base" "$name.copy" || crc=1
         copy="$REPLY"
-        if (( crc == 0 )) && printf '%s' "$copy" | nyia_trust_record_check "$project" "$name" 2>/dev/null; then :; else copy=""; crc=1; fi
+        if (( crc == 0 )) && printf '%s' "$copy" | nyia_trust_record_check "$base" "$name" 2>/dev/null; then :; else copy=""; crc=1; fi
         if (( crc == 0 )); then
             echo "  Changes since your last approval:" >&2
             _nyia_pt_show "$(diff <(printf '%s' "$copy") <(printf '%s' "$text") | grep '^[<>]' | sed 's/^</removed:/; s/^>/added:  /')"
@@ -872,17 +969,34 @@ nyia_pt_gate_overlay() {
             _nyia_pt_show "$text"
         fi
         _NYIA_PT_ASK=1
-        if ! { _nyia_pt_can_ask && _nyia_pt_ask "Build with this project overlay?"; }; then
-            _nyia_pt_say "not building: the project overlay is not approved (run the build in a terminal to approve it)."
+        if ! { _nyia_pt_can_ask && _nyia_pt_ask "Build with $ask?"; }; then
+            _nyia_pt_say "not building: $what is not approved (run the build in a terminal to approve it)."
             return 1
         fi
-        printf '%s' "$text" | _nyia_pt_side_write "$project" "$name.copy" \
-            && printf '%s' "$text" | nyia_trust_record_put "$project" "$name" \
+        printf '%s' "$text" | _nyia_pt_side_write "$base" "$name.copy" \
+            && printf '%s' "$text" | nyia_trust_record_put "$base" "$name" \
             || { _nyia_pt_say "could not record the approval; not building."; return 1; }
     fi
     tmp="$(mktemp)" || return 1
     printf '%s' "$text" > "$tmp" || { rm -f -- "$tmp"; return 1; }
     REPLY="$tmp"
+}
+
+# nyia_pt_overlay_state <assistant> [project] — REPLY = the approval of the personal overlay, or of the project's
+# with <project>, in words for --status. Reads only: nothing is asked, recorded or built.
+nyia_pt_overlay_state() {
+    local base="$HOME/.config/nyiakeeper/$1" rel=overlay/Dockerfile name text rc=0
+    [[ -z "${2:-}" ]] || { base="$2"; rel=".nyiakeeper/$1/overlay/Dockerfile"; }
+    _nyia_pt_read_under "$base" "$rel" 1048576 \
+        || { REPLY="refused (a link, a second hard link, over 1 MiB or unreadable): a build stops"; return 0; }
+    text="$REPLY"
+    name="$(_nyia_pt_name overlay "$rel")" || return 1
+    printf '%s' "$text" | nyia_trust_record_check "$base" "$name" 2>/dev/null || rc=$?
+    case "$rc" in
+        0) REPLY="approved" ;;
+        1) REPLY="changed since your approval (the next build asks)" ;;
+        *) REPLY="not approved (the next build asks)" ;;
+    esac
 }
 
 # === PROJECT ROLE FILES (Plan 436 R10-R12) ===

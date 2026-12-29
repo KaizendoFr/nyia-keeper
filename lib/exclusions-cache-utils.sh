@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
 # Copyright (c) 2024 Nyia Keeper Contributors
 # Cache utilities for exclusions system
-# Provides caching functionality to speed up repeated exclusion scans
+# Writes the list of hidden paths that the container reads. A launch never takes its mounts from it (Plan 498 R1c).
 
-# Cache TTL — bounded compromise between performance and freshness.
-# Current invalidation only tracks exclusions.conf mtime, NOT new files on disk,
-# so large values risk missing newly created sensitive files. Override with NYIA_CACHE_TTL.
-CACHE_TTL="${NYIA_CACHE_TTL:-60}"
-
-# The exact last line of every cache body (Plan 373). A body without it was torn
-# (truncated or half-written), so it is never trusted.
+# The exact last line of every cache body (Plan 373): a body without it is torn.
 NYIA_CACHE_END_MARKER="# END"
+
+# How many folder levels the exclusion scan looks at when EXCLUSION_MAX_DEPTH is not set: the one default for the scan, the
+# search for nested projects and the audit.
+# shellcheck disable=SC2034  # read by mount-exclusions.sh, project-trust.sh and exclusions-audit.sh
+EXCLUSION_DEFAULT_MAX_DEPTH=12
 
 # === SAFE HOST WRITES UNDER .nyiakeeper/ (Plan 373, R0) ===
 # WHY: the project is mounted read-write into every container, so any path under
@@ -199,14 +198,27 @@ nyia_safe_mkdir_under() {
 # ".nyiakeeper" component (the project). A path with no such component is split at
 # its directory (leaf-only check). Parameter expansion only: a name may hold a newline.
 nyia_safe_write_control_path() {
-    local p="${1:-}" root rel
+    local root rel
+    _nyia_split_control_path "${1:-}"
+    nyia_safe_write_under "${root:-/}" "$rel"
+}
+
+# nyia_safe_read_control_path <path> — the read of the same path: a regular file, no link at any level.
+nyia_safe_read_control_path() {
+    local root rel
+    _nyia_split_control_path "${1:-}"
+    nyia_safe_read_under "${root:-/}" "$rel"
+}
+
+# _nyia_split_control_path <path> — sets root and rel of the caller: the guarded project and the path below it.
+_nyia_split_control_path() {
+    local p="$1"
     case "$p" in
         .nyiakeeper/*)   root="."; rel="$p" ;;
         */.nyiakeeper/*) root="${p%%/.nyiakeeper/*}"; rel=".nyiakeeper/${p#*/.nyiakeeper/}" ;;
         */*)             root="${p%/*}"; rel="${p##*/}" ;;
         *)               root="."; rel="$p" ;;
     esac
-    nyia_safe_write_under "${root:-/}" "$rel"
 }
 
 # nyia_safe_read_file <path> — print a regular file's content, never following a link
@@ -312,6 +324,42 @@ nyia_safe_read_control_under() {
     [[ "$rc" -ne 0 ]] || cat -- "$tmp"
     rm -f -- "$tmp"
     return "$rc"
+}
+
+# _nyia_path_absent <root> <rel> — 0 only when <rel> plainly does not exist below <root>: walking the
+# components one by one, each tested with -L BEFORE -e, a missing component is met with no link before it.
+# A link (dangling or not), a leaf that is not what a file read needs, or a component that cannot be
+# inspected (parent not readable or not searchable) is NOT absent. It only picks a message and whether a
+# fallback file is tried; it never reads content (Plan 469). Bash has no descriptor-relative walk: a path
+# changed between this walk and the read can only change which message is shown, because the content
+# only ever comes from the reader.
+_nyia_path_absent() {
+    local cur="${1:-}" rest="${2:-}" comp
+    [[ -d "$cur" ]] || return 1
+    while [[ -n "$rest" ]]; do
+        comp="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        cur="$cur/$comp"
+        [[ ! -L "$cur" ]] || return 1
+        if [[ -e "$cur" ]]; then
+            [[ -n "$rest" && -d "$cur" ]] || return 1
+            continue
+        fi
+        [[ -r "${cur%/*}" && -x "${cur%/*}" ]] || return 1
+        return 0
+    done
+    return 1
+}
+
+# nyia_read_control_classified <root> <rel> [max_bytes] — Plan 469: the reader above, with the outcome
+# told apart. Returns 0 (accepted: the reader's own status, an empty file included; its bytes are printed),
+# 2 (absent: nothing there, silent) or 1 (refused: something is there and was not accepted). The reader
+# runs FIRST; classification happens only after a non-zero status and never leads to another read.
+nyia_read_control_classified() {
+    local root="${1:-}" rel="${2:-}" max="${3:-65536}"
+    nyia_safe_read_control_under "$root" "$rel" "$max" 2>/dev/null && return 0
+    _nyia_path_absent "$root" "$rel" && return 2
+    return 1
 }
 
 # nyia_safe_read_project_conf <path> — P1 for a caller holding only the full path of a project-side
@@ -455,9 +503,22 @@ nyia_host_sink_is_exposed() {
 # The cache is line- and comma-separated and ':' splits a docker -v spec, so a control
 # char (newline, CR, ...), ',' or ':' is unsafe (N10: a newline injected a cache line).
 # LC_ALL=C: character classes must not depend on the user's locale.
+# A name that is not valid UTF-8 is unsafe too (Plan 498 R3): Docker rewrites its bytes, so the placeholder would land beside
+# the real file.
 _exclusion_name_is_safe() {
     local -x LC_ALL=C
-    [[ ! "$1" =~ [[:cntrl:],:] ]]
+    [[ ! "$1" =~ [[:cntrl:],:] ]] || return 1
+    _exclusion_name_is_utf8 "$1"
+}
+
+# _exclusion_name_is_utf8 <text> — 0 when every byte belongs to a well-formed UTF-8 sequence (RFC 3629 table 3-7).
+_exclusion_name_is_utf8() {
+    local -x LC_ALL=C
+    [[ "$1" == *[$'\x80'-$'\xff']* ]] || return 0
+    local t=$'[\x80-\xbf]' re
+    re=$'^([^\x80-\xff]|[\xc2-\xdf]'"$t"$'|\xe0[\xa0-\xbf]'"$t"$'|[\xe1-\xec\xee\xef]'"$t$t"$'|\xed[\x80-\x9f]'"$t"
+    re+=$'|\xf0[\x90-\xbf]'"$t$t"$'|[\xf1-\xf3]'"$t$t$t"$'|\xf4[\x80-\x8f]'"$t$t"')*$'
+    [[ "$1" =~ $re ]]
 }
 
 # === ESCAPING UNTRUSTED TEXT (Plan 376 R4e, R4c) ===
@@ -541,6 +602,19 @@ nyia_show_config_text() {
         printf '%s' '(unprintable value)'
     fi
 }
+
+# nyia_refuse_no_terminal <file or folder> <why> <command> — a launch needs an approval and nobody can give it: one message
+# with what, why and the command, and one code of its own (docs/AUTOMATE_CONTRACT.md section 11). An unattended run still
+# ends with 73: its guard maps every refusal. <command> holds paths quoted with %q (Plan 509 R15).
+NYIA_RC_APPROVAL_MISSING=77
+nyia_refuse_no_terminal() {
+    printf 'Nyia refuses to start: an approval is missing, and there is no terminal to ask (exit %s).\n' "$NYIA_RC_APPROVAL_MISSING" >&2
+    printf '  What: %s\n  Why:  %s\n  Type this once in a terminal and answer the question: %s\n' "$(nyia_show_config_text "$1")" "$2" "$3" >&2
+    return "$NYIA_RC_APPROVAL_MISSING"
+}
+
+# nyia_launch_command <project> — the command that starts this session again, for that message.
+nyia_launch_command() { printf 'cd %q && nyia-%s' "$1" "${ASSISTANT_CLI:-claude}"; }
 
 # === PER-PROJECT HOST-PRIVATE STATE (Plan 363, primitive P2) ===
 
@@ -923,9 +997,7 @@ exclusions_cache_meta_file() {
     printf '%s/cache-meta\n' "$d"
 }
 
-# read_exclusions_cache_snapshot <project> — read the cache ONCE (Plan 373, risk M1),
-# so validation and the cache-hit parse see the same bytes: a body truncated or
-# swapped between a check and a second read can no longer be trusted.
+# read_exclusions_cache_snapshot <project> — read the list of the last launch, for the upgrade notice.
 # Sets NYIA_CACHE_SNAPSHOT (body) and NYIA_CACHE_SNAPSHOT_VERSION (header version,
 # set even when the body is invalid: exclusion_upgrade_notice reads it, Plan 373 step
 # 16, D-20261018-111007). Returns 1 when absent or unsafe.
@@ -943,51 +1015,6 @@ read_exclusions_cache_snapshot() {
     return 0
 }
 
-# _exclusions_snapshot_is_complete <project> — header matches the current key and the
-# last line is exactly the end marker.
-_exclusions_snapshot_is_complete() {
-    local project_path="$1"
-    [[ "${NYIA_CACHE_SNAPSHOT##*$'\n'}" == "$NYIA_CACHE_END_MARKER" ]] || return 1
-    # Plan 224: validate cache key header (version + config content hash)
-    if declare -f compute_cache_key >/dev/null 2>&1; then
-        local expected_key
-        expected_key=$(compute_cache_key "$project_path")
-        if [[ "${NYIA_CACHE_SNAPSHOT%%$'\n'*}" != "# EXCL_CACHE_V=$expected_key" ]]; then
-            if declare -f print_verbose >/dev/null 2>&1; then
-                print_verbose "Exclusions cache stale (version/config changed), rescanning"
-            fi
-            return 1
-        fi
-    fi
-    return 0
-}
-
-# Check if exclusions cache is valid for a project. On success the validated body is
-# left in NYIA_CACHE_SNAPSHOT for the caller to parse (no second read).
-is_exclusions_cache_valid() {
-    local project_path="$1"
-    local cache_file cache_meta
-    cache_file="$(exclusions_cache_file "$project_path")" || return 1
-    cache_meta="$(exclusions_cache_meta_file "$project_path")" || return 1
-
-    read_exclusions_cache_snapshot "$project_path" || return 1
-    _exclusions_snapshot_is_complete "$project_path" || return 1
-
-    # Check if config has changed (stored in meta file)
-    if [[ -e "$cache_meta" || -L "$cache_meta" ]]; then
-        local stored_mtime current_mtime
-        stored_mtime="$(nyia_safe_read_file "$cache_meta")" || return 1
-        current_mtime=$(get_exclusions_config_mtime "$project_path")
-        [[ "$stored_mtime" == "$current_mtime" ]] || return 1
-    fi
-
-    # Age check (simple, works on both platforms). The stat can only reject. A future
-    # mtime (clock skew, a synced FS, a pre-upgrade container) gives a negative age that
-    # would never reach the TTL: invalid (phase D SF3).
-    local cache_age=$(( $(date +%s) - $(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0) ))
-    [[ $cache_age -ge 0 && $cache_age -lt $CACHE_TTL ]]
-}
-
 # _join_csv <item>... — comma-joined arguments (the cache list format).
 _join_csv() {
     local IFS=","
@@ -999,9 +1026,9 @@ _join_csv() {
 # shellcheck disable=SC2154
 _build_exclusions_cache_body() {
     local project_path="$1"
-    # Compute cache key header for auto-invalidation (Plan 224). An uncacheable scan
+    # The key says for which conf and scan mode the list was written (Plan 224). An uncacheable scan
     # (Plan 373: an unsafe name was hidden through its parent) gets a key that never
-    # matches compute_cache_key, so every launch rescans; the body stays readable for
+    # matches compute_cache_key; the body stays readable for
     # the entrypoint's skip-worktree (it only reads the excluded_*/system_* keys).
     if [[ "${EXCLUSION_SCAN_UNCACHEABLE:-false}" == "true" ]]; then
         echo "# EXCL_CACHE_V=${EXCL_CACHE_VERSION:-0}:nocache"
@@ -1021,6 +1048,28 @@ _write_cache_pair() {
     printf '%s\n' "$5" | nyia_safe_write_under "$1" "$3"
 }
 
+# Plan 357: this lib's own folder, absolute, fixed ONCE when the file loads. Never recomputed at call
+# time and never relative: a later cd into a project (or a CDPATH it controls) must not make the
+# handler below source a footprint-policy.sh that belongs to the project.
+_NYIA_ECU_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || _NYIA_ECU_LIB_DIR=""
+
+# _ecu_ensure_ignore_rules <project> <rel-file>... — put Nyia's git ignore rules in force before the
+# caller writes those files (Plan 357). Always returns 0 (warn and write). When the library cannot be
+# loaded, ONE warning line says the rules were not checked, even outside git, and git is never called.
+_ecu_ensure_ignore_rules() {
+    if ! declare -F nyia_ensure_ignore_rules >/dev/null 2>&1 \
+       && [[ -n "$_NYIA_ECU_LIB_DIR" && "$_NYIA_ECU_LIB_DIR" == /* ]]; then
+        # shellcheck source=lib/footprint-policy.sh
+        source "$_NYIA_ECU_LIB_DIR/footprint-policy.sh" >/dev/null 2>&1 || true
+    fi
+    if declare -F nyia_ensure_ignore_rules >/dev/null 2>&1; then
+        nyia_ensure_ignore_rules "$@"
+    else
+        printf 'Nyia Keeper: git ignore rules not checked (library not loaded) for: %s\n' "${*:2}" >&2
+    fi
+    return 0
+}
+
 # Write exclusions to cache (from the global excluded_files/excluded_dirs/system_*
 # associative arrays). Never follows a link, never renames (a rename would detach the live ro
 # bind), serialised by a lock outside the project. The state dir first: it is what a launch
@@ -1029,6 +1078,8 @@ _write_cache_pair() {
 write_exclusions_cache() {
     local project_path="$1"
     local nyia_dir="$project_path/.nyiakeeper"
+    # Plan 357: the cache lists where the secrets are, so its ignore rule comes before the first write.
+    _ecu_ensure_ignore_rules "$project_path" .nyiakeeper/.excluded-files.cache .nyiakeeper/.cache-meta
     nyia_safe_mkdir_control_dir "$nyia_dir" || return 1
 
     local body meta state lock rc=0
@@ -1049,5 +1100,4 @@ write_exclusions_cache() {
 
 # Export functions so they can be used after sourcing
 export -f get_exclusions_config_mtime
-export -f is_exclusions_cache_valid
 export -f write_exclusions_cache

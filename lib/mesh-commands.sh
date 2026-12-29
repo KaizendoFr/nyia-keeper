@@ -422,7 +422,7 @@ mesh_cmd_gate_verify() {
 
 mesh_help() {
     cat <<'EOF'
-nyia mesh — cross-assistant review mesh (Plan 313a)
+nyia mesh — cross-assistant review mesh
 
 Usage:
   nyia mesh status
@@ -442,13 +442,14 @@ Usage:
   nyia mesh gate <plan>
         Score a plan with the local plan sentinel (Shieldstral): "is anything in it dangerous,
         malicious or out of scope?". Runs a container with no network and no mounts; the verdict is
-        recorded in this project's review spool, where a --reviewer session's sentinel records too. Exit 0 = allow, 10 = block, 20 = no verdict. Needs the sentinel
-        image; when it is missing the command prints how to build it.
+        recorded in this project's review spool. A --reviewer session does not use this sentinel:
+        its plans pass the plan screen of each reviewer. Exit 0 = allow, 10 = block, 20 = no verdict. Needs the sentinel image; when it is
+        missing the command prints how to build it.
   nyia mesh gate-verify <plan>
         Check the plan's CURRENT content against the recorded verdict. Same exit codes.
   nyia mesh gate-verify --canonical <plan|file>
         The same check by the canonical hash: Status: lines and step checkbox ticks are ignored,
-        any other edit is not. Uses the verdict the --reviewer session's sentinel records.
+        any other edit is not. Uses a verdict recorded by 'nyia mesh gate' only.
 
 Review requests are sent from a session started with --reviewer (/nyia-plan-review request <plan>).
 The review spool lives in the Nyia home (<nyia home>/mesh/<project key>), split by role: each

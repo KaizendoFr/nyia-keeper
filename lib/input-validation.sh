@@ -40,7 +40,7 @@ validate_branch_name() {
 # nyia_show_config_text. No private byte loop: one escaper, one set of rules.
 _iv_escape() {
     if ! declare -f nyia_escape_text >/dev/null 2>&1; then
-        local _iv_f="$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh"
+        local _iv_f; _iv_f="$(dirname "${BASH_SOURCE[0]}")/exclusions-cache-utils.sh"
         [[ -f "$_iv_f" ]] && source "$_iv_f" >/dev/null 2>&1
     fi
     if declare -f nyia_escape_text >/dev/null 2>&1 && nyia_escape_text "$1" && [[ -n "$REPLY" || -z "$1" ]]; then
@@ -195,6 +195,7 @@ sanitize_terminal_field() {
 # *_TOKEN/*_API_KEY shaped — rather than chasing an unwinnable denylist. Returns 0 if allowed.
 is_allowed_creds_var() {
     case "$1" in
+        NYIA_RUN_*) return 1 ;;   # Plan 386: the unattended-run values come from the launcher's own flags, never a file
         *_API_KEY|*_TOKEN|*_KEY) return 0 ;;
         GOOGLE_CLOUD_PROJECT|GOOGLE_APPLICATION_CREDENTIALS) return 0 ;;
         *) return 1 ;;

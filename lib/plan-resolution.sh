@@ -64,25 +64,9 @@ resolve_plan_dir() {
     return 1
 }
 
-# resolve_reviews_dir <N> — where plan N's review/state files live:
-#   new shape  -> plans/N-slug/reviews/   ;  legacy flat -> the plans root (loose reviews).
-# Non-zero only if the plan itself does not resolve.
-resolve_reviews_dir() {
-    local n="$1" dir
-    [[ "$n" =~ ^[0-9]+[a-z]?$ ]] || return 2   # shape guard: exact NNN[a] only (no glob/traversal)
-    if dir="$(resolve_plan_dir "$n")"; then
-        printf '%s\n' "$dir/reviews"; return 0
-    fi
-    if resolve_plan_file "$n" >/dev/null 2>&1; then
-        printf '%s\n' "$NYIA_PLANS_DIR"; return 0
-    fi
-    return 1
-}
-
 # --- Plan Status (Plan 331a Step 5; consumed by the 331d generator) ---
-# Valid enum; severity order (worst first) drives meta aggregation.
+# Valid enum.
 NYIA_PLAN_STATUSES="Draft Ready Active Blocked Review Done Dropped"
-NYIA_STATUS_SEVERITY="Blocked Active Review Ready Draft Done Dropped"
 
 # validate_plan_status <value> — 0 if a valid enum member, else 1.
 validate_plan_status() {
@@ -98,7 +82,7 @@ validate_plan_status() {
 # (which can happen long after adoption), read_plan_status recognizes these and MAPS them to the enum.
 # This is compat only — run `nyia plans status-backfill` to write canonical lines. Drop this block + the
 # heading/bold matching in the status scan once old projects are migrated (target below).
-NYIA_LEGACY_STATUS_SUNSET="2026-12-31"   # decision point to remove legacy-Status recognition
+# Decision point to remove the legacy-Status recognition: 2026-12-31.
 
 # _map_legacy_status <free-text value> — best-effort map of a legacy/free-text status to the enum ('' if none).
 _map_legacy_status() {
@@ -108,6 +92,7 @@ _map_legacy_status() {
         # "still a DRAFT (not implemented); …" must not become Done via *implemented*, and 94a's
         # "ANALYZED - DECISION REQUIRED" is a pending decision (Draft), not a finished plan.
         *"not implemented"*|*unimplemented*|*"not complete"*|*incomplete*|*"not done"*|*"not finished"*) printf 'Draft' ;;
+        *abandoned*)                                                     printf 'Dropped' ;;   # before *done*: "aban-done-d"
         implemented*|closed*)                                            printf 'Done' ;;
         analyzed*|planning*)                                             printf 'Draft' ;;
         *complete*|*done*|*finished*|*shipped*|*merged*)                 printf 'Done' ;;
@@ -115,10 +100,19 @@ _map_legacy_status() {
         *blocked*|*waiting*|*stuck*)                                     printf 'Blocked' ;;
         *review*)                                                        printf 'Review' ;;
         ready*|*"ready for"*|*approved*)                                 printf 'Ready' ;;
-        *dropped*|*abandoned*|*obsolete*|*deferred*|*superseded*|*cancel*|*"won't"*|*wontfix*) printf 'Dropped' ;;
+        *dropped*|*obsolete*|*deferred*|*superseded*|*cancel*|*"won't"*|*wontfix*) printf 'Dropped' ;;
         draft*|*planned*|*"not started"*|*todo*)                          printf 'Draft' ;;
         *) printf '' ;;
     esac
+}
+
+# _plan_head_text <file> — REPLY = the first 64 KiB, up to a NUL byte. The status is near the top by contract, and a
+# session can leave a file of many gigabytes that every launch and exit would read (Plan 509 R13). No process per plan.
+_plan_head_text() {
+    local -x LC_ALL=C
+    REPLY=""
+    if [[ -n "${_PLAN_READ_WHOLE:-}" ]]; then IFS= read -r -d '' REPLY < "$1" || true   # backfill: it writes, so it reads all
+    else IFS= read -r -d '' -n 65536 REPLY < "$1" || true; fi
 }
 
 # read_plan_status <plan_file> — print the plan's Status to stdout (warnings to stderr):
@@ -127,10 +121,11 @@ _map_legacy_status() {
 #                    and the status backfill, ignore rc and would render/stamp garbage like "Status: the").
 # Recognizes the canonical `Status: <enum>` AND (temporary) legacy `## Status:` / `**Status**:` / free-text.
 read_plan_status() {
-    local f="$1" val="" first mapped in_fence=0 line
+    local f="$1" val="" first mapped in_fence=0 line REPLY
     if [[ ! -f "$f" ]]; then
         printf 'Draft\n'; printf 'warning: plan file not found: %s\n' "$(nyia_show_config_text "$f")" >&2; return 2
     fi
+    _plan_head_text "$f"
     # Line-by-line (no pipe → set -e safe), skipping code-fenced lines so a fenced "Status:" can't win.
     # Match canonical `Status:` OR a legacy heading `## Status:` / bold `**Status**:` — first non-fenced wins.
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -139,7 +134,7 @@ read_plan_status() {
         if [[ "$line" =~ ^[[:space:]]*(#+[[:space:]]*)?(\*\*)?Status(\*\*)?:[[:space:]]*(.+)$ ]]; then
             val="${BASH_REMATCH[4]}"; break
         fi
-    done < "$f"
+    done <<< "$REPLY"
     if [[ -z "$val" ]]; then
         printf 'Draft\n'; printf 'warning: no Status: field in %s — defaulting to Draft\n' "$(nyia_show_config_text "$f")" >&2; return 0
     fi
@@ -160,28 +155,18 @@ read_plan_status() {
 # label is FREE TEXT (no enum, no legacy mapping), and an absent field is NORMAL — empty output, return 0,
 # no warning. Used by the /nyia-plan-status skill to group plans by roadmap axis. Plan 335.
 read_plan_roadmap() {
-    local f="$1" val="" in_fence=0 line
+    local f="$1" val="" in_fence=0 line REPLY
     [[ -f "$f" ]] || return 0
+    _plan_head_text "$f"
     while IFS= read -r line || [[ -n "$line" ]]; do
         case "$line" in '```'*) in_fence=$((1 - in_fence)); continue ;; esac
         [[ $in_fence -eq 1 ]] && continue
         if [[ "$line" =~ ^[[:space:]]*(#+[[:space:]]*)?(\*\*)?Roadmap(\*\*)?:[[:space:]]*(.+)$ ]]; then
             val="${BASH_REMATCH[4]}"; break
         fi
-    done < "$f"
+    done <<< "$REPLY"
     val="${val%%[[:space:]]#*}"                  # strip a trailing " # comment" (needs a space before #, so "C#" is safe)
     val="${val%"${val##*[![:space:]]}"}"         # trim trailing whitespace
     [[ -n "$val" ]] && printf '%s\n' "$val"
     return 0
-}
-
-# meta_status_aggregate <s1> <s2> ... — print the worst-of status by severity order.
-meta_status_aggregate() {
-    local want s
-    for want in $NYIA_STATUS_SEVERITY; do
-        for s in "$@"; do
-            [[ "$s" == "$want" ]] && { printf '%s\n' "$want"; return 0; }
-        done
-    done
-    printf 'Draft\n'; return 1
 }

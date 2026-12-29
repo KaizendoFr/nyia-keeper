@@ -22,6 +22,7 @@ NYIA_HIDE_FOOTPRINT_LIB_LOADED=1
 # Marker lines of the block Nyia writes ONCE into the project's tracked .gitignore (R4d). The block's
 # presence, not each line's, is the "already written" signal, so a line a user deletes stays deleted.
 NYIA_GITIGNORE_BEGIN="# >>> nyia-keeper footprint (written once; edit freely, Nyia does not re-add removed lines) >>>"
+# shellcheck disable=SC2034  # read by lib/footprint-policy.sh
 NYIA_GITIGNORE_END="# <<< nyia-keeper footprint <<<"
 
 # The root prompt names older Nyia linked into .nyiakeeper/<cli>/ (Plan 392: no longer created; kept to

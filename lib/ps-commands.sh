@@ -17,10 +17,9 @@ _NYIA_PSC_DIR="$(dirname "${BASH_SOURCE[0]}")"
 # tab or newline, so a hostile label cannot add a field or a row. Order = _ps_inspect's field names.
 _NYIA_PS_INSPECT_FORMAT='{{json .Id}}	{{json .Name}}	{{json .Config.Image}}	{{json .Image}}	{{json .State.Status}}	{{json .State.StartedAt}}	{{json (index .Config.Labels "org.nyia.owner")}}	{{json (index .Config.Labels "org.nyia.role")}}	{{json (index .Config.Labels "org.nyia.assistant")}}	{{json (index .Config.Labels "org.nyia.project")}}	{{json (index .Config.Labels "org.nyia.reviewer")}}'
 _NYIA_PS_ROLES="session shell login reviewer screen-plan screen-review sentinel-watch sentinel-gate helper"
-# = mesh_mcp.py WORKER_RE / WORKER_STALE / WORKER_BUSY_STALE
+# = mesh_mcp.py WORKER_RE / WORKER_STALE (busy or not: the reviewer renews its life sign every 10 s)
 _NYIA_PS_WORKER_RE='^ts=([0-9]{1,12}) state=(up|busy|exit) cause=([a-z-]{1,20})$'
 _NYIA_PS_WORKER_STALE=60
-_NYIA_PS_WORKER_BUSY_STALE=3600
 
 _ps_err() { printf 'nyia %s: %s\n' "$_NYIA_PS_CMD" "$*" >&2; }
 _ps_show() { nyia_show_config_text "$1"; }
@@ -151,8 +150,7 @@ _ps_reviewer_health() {
     ts=$((10#${BASH_REMATCH[1]}))
     case "${BASH_REMATCH[2]}" in
         exit) printf 'gone' ;;
-        busy) if (( $3 - ts > _NYIA_PS_WORKER_BUSY_STALE )); then printf 'unknown'; else printf 'up'; fi ;;
-        *)    if (( $3 - ts > _NYIA_PS_WORKER_STALE )); then printf 'unknown'; else printf 'up'; fi ;;
+        *)    if (( $3 - ts >= _NYIA_PS_WORKER_STALE )); then printf 'unknown'; else printf 'up'; fi ;;
     esac
 }
 
@@ -231,7 +229,7 @@ _ps_discover() {
 }
 
 nyia_ps() {
-    _NYIA_PS_CMD=ps
+    _NYIA_PS_CMD="ps"
     command -v docker >/dev/null 2>&1 || { _ps_err "docker not found"; return 1; }
     _ps_need_libs || return 1
     local ids id now i key role
@@ -297,6 +295,7 @@ nyia_ps() {
 
 # nyia_web_list — the running --web sessions with their address (no secret: an unpaired browser gets T3's empty
 # page). Selected by the owner label and org.nyia.web=<port>, which the launcher sets (lib/web-launch.sh).
+# shellcheck disable=SC2178,SC2128  # false alarm: "w" is an array in another function
 nyia_web_list() {
     _NYIA_PS_CMD=web
     command -v docker >/dev/null 2>&1 || { _ps_err "docker not found"; return 1; }
@@ -395,7 +394,8 @@ Usage:
 
 Columns of nyia ps:
   CONTAINER  first 12 hex digits of the container ID (nyia restart accepts it)
-  ROLE       session, shell, login, reviewer, screen-plan, screen-review, sentinel-watch, sentinel-gate, helper;
+  ROLE       session, shell, login, reviewer, screen-plan, screen-review, sentinel-watch,
+             sentinel-gate, helper;
              unlabelled = a nyiakeeper- name without Nyia labels (an older Nyia, or not Nyia)
   HEALTH     reviewer: up, gone, unknown, ambiguous (several peers of one project and reviewer);
              screen: up, screening, starting, down(<cause>), unknown (from its heartbeat);
@@ -408,7 +408,7 @@ handle_ps_command() {
     case "${1:-}" in
         help|--help|-h) ps_help; return 0 ;;
         "") nyia_ps ;;
-        *) _NYIA_PS_CMD=ps; _ps_err "takes no arguments (see nyia ps --help)"; return 1 ;;
+        *) _NYIA_PS_CMD="ps"; _ps_err "takes no arguments (see nyia ps --help)"; return 1 ;;
     esac
 }
 

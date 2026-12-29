@@ -139,11 +139,11 @@ Per assistant (what is verified):
 | Assistant | Persona `model:` field | Subagent model per call | Source |
 |---|---|---|---|
 | Claude | yes, set in every shipped file | `model` of the Agent tool: `haiku`, `sonnet`, `opus`, `fable` | files and skills observed; the env var not run |
-| Codex | none (the personas are text in the system prompt) | `spawn_agent` `model`, when offered (not run) | `-m, --model` seen in codex 0.171.0 `--help`; `spawn_agent` UNVERIFIED |
+| Codex | none (the personas are text in the system prompt) | `spawn_agent` `model`: the child runs on it; an unknown name is refused with the list of accepted ones | measured on codex 0.179.0 (scripted model API) |
 | OpenCode | the field exists: opencode 1.19.6 reads `model: provider/model` from an agent file (probe, `opencode debug agent`). Shipped files carry none: the id is provider-specific and would break a user on another provider | none: `task` has no model choice | field VERIFIED (parse); effect not run |
-| Vibe | the shipped toml files carry none; UNVERIFIED | no subagent tool | UNVERIFIED |
+| Vibe | the shipped toml files carry none; `active_model` in an agent file works | none per call: name an agent file that sets `active_model` | measured on vibe 3.2.7 (scripted model API) |
 
-The OpenCode copies carry no model line by decision (a provider-specific id); the Vibe field is not verified, so its copies carry none either. Claude is the only assistant where the persona files steer the cost.
+The OpenCode copies carry no model line by decision (a provider-specific id); the Vibe copies carry none either: the name is an alias of the user's own config. Claude is the only assistant where the persona files steer the cost.
 
 ---
 

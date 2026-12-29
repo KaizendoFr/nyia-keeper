@@ -9,7 +9,7 @@ test sidecar) but not the rest of your LAN.
 > **Opt-in, default off.** Nothing changes unless you enable it.
 
 ```bash
-# Enable for a project (or globally / per assistant, like any nyia config key):
+# Enable for a project (or globally: nyia config global ...; there is no per-assistant form):
 nyia config project network_egress_policy=restrict-local
 
 # Back to default (unrestricted):
@@ -17,8 +17,10 @@ nyia config project network_egress_policy=off
 ```
 
 `network_egress_policy` is a standard `nyia config` key: `off` | `restrict-local`,
-default `off`, validated, and visible in `nyia config view`. It follows normal scope
-precedence (CLI → project → global → team → default).
+default `off`, validated, and visible in `nyia config view`. The project value
+(`.nyiakeeper/nyia.conf`) wins over the global one, then the default; a project value that lowers your
+global `restrict-local` needs your approval. Any other value written by hand in one of those two files
+(`restrict_local`, `on`, a comment after the value) **stops the launch** with a message.
 
 ## What the default (`off`) does — and doesn't — cover
 
@@ -33,27 +35,19 @@ The container keeps the assistant off your **filesystem** (that's the box — se
   (`169.254.169.254`). On **native Linux the default is `--network host`** (see below), so loopback and
   the whole LAN are reachable — a prompt-injected "test the API" can become lateral movement.
 
-Turn on `restrict-local` when that matters (corporate network, sensitive repo, cloud VM). Note the
-**enforcement is Linux / nftables-based**; on macOS/WSL2 the network mode already uses a bridge, but the
-firewall variant differs — see the Phase A/B notes below.
+Turn on `restrict-local` when that matters (corporate network, sensitive repo, cloud VM). Note that
+**enforcement is native Linux only** (nftables); on macOS and WSL2 (Docker Desktop) a launch with
+`restrict-local` is refused — see [Platform support](#platform-support).
 
-## What restrict-local does (Phase A: network substrate)
+## What restrict-local does
 
-Today, native-Linux launches use `--network host` — the container shares the host's
-network stack and can reach all of loopback **and the entire LAN**. That is the
-opposite of the goal, and it means any in-container firewall would edit the *host*
-firewall. So restrict-local first moves the container off host networking into its
-**own network namespace**:
-
-- **Native Linux**: the assistant launches on a dedicated bridge network
-  (`nyia-egress`) instead of `--network host`, with
-  `--add-host=host.docker.internal:host-gateway` so host services stay reachable.
-  The bridge is created on demand; if it cannot be created, the launch is **refused
-  (fail-closed)**.
-- **Docker Desktop / WSL2**: already uses a bridge, so the network *mode* is
-  unchanged here — only `host.docker.internal` is added. (The firewall in Phase B is
-  what differs.)
-- **off**: byte-for-byte today's behavior (`--network host` on native Linux).
+With `off`, a native-Linux launch uses `--network host`: the container shares the host's network stack and
+can reach all of loopback **and the entire LAN**, and a firewall inside it would edit the *host*
+firewall. So `restrict-local` first gives the container its **own network**: a dedicated bridge
+(`nyia-egress`) instead of `--network host`, with `--add-host=host.docker.internal:host-gateway` so host
+services stay reachable. The bridge is created on demand; if it cannot be created, the launch is
+**refused (fail-closed)**. A bridge alone still routes to the LAN, so the block itself is the
+[firewall](#the-firewall-and-its-allowlist) inside the container.
 
 ### RAG / ollama still works
 
@@ -68,19 +62,10 @@ launcher says so and falls back to auto-detection; when it is reachable but lack
 embedding model, RAG fails fast as usual (never a silent switch to another host). Web egress (e.g. `curl https://example.com`) also still works — only the
 local network is the target of restriction.
 
-## ⚠️ Limitation (Phase A alone)
+## The firewall and its allowlist
 
-A plain bridge **still routes to the LAN**. Phase A only relocates the container into
-its own netns — it does **not** yet block local destinations. The actual egress
-firewall (allow web + DNS, deny private ranges, allow a user-editable host:port
-allowlist) is **Phase B** and runs as in-container nftables applied at root then
-locked (NET_ADMIN dropped before the session). Until Phase B is enabled, treat
-restrict-local as "isolated netns + host-gateway", not "LAN blocked".
-
-## The firewall (Phase B): allowlist + enforcement
-
-Phase B adds the actual enforcement as an **in-container nftables firewall**, shipped
-as an opt-in **egress-hardened image variant** (tag suffix `-egress`).
+The enforcement is an **in-container nftables firewall**, shipped as an opt-in **egress-hardened image
+variant** (tag suffix `-egress`).
 
 **End users don't build anything.** Under restrict-local, nyia **pulls the published
 `-egress` variant automatically** and launches it instead of the default image. It then
@@ -99,7 +84,6 @@ nyia-claude --build-custom-image --egress      # egress-hardened version of YOUR
 
 > An egress image must always be the outermost layer — you cannot build *on top of* one,
 > and `--image <x>-egress` is rejected (use the config key, which selects it safely).
-> See `docs/DEV_GUIDE_EGRESS.md` for the architecture.
 
 What the firewall allows / denies:
 
@@ -109,7 +93,7 @@ What the firewall allows / denies:
 - **Allow (conditional)**: ollama at `host-gateway:11434`, only when RAG is enabled.
 - **Deny**: the private / special-use ranges — `10/8`, `172.16/12`, `192.168/16`,
   `169.254/16` (link-local), `127/8`, `100.64/10` (CGNAT), `192.0.0/24`, `198.18/15`,
-  `240/4`.
+  `224/4` (multicast), `240/4`. All IPv6 is dropped.
 
 So: full web egress, your allow-listed local `host:port`s (e.g. the test sidecar), and
 nothing else on the LAN.
@@ -130,6 +114,9 @@ not have is used only when you approved that file on this host (asked once, in a
 Not approved, or no terminal: the entry is left out, with one notice line. The host builds the final
 list and passes it to the firewall (`NYIA_EGRESS_ALLOWLIST`); the egress image no longer reads the
 project files. Rebuild the egress variant: a launch refuses one older than firewall version 2.
+
+A session can also delete the project's `network_egress_policy=restrict-local` line. The host remembers that the
+project had it: the next launch asks before it starts without the firewall, and refuses when no terminal can answer.
 
 See `config/network-allow.conf.example`. Validation is strict (fail-closed): only
 `tcp`/`udp`, a single port `1..65535`, a hostname or IPv4 literal — no CIDRs, no

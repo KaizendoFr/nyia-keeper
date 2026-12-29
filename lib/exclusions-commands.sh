@@ -5,7 +5,7 @@
 # Provides commands for managing mount exclusions
 
 # Source shared cache utilities first
-# Keyed on a function the lib never exports: it exports is_exclusions_cache_valid, so a
+# Keyed on a function the lib never exports: it exports get_exclusions_config_mtime, so a
 # child bash would inherit that one alone and skip the rest (the safe writers).
 # Plan 375: all host git goes through nyia_host_git (a sibling in both layouts).
 declare -f nyia_host_git >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/host-git.sh" 2>/dev/null || true
@@ -24,6 +24,11 @@ if ! declare -f get_exclusion_patterns >/dev/null 2>&1; then
     }
 fi
 
+# Plan 490: `nyia exclusions audit` (Gitleaks) lives in a sibling file, in every layout.
+if ! declare -f exclusions_audit >/dev/null 2>&1 && ! source "$(dirname "${BASH_SOURCE[0]}")/exclusions-audit.sh" 2>/dev/null; then
+    exclusions_audit() { echo "Error: nyia exclusions audit could not load its library (exclusions-audit.sh is missing or broken): reinstall Nyia Keeper" >&2; return 1; }
+fi
+
 # get_find_case_args comes from mount-exclusions.sh (Plan 373 N6): a copy here without
 # the WSL2/NTFS branch overrode it for a whole launch (auto-init sources this file).
 
@@ -31,6 +36,7 @@ fi
 if ! declare -f print_header >/dev/null 2>&1; then
     print_header() { printf '\033[1m%s\033[0m\n' "$1"; }
     print_success() { printf '\033[32m✅ %s\033[0m\n' "$1"; }
+    declare -f print_warning >/dev/null 2>&1 || print_warning() { printf '⚠️  %s\n' "$1"; }
     print_error() { printf '\033[31m❌ %s\033[0m\n' "$1" >&2; }
     print_info() { printf '\033[37m📍 %s\033[0m\n' "$1"; }
 fi
@@ -72,6 +78,18 @@ get_workspace_repos_for_exclusions() {
     fi
 }
 
+# _exclusions_repo_conf <workspace root> <repo> — REPLY = the exclusions file a launch reads for that member (Plan 498 R6):
+# in a consolidated workspace the one kept at the root, not a file the member may still hold. nyia_ws_load_consolidated
+# must have run. A link is never read: REPLY is then a path that does not exist.
+_exclusions_repo_conf() {
+    local conf="$2/.nyiakeeper/exclusions.conf"
+    if [[ "${NYIA_WS_CONSOLIDATED:-}" == true ]]; then
+        if nyia_member_id "$2"; then conf="$1/.nyiakeeper/projects/$REPLY/exclusions.conf"; else conf=""; fi
+    fi
+    [[ ! -L "$conf" ]] || conf=""
+    REPLY="$conf"
+}
+
 # === LIST: a rendering of the mount scan (Plan 373, R3/R5) ===
 # `list` used to run its own, divergent scan and to WRITE the cache with it, so a launch
 # within the TTL hid what `list` found, not what the mount scan finds (F2/F3). It now
@@ -101,7 +119,7 @@ exclusions_list() {
     if [[ "$recreate" == "true" ]]; then
         _exclusions_recreate_cache "$project_path" || return 1
     fi
-    _exclusions_list_project "$project_path" "$recreate"
+    _exclusions_list_project "$project_path"
 }
 
 # _exclusions_list_deep_ok <deep> <recreate> — 1 (with the reason) for --deep --recreate:
@@ -130,7 +148,7 @@ Usage: nyia exclusions list [path] [--recreate | --deep]
 Show what the next launch hides (root and every workspace repo).
 Without --recreate, list never writes anything.
   --recreate   Rebuild .nyiakeeper/.excluded-files.cache now with the launch's own scan
-               (a launch within the cache TTL uses that cache instead of rescanning).
+               (the list the container reads; every launch scans and rewrites it).
                Like a launch, it also creates the missing control files
                (.nyiakeeper/exclusions.conf and .cache-meta)
   --deep       Also search inside dependency dirs (node_modules, vendor, .venv ...),
@@ -141,15 +159,14 @@ Without --recreate, list never writes anything.
 USAGE
 }
 
-# _exclusions_recreate_cache <project> — the launch's own scan, forced over a valid
-# cache, written by the launch's safe writer (in place). With exclusions disabled it
-# still rebuilds the real scan (what an enabled launch in the TTL would use), and says
+# _exclusions_recreate_cache <project> — the launch's own scan, written by the launch's
+# safe writer (in place). With exclusions disabled it still writes the real scan, and says
 # launches are disabled. Workspace repos have no cache: the root only.
 _exclusions_recreate_cache() {
     local -a VOLUME_ARGS=()
     local was_enabled="$ENABLE_MOUNT_EXCLUSIONS" files dirs
     local ENABLE_MOUNT_EXCLUSIONS=true
-    if ! create_volume_args "$1" /workspace rescan || [[ "$EXCLUSION_CACHE_WRITTEN" != "true" ]]; then
+    if ! create_volume_args "$1" /workspace || [[ "$EXCLUSION_CACHE_WRITTEN" != "true" ]]; then
         print_error "Exclusions cache not rebuilt (see above); a launch rescans instead"
         return 1
     fi
@@ -162,8 +179,7 @@ _exclusions_recreate_cache() {
     echo ""
 }
 
-# _exclusions_list_project <project> [recreated] — the full listing (header, root,
-# repos, notes); recreated=true when --recreate just rebuilt the cache.
+# _exclusions_list_project <project> — the full listing (header, root, repos, notes).
 _exclusions_list_project() {
     local project_path="$1"
     print_workspace_info_header "$project_path"
@@ -175,7 +191,6 @@ _exclusions_list_project() {
     fi
     _exclusions_list_root "$project_path" || return 1
     _exclusions_list_workspace_repos "$project_path" || return 1
-    _exclusions_cache_notice "$project_path" "${2:-false}"
     print_git_history_warning "$project_path"
 }
 
@@ -348,24 +363,6 @@ _exclusions_list_repo() {
     _exclusions_print_od1_warnings
 }
 
-# _exclusions_cache_notice <project> [recreated] — the listing above is a FRESH scan, but a launch
-# within the TTL uses a still-valid cache instead (it can miss a file created since):
-# say so, with the way to refresh it.
-_exclusions_cache_notice() {
-    local cache mtime age
-    cache="$(exclusions_cache_file "$1")" || return 0
-    # The launch's mode, not --deep's: that is the cache a launch would use.
-    EXCLUSION_SCAN_MODE="" is_exclusions_cache_valid "$1" 2>/dev/null || return 0
-    mtime="$(stat -c %Y "$cache" 2>/dev/null || stat -f %m "$cache" 2>/dev/null)" || return 0
-    age=$(( $(date +%s) - mtime ))
-    echo ""
-    if [[ "${2:-false}" == "true" ]]; then   # QA phase D: never "run --recreate" right after it
-        print_info "Note: the cache just rebuilt will be used by a launch in the next $(( CACHE_TTL - age ))s"
-        return 0
-    fi
-    print_info "Note: a valid cache from ${age}s ago will be used by a launch in the next $(( CACHE_TTL - age ))s; run 'nyia exclusions list --recreate' to refresh it"
-}
-
 # _exclusions_scan_counts <project> — _LIST_FILES / _LIST_DIRS of the mount scan, for the
 # init status (it used to read the container-writable cache body or run a 5-pattern
 # quick scan). A refused scan counts 0, with a warning.
@@ -517,13 +514,15 @@ exclusions_status() {
     if [[ ${#_WS_REPOS[@]} -gt 0 ]]; then
         echo ""
         echo "Workspace Repositories:"
+        nyia_ws_load_consolidated "$project_path"
         local ri
         for ((ri=0; ri<${#_WS_REPOS[@]}; ri++)); do
             local repo="${_WS_REPOS[ri]}"
             local mode="${_WS_MODES[ri]:-rw}"
             local repo_name
             repo_name=$(basename "$repo")
-            local repo_conf="$repo/.nyiakeeper/exclusions.conf"
+            local repo_conf REPLY
+            _exclusions_repo_conf "$project_path" "$repo"; repo_conf="$REPLY"
             if [[ -f "$repo_conf" ]]; then
                 local pat_count
                 pat_count=$(grep -v '^#' "$repo_conf" 2>/dev/null | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*!' | wc -l)
@@ -636,13 +635,15 @@ exclusions_patterns() {
     local _WS_REPOS _WS_MODES
     get_workspace_repos_for_exclusions "$project_path"
     if [[ ${#_WS_REPOS[@]} -gt 0 ]]; then
+        nyia_ws_load_consolidated "$project_path"
         local ri
         for ((ri=0; ri<${#_WS_REPOS[@]}; ri++)); do
             local repo="${_WS_REPOS[ri]}"
             local mode="${_WS_MODES[ri]:-rw}"
             local repo_name
             repo_name=$(basename "$repo")
-            local repo_conf="$repo/.nyiakeeper/exclusions.conf"
+            local repo_conf REPLY
+            _exclusions_repo_conf "$project_path" "$repo"; repo_conf="$REPLY"
             if [[ -f "$repo_conf" ]]; then
                 echo ""
                 echo "Repo: $repo_name ($repo) [$mode] — user patterns:"
@@ -745,7 +746,8 @@ exclusions_init() {
             local mode="${_WS_MODES[ri]:-rw}"
             local repo_name
             repo_name=$(basename "$repo")
-            local repo_conf="$repo/.nyiakeeper/exclusions.conf"
+            local repo_conf REPLY
+            _exclusions_repo_conf "$project_path" "$repo"; repo_conf="$REPLY"
             if [[ -f "$repo_conf" ]]; then
                 local pat_count
                 pat_count=$(grep -v '^#' "$repo_conf" 2>/dev/null | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*!' | wc -l)
@@ -768,8 +770,8 @@ exclusions_init() {
         echo "Current config: .nyiakeeper/exclusions.conf"
         
         # Count user-defined patterns (exclude ! override lines from pattern count)
-        local user_pattern_count=$(grep -v '^#' "$exclusions_file" 2>/dev/null | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*!' | wc -l)
-        local user_override_count=$(grep -v '^#' "$exclusions_file" 2>/dev/null | grep -v '^[[:space:]]*$' | grep -c '^[[:space:]]*!' || true)
+        local user_pattern_count; user_pattern_count="$(grep -v '^#' "$exclusions_file" 2>/dev/null | grep -v '^[[:space:]]*$' | grep -v '^[[:space:]]*!' | wc -l)" || true
+        local user_override_count; user_override_count="$(grep -v '^#' "$exclusions_file" 2>/dev/null | grep -v '^[[:space:]]*$' | grep -c '^[[:space:]]*!' || true)" || true
         if [[ "$user_override_count" -gt 0 ]]; then
             echo "User-defined patterns: $user_pattern_count (+$user_override_count overrides)"
         else
@@ -967,8 +969,8 @@ scan_project_for_lockdown() {
         fi
     done
 
-    # Also check dotfiles at root (except skip list)
-    for entry in "$project_path"/.[!.]*; do
+    # Also check dotfiles at root (except skip list); `..odd` starts with two dots
+    for entry in "$project_path"/.[!.]* "$project_path"/..?*; do
         [[ -e "$entry" ]] || continue
         name=$(basename "$entry")
         if [[ -d "$entry" ]]; then
@@ -1032,6 +1034,42 @@ print_workspace_info_header() {
     done
 }
 
+# _lockdown_line <name> — REPLY = the line that hides exactly that top-level name; 1 when none can (a control character, a
+# comma, a colon or bad UTF-8: a launch refuses such a name by itself once a pattern matches it). A name that ends in a
+# space needs `[ ]`: the reader trims a plain one.
+_lockdown_line() {
+    local name="$1" tail=""
+    _exclusion_name_is_safe "$name" || return 1
+    while [[ "$name" == *" " ]]; do name="${name% }"; tail+="[ ]"; done
+    _ea_line_for "$name" || return 1
+    REPLY+="$tail"
+}
+
+# _lockdown_keep_hidden <project> <config> — REPLY = <config>, plus one line for each path that was hidden before (_EA_HF,
+# _EA_HD) and that the new file would show, for example a pattern of the file that --force replaces.
+_lockdown_keep_hidden() {
+    local project_path="$1" config="$2" rel kind more="" tmp rc=0
+    local -A was_f=() was_d=()
+    for rel in "${!_EA_HF[@]}"; do was_f["$rel"]=1; done
+    for rel in "${!_EA_HD[@]}"; do was_d["$rel"]=1; done
+    tmp="$(mktemp)" && printf '%s' "$config" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    _NYIA_EXCL_CONF_BASE="$project_path" _NYIA_EXCL_CONF_FILE="$tmp" _ea_load_hidden "$project_path" || rc=1
+    rm -f -- "$tmp"
+    (( rc == 0 )) || return 1
+    while IFS=$'\t' read -r kind rel; do
+        [[ -n "$rel" ]] || continue
+        _ea_is_hidden "$rel" && continue
+        [[ "$kind" == file || -z "${_EA_HD["$rel"]+x}" ]] || continue
+        if _lockdown_line "$rel"; then
+            [[ "$kind" == dir ]] && REPLY+="/"
+            more+="$REPLY"$'\n'
+        fi
+    done < <(for rel in "${!was_d[@]}"; do printf 'dir\t%s\n' "$rel"; done | LC_ALL=C sort
+             for rel in "${!was_f[@]}"; do printf 'file\t%s\n' "$rel"; done | LC_ALL=C sort)
+    [[ -z "$more" ]] || config+=$'\n# Hidden before this lockdown, so still hidden\n'"$more"
+    REPLY="$config"
+}
+
 # Generate lockdown exclusions.conf for a single project
 _generate_lockdown_config() {
     local project_path="$1"
@@ -1040,12 +1078,17 @@ _generate_lockdown_config() {
     local exclusions_file="$nyia_dir/exclusions.conf"
 
     _exclusions_refuse_member "$project_path" || return 1
+    # What is hidden today, read before anything is written: lockdown never makes a hidden path visible (Plan 498 R5).
+    if [[ ! -f "$exclusions_file" || "$force_mode" == "true" ]] && ! _ea_load_hidden "$project_path"; then
+        print_error "Cannot read what is hidden in $project_path today (see above); nothing was changed"
+        return 1
+    fi
     # Ensure .nyiakeeper dir exists (never through a planted symlink)
     nyia_safe_mkdir_control_dir "$nyia_dir" || return 1
 
     # Backup existing file if --force
     if [[ -f "$exclusions_file" ]] && [[ "$force_mode" == "true" ]]; then
-        local backup="$exclusions_file.bak.$(date +%Y%m%d%H%M%S)"
+        local backup; backup="$exclusions_file.bak.$(date +%Y%m%d%H%M%S)"
         nyia_copy_control_file "$exclusions_file" "$backup" || {
             print_error "Cannot back up $exclusions_file safely; nothing was changed"
             return 1
@@ -1083,10 +1126,10 @@ _generate_lockdown_config() {
     config+="
 # Excluded directories
 "
-    local dir
+    local dir REPLY
+    local -a kept=()
     for dir in "${_LOCKDOWN_DIRS[@]}"; do
-        config+="/$dir/
-"
+        if _lockdown_line "$dir"; then config+="$REPLY/"$'\n'; else kept+=("$dir/"); fi
     done
 
     # Section 2: Excluded files
@@ -1095,8 +1138,7 @@ _generate_lockdown_config() {
 "
     local file
     for file in "${_LOCKDOWN_FILES[@]}"; do
-        config+="/$file
-"
+        if _lockdown_line "$file"; then config+="$REPLY"$'\n'; else kept+=("$file"); fi
     done
 
     # Section 3: Auto-whitelisted safe entries
@@ -1107,7 +1149,7 @@ _generate_lockdown_config() {
     local whitelist_count=0
 
     for dir in "${_LOCKDOWN_DIRS[@]}"; do
-        if _is_safe_dir "$dir"; then
+        if _is_safe_dir "$dir" && [[ -z "${_EA_HD["$dir"]+x}" ]]; then
             config+="!/$dir/
 "
             whitelist_count=$((whitelist_count + 1))
@@ -1115,12 +1157,18 @@ _generate_lockdown_config() {
     done
 
     for file in "${_LOCKDOWN_FILES[@]}"; do
-        if _is_safe_file "$file"; then
+        if _is_safe_file "$file" && [[ -z "${_EA_HF["$file"]+x}" ]]; then
             config+="!/$file
 "
             whitelist_count=$((whitelist_count + 1))
         fi
     done
+
+    if ! _lockdown_keep_hidden "$project_path" "$config"; then
+        print_error "Cannot check the new exclusions of $project_path (see above); nothing was changed"
+        return 1
+    fi
+    config="$REPLY"
 
     # Write the config
     printf '%s' "$config" | nyia_safe_write_under "$project_path" ".nyiakeeper/exclusions.conf" || {
@@ -1134,13 +1182,18 @@ _generate_lockdown_config() {
     fi
 
     # Print summary
-    local total_excluded=$(( ${#_LOCKDOWN_DIRS[@]} + ${#_LOCKDOWN_FILES[@]} ))
     local project_name
     project_name=$(basename "$project_path")
 
     echo ""
     print_success "Lockdown complete for $project_name"
-    echo "  ${#_LOCKDOWN_DIRS[@]} directories excluded, ${#_LOCKDOWN_FILES[@]} files excluded"
+    local n_dirs=${#_LOCKDOWN_DIRS[@]} n_files=${#_LOCKDOWN_FILES[@]}
+    for file in "${kept[@]}"; do if [[ "$file" == */ ]]; then n_dirs=$((n_dirs - 1)); else n_files=$((n_files - 1)); fi; done
+    echo "  $n_dirs directories excluded, $n_files files excluded"
+    if (( ${#kept[@]} )); then
+        print_warning "Not in the list, so still visible (a comma, a colon, a control character or bad UTF-8 in the name; rename them):"
+        for file in "${kept[@]}"; do nyia_display_safe "$file"; printf '    %s\n' "$REPLY"; done
+    fi
     echo "  $whitelist_count entries auto-whitelisted (review ! overrides in .nyiakeeper/exclusions.conf)"
     echo "  Run 'nyia exclusions list' to see what's actually excluded"
 }
@@ -1248,6 +1301,7 @@ Commands:
   status [path]           Show exclusion status for project (per-repo in workspace)
   patterns [path]         Show all exclusion patterns with anchoring info
   lockdown [path] [opts]  Generate exclude-everything config from project scan
+  audit [path]            Find secrets by content (Gitleaks) and offer to hide those files
   help                    Show this help message
 
 Options:
@@ -1265,6 +1319,7 @@ Examples:
   nyia exclusions patterns          # Show patterns with anchoring info
   nyia exclusions lockdown          # Scan project, generate exclude-everything config
   nyia exclusions lockdown --force  # Overwrite existing config (backs up first)
+  nyia exclusions audit             # Gitleaks: files with secrets inside, then [A]dd all / [E]dit / [D]iscard
 
   # Specify project path:
   nyia exclusions list ~/project
@@ -1338,13 +1393,15 @@ handle_exclusions_command() {
         lockdown)
             exclusions_lockdown "$@"
             ;;
+        audit)
+            exclusions_audit "$@"
+            ;;
         help|--help|-h)
             exclusions_help
             ;;
         *)
-            print_error "Unknown exclusions command: $subcommand"
-            exclusions_help
-            exit 1
+            print_error "Unknown exclusions command: $subcommand (see nyia exclusions --help)"
+            exit 2
             ;;
     esac
 }

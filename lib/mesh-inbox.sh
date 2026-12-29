@@ -41,6 +41,13 @@ readonly MIB_VERDICT_MAX_BYTES=4096
 readonly MIB_SCAN_MAX=500               # inbox names looked at per scan, whatever the directory holds
 # The status line's two closed word lists live in lib/mesh-sentinel.sh, shared with the review screen
 # that relays them and with the session's MCP server (Plan 439 R6, R26).
+# Plan 504 R3, R7: the life sign (worker.status) is written at once when its state changes, else every
+# MIB_SIGN_SECONDS. While ONE entry is served a loop writes it, for at most MIB_SIGN_END_SECONDS: longer than
+# the screening calls and the review call together may take, so a worker that hangs anywhere else falls silent.
+# = mesh_mcp.py WORKER_STALE and lib/ps-commands.sh: a sign of 60 seconds or older means gone.
+readonly MIB_SIGN_SECONDS=10
+readonly MIB_SIGN_END_SECONDS=3600
+readonly MIB_COPY_TRIES=3               # Plan 504 R5: tries to copy an entry before it is acked
 readonly MIB_STATES="$MESH_STATUS_STATES"
 readonly MIB_CAUSES="$MESH_STATUS_CAUSES"
 readonly MIB_WORKER_EXITS="$MESH_WORKER_EXIT_CAUSES"
@@ -112,6 +119,42 @@ mesh_worker_status_write() {   # <spool root> <reviewer> <up|busy|exit> <cause>
     printf 'ts=%s state=%s cause=%s\n' "$(date +%s)" "$3" "$4" > "$tmp" && mv -f "$tmp" "$dir/worker.status" || { rm -f "$tmp"; return 1; }
 }
 
+# `up`, at most every MIB_SIGN_SECONDS (or at once after anything else was written: _MIB_UP_AT is then empty).
+_mib_sign_up() {   # <spool root> <reviewer>
+    [[ -n "${_MIB_UP_AT:-}" ]] && (( SECONDS >= _MIB_UP_AT && SECONDS - _MIB_UP_AT < MIB_SIGN_SECONDS )) && return 0
+    mesh_worker_status_write "$1" "$2" up none && _MIB_UP_AT=$SECONDS
+}
+
+# The life sign while one entry is served: `busy` now, then every MIB_SIGN_SECONDS from a process of its own,
+# until _mib_sign_busy_stop, the end of the worker's process, or the time limit. The wait is a `read` on a pipe
+# nobody writes to: no `sleep` is left behind when the loop is killed.
+_mib_sign_busy_start() {   # <spool root> <reviewer>
+    local root="$1" r="$2" owner="$BASHPID" every="$MIB_SIGN_SECONDS" limit="$MIB_SIGN_END_SECONDS"
+    # For the tests: shorter only, never longer.
+    [[ "${MIB_SIGN_SECONDS_TEST:-}" =~ ^[1-9]$ ]] && every="$MIB_SIGN_SECONDS_TEST"
+    [[ "${MIB_SIGN_END_SECONDS_TEST:-}" =~ ^[0-9]{1,3}$ ]] && limit="$MIB_SIGN_END_SECONDS_TEST"
+    _MIB_UP_AT=""
+    mesh_worker_status_write "$root" "$r" busy none || true
+    (
+        trap - TERM INT
+        end=$((SECONDS + limit))
+        exec {never}<> <(:) || exit 0
+        while (( SECONDS < end )); do
+            read -r -t "$every" -u "$never" _ || true
+            (( SECONDS < end )) && kill -0 "$owner" 2>/dev/null || exit 0
+            mesh_worker_status_write "$root" "$r" busy none || true
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    _MIB_SIGN_PID=$!
+}
+_mib_sign_busy_stop() {   # ends the loop of _mib_sign_busy_start, whether it still runs or not
+    [[ -n "${_MIB_SIGN_PID:-}" ]] || return 0
+    kill -KILL "$_MIB_SIGN_PID" 2>/dev/null || true
+    wait "$_MIB_SIGN_PID" 2>/dev/null || true  # nothing it writes can come after the next `up` or `exit`
+    _MIB_SIGN_PID=""
+    return 0
+}
+
 # Does the record of THIS reviewer's plan screen for <sha> say the bytes were let through (allow, or
 # suspicious: delivered with a flag the reviewer is not told), under the DETECTOR IDENTITY this image
 # pins (Plan 439 R8)? The plan screen of reviewer <r> runs <r>'s own CLI, so the identity is
@@ -181,7 +224,8 @@ mesh_inbox_take() {   # <spool root> <reviewer> <id> <stage dir> <base = project
     MIB_CAUSE="" MIB_SNAP="" MIB_SHA="" MIB_ENV="" MIB_PLAN="" MIB_FROM="" MIB_KIND=""
     [[ -d "$stage" && ! -L "$stage" ]] || { _mib_fail internal "no private stage dir"; return 1; }
     copy="$stage/$id.entry"
-    _mib_read_regular "$root/inbox/$r/$id.json" "$MIB_ENTRY_MAX_BYTES" "$copy" || rc=$?
+    # Already copied by _mib_copy_entry, before the ack? Then that copy is the entry.
+    [[ -f "$copy" && ! -L "$copy" ]] || _mib_read_regular "$root/inbox/$r/$id.json" "$MIB_ENTRY_MAX_BYTES" "$copy" || rc=$?
     case "$rc" in 0) ;; 3) _mib_fail entry-too-large "$id is over the size cap"; return 1 ;;
         *) _mib_fail entry-unreadable "$id is not a readable regular file"; return 1 ;; esac
     _mib_entry_fields "$copy" "$r" "$id"     || { _mib_fail entry-malformed "$id has a malformed entry"; return 1; }
@@ -208,7 +252,6 @@ _mib_finish() {
 _mib_serve_one() {
     local a="$1" base="$2" root="$3" log="$4" id="$5" stage="$6" budget="$7" result
     mesh_status_write "$root" "$a" "$id" reviewing none || true
-    mesh_worker_status_write "$root" "$a" busy none || true
     if ! mesh_sentinel_screen "$MIB_SNAP" "$a" "$base" "${_MIB_SCREEN_MODEL:-}"; then
         _mib_finish "$log" "$root" "$a" "$id" quarantined content-sentinel \
             "screen refused: sentinel denied or unavailable${_MESH_SENTINEL_CAUSE:+ ($_MESH_SENTINEL_CAUSE)}"
@@ -254,26 +297,61 @@ _mib_outbox_sweep() {
     return 0
 }
 
-# Take, ack, serve one id. Returns 1 only when the loop must stop (audit sink broken).
+# Plan 504 R5: copy the entry into the private stage directory BEFORE the ack. The plan screen removes an
+# acked entry at any moment, so a copy made after the ack could find nothing, and an acked id is never taken
+# again. 0 = copied; 1 = not (no partial copy is left; mesh_inbox_take then names the cause); 2 = the entry is gone.
+_mib_copy_entry() {   # <root> <reviewer> <id> <stage>
+    local src="$1/inbox/$2/$3.json" copy="$4/$3.entry" try rc
+    for (( try = 1; try <= MIB_COPY_TRIES; try++ )); do
+        rc=0; _mib_read_regular "$src" "$MIB_ENTRY_MAX_BYTES" "$copy" || rc=$?
+        (( rc != 0 )) || return 0
+        rm -f "$copy"
+        [[ -e "$src" || -L "$src" ]] || return 2
+        (( rc != 3 )) || return 1                                  # over the size cap: final
+        (( try == MIB_COPY_TRIES )) || _mesh_sleep 1
+    done
+    return 1
+}
+
+# Copy, ack, serve one id. Returns 1 only when the loop must stop (audit sink broken).
+# Logs a codex login that was renewed while this entry was served (lib/mesh.sh, _mesh_login_watch).
+_mib_login_note() {   # <log dir> <id>
+    local note="${_MESH_LOGIN_NOTE:-}"; _MESH_LOGIN_NOTE=""
+    case "$note" in
+        alone)    _mesh_audit "$1" "$2" INFO mesh.login.renewed "worker: $MESH_LOGIN_ALONE_TEXT" ;;
+        together) _mesh_audit "$1" "$2" WARN mesh.login.renewed_together "worker: $MESH_LOGIN_TOGETHER_TEXT" ;;
+    esac
+}
 _mib_handle() {   # <assistant> <base> <root> <log dir> <id> <budget>
-    local a="$1" base="$2" root="$3" log="$4" id="$5" budget="$6" stage rc=0
-    # ACK FIRST (at-most-once): whatever happens next, this id is never taken again. An ack that fails
+    local a="$1" base="$2" root="$3" log="$4" id="$5" budget="$6" stage="" rc=0
+    if stage=$(_mesh_stage_dir "$base"); then
+        _mib_copy_entry "$root" "$a" "$id" "$stage" || rc=$?
+        if (( rc == 2 )); then rm -rf "${stage:?}"; return 0; fi   # removed meanwhile: nothing to serve
+        rc=0
+    else
+        stage=""
+    fi
+    # ACK BEFORE SERVING (at-most-once): whatever happens next, this id is never taken again. An ack that fails
     # although none exists (read-only dir, disk full) is NOT "already acked": the same id would come back
     # at once and burn every task slot (code review S4) - stop instead.
     if ! mesh_inbox_ack "$root" "$a" "$id"; then
+        [[ -z "$stage" ]] || rm -rf "${stage:?}"
         if [[ -e "$root/acks/$a/$id" || -L "$root/acks/$a/$id" ]]; then
             _mesh_audit "$log" "$id" INFO mesh.task.already_acked "worker: already acked - skipped"; return $?
         fi
         _mesh_audit "$log" "$id" ERROR mesh.task.ack_failed "worker: ack FAILED (acks/ not writable?) - stopping" || true
         _MIB_STOP=error; return 1
     fi
-    stage=$(_mesh_stage_dir "$base") || { _mib_finish "$log" "$root" "$a" "$id" failed internal "worker: no private stage dir"; return $?; }
+    [[ -n "$stage" ]] || { _mib_finish "$log" "$root" "$a" "$id" failed internal "worker: no private stage dir"; return $?; }
+    _mib_sign_busy_start "$root" "$a"
     if mesh_inbox_take "$root" "$a" "$id" "$stage" "$base"; then
         _mesh_audit "$log" "$id" INFO mesh.task.taken "worker: took plan $MIB_PLAN sha $MIB_SHA from $MIB_FROM" || rc=1
         (( rc )) || _mib_serve_one "$a" "$base" "$root" "$log" "$id" "$stage" "$budget" || rc=1
     else
         _mib_finish "$log" "$root" "$a" "$id" refused "${MIB_CAUSE:-internal}" "worker: entry refused (${MIB_CAUSE:-internal})" || rc=1
     fi
+    _mib_sign_busy_stop
+    _mib_login_note "$log" "$id" || rc=1
     rm -rf "${stage:?}"
     return "$rc"
 }
@@ -296,13 +374,13 @@ mesh_inbox_worker_run() {   # <assistant> <base> <root> <log dir> <run number>
     # 0 minutes would end every attached run at once and trip the restart-loop guard (Plan 381 R4).
     _mib_attached && (( max_min < 1 )) && max_min=1
     start=$(_mesh_now); last=$start
-    mesh_worker_status_write "$root" "$a" up none || true
+    _MIB_UP_AT=""; _mib_sign_up "$root" "$a" || true
     _mesh_audit "$log" "-" INFO mesh.worker.start "worker($a): start max_tasks=$max_tasks max_min=$max_min idle=${idle_s}s run=$n" \
         || { _MIB_EXIT_WHY=audit-broken; return 1; }
     while true; do
         [[ -z "${_MESH_AUDIT_BROKEN:-}" ]] || break      # never work untraced (313g R10 cl.3)
         now=$(_mesh_now)
-        mesh_worker_status_write "$root" "$a" up none || true
+        _mib_sign_up "$root" "$a" || true
         (( processed >= max_tasks )) && { why=max-tasks; _mesh_audit "$log" "-" INFO mesh.worker.stop "worker: max-tasks reached"; break; }
         (( now - start >= max_min * 60 )) && { why=max-minutes; _mesh_audit "$log" "-" INFO mesh.worker.stop "worker: max-minutes reached"; break; }
         if ! id=$(mesh_inbox_next "$root" "$a"); then
@@ -335,7 +413,7 @@ _mib_worker_end() {   # <root> <assistant> <why>   (always 0: the caller returns
 # The worker: one bounded run, or, for a launcher-attached reviewer, a new bounded run each time one
 # ends cleanly, so the reviewer lives as long as the session that launched it (Plan 381; the owner's
 # rule: "a reviewer must not die while the base nyia assistant is running"). Each run keeps the full
-# per-run bounds; the session's cost is bounded by the sentinel's delivery cap. Teardown stops the
+# per-run bounds; there is no limit per session (the provider account is the bound). Teardown stops the
 # container. $1 assistant, $2 base, $3 spool root.
 mesh_inbox_worker_loop() {
     local a="$1" base="$2" root="$3" log n=1 rc fast=0 t0

@@ -16,8 +16,9 @@ Nyia Keeper needs **Docker** and **git**. Pick your platform below, then head to
 curl -fsSL https://raw.githubusercontent.com/KaizendoFr/nyia-keeper/main/install.sh | bash
 ```
 
-This installs Nyia Keeper to `~/.local/nyiakeeper` and writes a PATH entry to
-`~/.config/nyiakeeper/env`. Activate it (and add this line to your shell profile):
+This installs the commands to `~/.local/bin`, the libraries to `~/.local/lib/nyiakeeper` and the
+container files to `~/.local/docker`. Settings and logins live in `~/.config/nyiakeeper`. If
+`~/.local/bin` is not on your PATH, add this line to your shell profile:
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
@@ -105,5 +106,34 @@ to **beta** everywhere (update channel and container image tag alike).
 nyia list            # show available assistants
 nyia-claude --check-requirements   # verify Docker, git, permissions
 ```
+
+## Uninstall
+
+```bash
+# Stop the audit collector, while the command still exists
+nyia audit stop
+
+# Commands, libraries and container files. The names are listed one by one:
+# ~/.local/bin may hold other programs.
+rm -f ~/.local/bin/nyia ~/.local/bin/nyia-claude ~/.local/bin/nyia-codex ~/.local/bin/nyia-opencode \
+      ~/.local/bin/nyia-opencodev2 ~/.local/bin/nyia-vibe
+rm -f ~/.local/bin/assistant-template.sh ~/.local/bin/common-functions.sh
+rm -f ~/.local/bin/common/shared.sh ~/.local/bin/common/version-policy.sh
+rmdir ~/.local/bin/common 2>/dev/null
+rm -rf ~/.local/lib/nyiakeeper ~/.local/docker
+
+# Optional: settings, logins and the assistant history of all your projects
+rm -rf ~/.config/nyiakeeper
+
+# Optional: the audit log and the network of restrict-local
+docker volume rm nyiakeeper-audit-data
+docker network rm nyia-egress
+```
+
+Then remove from your shell profile the lines you or the installer added: the `~/.local/bin` PATH line
+(only if nothing else there needs it) and any `nyia completions` line. Docker images stay until you
+remove them (`docker images`). If you loaded the Codex AppArmor profile, see
+[Configuration](CONFIGURATION.md#what-loading-the-profile-changes-on-your-host) to remove it.
+The `.nyiakeeper/` folder inside each project is yours to keep or delete.
 
 Next: [Quick Start →](QUICKSTART.md)

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
+# hidden-filter smudge <path> | clean <path> — git's filter for a hidden file in a linked worktree (Plan 514). The entrypoint sets it up
+# (_nyia_hide_in_worktrees in base-entrypoint.sh).
+#   smudge  git writes the file: the content comes on stdin, a placeholder goes to the disk. It names the git object it stands for.
+#   clean   git reads the file: an untouched placeholder becomes that object again, so a commit keeps the real content.
+# Both fail closed (filter.nyia-hidden.required): git then changes nothing. It prevents accidents; a forged object id is caught by
+# the commit guard (pre-commit), which refuses every staged change of a hidden path.
+export LC_ALL=C
+
+# The first line is the one of a hidden file in the project (lib/mount-exclusions.sh): the commit guard looks for it.
+placeholder() {   # <object id>
+    printf '%s\n' "🔒 FILE EXCLUDED FOR SECURITY" \
+        "Nyia hides this file in the project, so it is hidden in this git worktree too. Change the real file on the host, not this one." \
+        "git object: $1"
+}
+refuse() { echo "Nyia Keeper: $*" >&2; exit 1; }
+
+case "${1:-}" in
+    smudge)
+        new="$(mktemp)" || exit 1
+        trap 'rm -f -- "$new"' EXIT
+        cat > "$new" || exit 1
+        id="$(git hash-object --no-filters -- "$new")" && [[ -n "$id" ]] || refuse "git could not name the version of a hidden file"
+        # The project's own attributes (eol=crlf, ident) changed the text on its way here: --path undoes that.
+        git cat-file -e "$id" 2>/dev/null || id="$(git hash-object --stdin --path="${2:-}" < "$new")" || exit 1
+        placeholder "$id" ;;
+    clean)
+        new="$(mktemp)" || exit 1
+        trap 'rm -f -- "$new"' EXIT
+        cat > "$new" || exit 1
+        # Other text (somebody replaced the file): git gets it, and the commit guard decides, as in the project folder.
+        head -n 10 -- "$new" | grep -aF "FILE EXCLUDED FOR SECURITY" >/dev/null || { cat -- "$new"; exit; }
+        id="$(sed -nE '3s/^git object: ([0-9a-f]{40,64})$/\1/p' "$new")"
+        [[ -n "$id" ]] && placeholder "$id" | cmp -s - "$new" \
+            || refuse "${2:-} is hidden: this is a changed placeholder. Undo it with: git checkout HEAD -- <file>. Change the real file on the host."
+        # In an open conflict git wrote a text with conflict marks, which nobody can see here. Only the version of one side may pass.
+        sides="$(git --literal-pathspecs ls-files -u -z -- "${2:-}" 2>/dev/null | tr '\0' '\n' | cut -d ' ' -f 2)"
+        [[ -z "$sides" ]] || grep -qxF -e "$id" <<< "$sides" \
+            || refuse "${2:-} is hidden and has a merge conflict. Take one side: git checkout HEAD -- <file>, or in a merge: git checkout MERGE_HEAD -- <file>"
+        git cat-file blob "$id" 2>/dev/null \
+            || refuse "${2:-} is hidden, and git does not have the version that its placeholder names. Undo it with: git checkout HEAD -- <file>" ;;
+    *) refuse "hidden-filter: smudge or clean" ;;
+esac

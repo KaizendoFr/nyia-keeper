@@ -32,11 +32,13 @@ _config_show_help() {
     echo "  view [assistant]              Show effective values with sources"
     echo "  list [--show-origin]          Show infrastructure configuration"
     echo "  dump                          Show all configuration with environment"
-    echo "  get <key>                     Get an infrastructure path (home, config, data)"
+    echo "  get <key> [--assistant <name>] [--show-origin]"
+    echo "                                Print the effective value of a setting (or: home, config, data)"
     echo ""
     echo "Write Configuration:"
     echo "  project [assistant] key=value Set project-level config"
     echo "  global [assistant] key=value  Set global-level config"
+    echo "  [assistant] is read only for command_mode, rag_model, screen_model and codex_sandbox (codex)."
     echo ""
     echo "User-Manageable Keys:"
     echo "  command_mode     Command approval mode (safe or full)"
@@ -49,29 +51,33 @@ _config_show_help() {
     echo "  git_history_cutoff  Limit git history exposed to the assistant"
     echo "  network_egress_policy  LAN egress restriction (off or restrict-local; Linux only)"
     echo "  auth_profile     Active auth profile (global scope only)"
-    echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)"
+    echo "  hide_footprint   Keep Nyia files out of the repo (off or local; per project)"
     echo "  output_emoji     Unicode emojis in chat replies (off or on)"
-    echo "  addons_enabled   Host add-ons usable (true or false; default false; a project value needs your approval)"
+    echo "  addons_enabled   Host add-ons usable (true or false; default false; a project needs approval)"
+    echo "  opencode_default_models  OpenCode V2 keeps its hosted free models (true or false; default false)"
     echo "  log_level        How much the launcher prints (critical, warning or debug; default critical)."
     echo "                   Env NYIA_LOG_LEVEL and -v/NYIA_DEBUG=true win. -v and NYIA_DEBUG=true enable the"
     echo "                   pre-trust diagnostics; project settings apply after the project trust gate."
     echo "  language         Chat reply language (a code below; default en)"
     echo "  docs_language    Language of Nyia plans, decisions.md, context.md (default: follows language)"
     echo "                   Code, comments, commit messages and field names always stay English."
-    echo "  autoreview_max_rounds  Regular plan-autoreview rounds (2 to 8; default 3; a project can only lower it)"
+    echo "  autoreview_max_rounds  Plan-autoreview rounds (2 to 8; default 3; a project can only lower it)"
     echo "  autoreview_second_opinion_after  Round after which a second opinion runs (0 = off, global only;"
     echo "                   2 to 8; default: the last round; a project can only ask earlier)"
     echo "  codex_sandbox    Codex's own sandbox in safe mode (auto, bwrap or apparmor; global scope only)"
-    echo "  role             Role of the sessions: dev (default), devops, sysadmin, dba, general, chief-of-staff, or your own"
-    echo "                   role file (docs/ROLES.md). Order: --role > project > project shared >"
-    echo "                   global > dev (project shared = .nyiakeeper/shared/config/nyia.conf, committed)."
+    echo "  audit_log        Record host events in the audit log (on or off; default on; global scope only)"
+    echo "  role             Role of the sessions: dev (default), devops, sysadmin, dba, general,"
+    echo "                   chief-of-staff, or your own role file (docs/ROLES.md)."
+    echo "                   Order: --role > project > project shared > global > dev"
+    echo "                   (project shared = .nyiakeeper/shared/config/nyia.conf, committed)."
     echo "                   An empty value removes the choice."
-    echo "  flavor           Image flavor of the sessions: a name of --list-flavors, custom, or <flavor>-custom."
-    echo "                   Order: --flavor > project > project shared > global. An empty value removes the choice."
+    echo "  flavor           Image flavor of the sessions: a name of --list-flavors, custom, or"
+    echo "                   <flavor>-custom. Order: --flavor > project > project shared > global."
+    echo "                   An empty value removes the choice."
     echo "  screen_model     Model of the mesh screens of one assistant (claude or codex; global scope only:"
     echo "                   nyia config global <assistant> screen_model=<id>). A model id or alias, default"
-    echo "                   (the account's default model), or empty (the built-in small model). A model outside"
-    echo "                   the measured lists is used, and its verdicts are marked calibrated=0 (docs/CONFIGURATION.md, screen_model)."
+    echo "                   (the account's default model), or empty (the built-in small model)."
+    echo "                   A model outside the tested lists is used, and its verdicts say so."
     echo ""
     echo "Language codes (language, docs_language):"
     local _row
@@ -84,7 +90,7 @@ _config_show_help() {
     echo "  nyia config view claude                   # Claude-specific values"
     echo "  nyia config project claude command_mode=full"
     echo "  nyia config global command_mode=safe"
-    echo "  nyia config project rag_model=mxbai-embed-large"
+    echo "  nyia config project rag_model=nomic-embed-text"
     echo "  nyia config project hide_footprint=local  # Ignore rules in .git/info/exclude, not .gitignore"
     echo "  nyia config global language=fr            # Replies in French; Nyia files follow"
     echo "  nyia config project role=devops           # Every session of this project is a devops session"
@@ -115,6 +121,11 @@ _config_handle_write() {
         if [[ "$arg" == "--yes" ]]; then
             yes_flag="true"
         elif [[ "$arg" == *=* ]]; then
+            # One setting per call: keeping only the last one said "Set" and dropped the others (Plan 502).
+            if [[ -n "$key_value" ]]; then
+                echo "Error: one key=value per command; nothing was written." >&2
+                exit 1
+            fi
             key_value="$arg"
         else
             # Not a key=value and not --yes — treat as assistant name
@@ -134,6 +145,12 @@ _config_handle_write() {
         exit 1
     fi
 
+    # Plan 502 R1: a mistyped name (or option) would write a file that nothing reads.
+    if [[ -n "$assistant" && ( "$assistant" == *[[:space:]]* || " $NYIA_PT_ASSISTANTS " != *" $assistant "* ) ]]; then
+        echo "Error: Unknown assistant: $(nyia_show_config_text "$assistant") (one of: $NYIA_PT_ASSISTANTS)" >&2
+        exit 1
+    fi
+
     local short_key="${key_value%%=*}"
     local value="${key_value#*=}"
 
@@ -146,7 +163,7 @@ _config_handle_write() {
         echo "User-manageable keys:" >&2
         echo "  command_mode     Command approval mode (safe or full)" >&2
         echo "  rag_model        Embedding model for RAG search" >&2
-        echo "  hide_footprint   Keep Nyia files out of the repo (off, local or global)" >&2
+        echo "  hide_footprint   Keep Nyia files out of the repo (off or local)" >&2
         echo "  output_emoji     Unicode emojis in chat replies (off or on)" >&2
         echo "  log_level        How much the launcher prints (critical, warning or debug)" >&2
         echo "  language         Chat reply language (a code such as en, fr, de)" >&2
@@ -173,6 +190,13 @@ _config_handle_write() {
         exit 1
     fi
 
+    # A project cannot choose these: the launch ignores a project value, so refuse it here, with the reason.
+    if [[ "$scope" == "project" && ( "$internal_key" == "NYIA_AUTH_PROFILE" || "$internal_key" == "NYIA_TEAM_DIR" || "$internal_key" == "NYIA_AUDIT_LOG" ) ]]; then
+        echo "Error: $(nyia_show_config_text "$short_key") is a global setting (a committed project file must not choose it)." >&2
+        echo "  nyia config global $(nyia_show_config_text "$short_key")=$(nyia_show_config_text "$value")" >&2
+        exit 1
+    fi
+
     # Plan 432 R3: a repository must not loosen Codex's inner layer; the launch ignores a project value.
     if [[ "$internal_key" == "NYIA_CODEX_SANDBOX" && "$scope" == "project" ]]; then
         echo "Error: codex_sandbox is a global setting (a project cannot choose Codex's sandbox)." >&2
@@ -195,9 +219,22 @@ _config_handle_write() {
         fi
     fi
 
-    # Plan 437 R4: flavor is a launch default of nyia.conf only. An assistant file is read by nothing for it.
-    if [[ "$internal_key" == "NYIA_FLAVOR" && -n "$assistant" ]]; then
-        echo "Error: flavor is not set per assistant: use nyia config $scope flavor=<flavor>" >&2  # 410-safe: scope is project|global
+    # Plan 502 R1: an assistant name only for the keys a launch reads from an assistant file; anything else
+    # said "Set" and changed nothing (network_egress_policy left the network open).
+    if [[ -n "$assistant" ]]; then
+        case "$internal_key:$assistant" in
+            NYIA_COMMAND_MODE:*|NYIA_RAG_MODEL:*|NYIA_SCREEN_MODEL:*|NYIA_CODEX_SANDBOX:codex) ;;
+            *)
+                echo "Error: $(nyia_show_config_text "$short_key") is not set per assistant: use nyia config $scope $(nyia_show_config_text "$short_key")=<value>" >&2  # 410-safe: scope is project|global
+                exit 1
+                ;;
+        esac
+    fi
+
+    # Plan 502 R1: no launch reads workspace_sync from a project config file.
+    if [[ "$internal_key" == "NYIA_WORKSPACE_SYNC" && "$scope" == "project" ]]; then
+        echo "Error: workspace_sync is not read from a project config. Use sync_branches=<true|false> in .nyiakeeper/workspace.conf," >&2
+        echo "  or nyia config global workspace_sync=$(nyia_show_config_text "$value")" >&2
         exit 1
     fi
 
@@ -257,8 +294,21 @@ _config_handle_write() {
     fi
     echo "Set $(nyia_show_config_text "$short_key")=$(nyia_show_config_text "$value") (scope: $(nyia_show_config_text "$scope_label"))"
     echo "  File: $(nyia_show_config_text "$target_file")"
+    [[ "$internal_key" == "NYIA_RAG_MODEL" && "$scope" == "global" && -z "$assistant" ]] && _config_warn_assistant_rag_model "$value"
     [[ "$internal_key" == "NYIA_HIDE_FOOTPRINT" ]] && _config_preview_footprint
     return 0
+}
+
+# _config_warn_assistant_rag_model <value> — Plan 502 R4: an existing install keeps its own assistant files,
+# and their rag_model outranks the global one. Name them: "Set" alone would not be true.
+_config_warn_assistant_rag_model() {
+    local a f v
+    for a in $NYIA_PT_ASSISTANTS; do
+        f="$(get_config_target_file global "$a")"
+        v="$(_source_config_key "$f" NYIA_RAG_MODEL)" || continue
+        [[ -n "$v" && "$v" != "$1" ]] || continue
+        echo "  Note: $(nyia_show_config_text "$f") still wins for $a (NYIA_RAG_MODEL=$(nyia_show_config_text "$v")): remove that line there to use this value."
+    done
 }
 
 # _config_preview_footprint — Plan 356 R11: after hide_footprint is set, show (read-only) what the
@@ -287,6 +337,19 @@ nyia_config_list_log_level() {
     echo ""
 }
 
+# nyia_config_enter_path <config subcommand> — Plan 502 R5: under `nyia --path B`, the project commands read
+# and write B. Both dispatchers call it before any subcommand; `global` needs no project.
+nyia_config_enter_path() {
+    [[ -n "${PROJECT_PATH:-}" ]] || return 0
+    case "${1:-}" in global|""|help|--help|-h) return 0 ;; esac
+    if [[ ! -d "$PROJECT_PATH/.nyiakeeper" ]]; then
+        echo "Error: No .nyiakeeper directory found in $(nyia_show_config_text "$PROJECT_PATH")" >&2
+        echo "Are you in a Nyia Keeper project?" >&2
+        exit 1
+    fi
+    cd -- "$PROJECT_PATH" || exit 1
+}
+
 # Handle view: nyia config view [assistant]
 _config_handle_view() {
     local assistant="${1:-}"
@@ -307,7 +370,8 @@ _config_handle_view() {
     fi
     echo ""
 
-    local key
+    local key view_tmp
+    view_tmp="$(mktemp)" || return 1
     for key in "${NYIA_USER_CONFIG_KEYS[@]}"; do
         local short_name
         case "$key" in
@@ -324,6 +388,7 @@ _config_handle_view() {
             NYIA_HIDE_FOOTPRINT) short_name="hide_footprint" ;;
             NYIA_OUTPUT_EMOJI) short_name="output_emoji" ;;
             NYIA_ADDONS_ENABLED) short_name="addons_enabled" ;;
+            NYIA_OPENCODE_DEFAULT_MODELS) short_name="opencode_default_models" ;;
             NYIA_LOG_LEVEL) short_name="log_level" ;;
             NYIA_LANGUAGE) short_name="language" ;;
             NYIA_DOCS_LANGUAGE) short_name="docs_language" ;;
@@ -333,14 +398,21 @@ _config_handle_view() {
             NYIA_ROLE) short_name="role" ;;
             NYIA_FLAVOR) short_name="flavor" ;;
             NYIA_SCREEN_MODEL) short_name="screen_model" ;;
+            NYIA_AUDIT_LOG) short_name="audit_log" ;;
             *) short_name="$key" ;;
         esac
 
+        # Run the resolver in THIS shell (output to a file, not a substitution) so its raw source label
+        # stays available for the origin lines.
         local effective
-        effective=$(read_effective_config_value "$key" "$assistant" "$project_path")
+        _NYIA_CFG_RAW_SOURCE=""
+        read_effective_config_value "$key" "$assistant" "$project_path" > "$view_tmp" || true
+        effective="$(<"$view_tmp")"
         echo "  $short_name = $effective"  # 410-safe: fixed name; effective is read_effective_config_value output (escaped)
+        _config_view_origin_lines "$key" "$assistant" "$project_path" "$_NYIA_CFG_RAW_SOURCE"
     done
 
+    rm -f "$view_tmp"
     echo ""
     echo "Precedence: CLI > project+assistant > project-private > project > project-shared > global+assistant > global > default"
     echo "  (each key reads only the tiers it supports; language: project-private > project > project-shared > global > en;"
@@ -348,23 +420,95 @@ _config_handle_view() {
     echo "   role, flavor: project > project-shared > global > default)"
 }
 
-# Handle get: nyia config get <key> — infrastructure paths only (home/config/data).
-_config_handle_get() {
-    local key="${1:-}"
-    if [[ -z "$key" ]]; then
-        echo "Error: nyia config get requires a key" >&2
-        return 1
+# The rule a project has for a key, or nothing: "global only" (a project cannot set it), "needs approval"
+# (a project value that widens is used only after approval), "may only lower" (a project can only lower it).
+_config_project_rule() {
+    _NYIA_CFG_RULE=""
+    case "$1" in
+        NYIA_AUTH_PROFILE|NYIA_TEAM_DIR|NYIA_CODEX_SANDBOX|NYIA_SCREEN_MODEL|NYIA_AUDIT_LOG) _NYIA_CFG_RULE="global only" ;;
+        NYIA_COMMAND_MODE|NYIA_NETWORK_EGRESS_POLICY|NYIA_ADDONS_ENABLED|NYIA_GIT_HISTORY_CUTOFF) _NYIA_CFG_RULE="needs approval" ;;
+        NYIA_AUTOREVIEW_MAX_ROUNDS|NYIA_AUTOREVIEW_SECOND_OPINION_AFTER) _NYIA_CFG_RULE="may only lower" ;;
+    esac
+}
+
+# The first value a project file holds for a key (private, project, shared, then the assistant file).
+_config_project_file_value() {
+    local key="$1" assistant="$2" project="$3" f v
+    [[ -n "$project" ]] || return 0
+    for f in "$project/.nyiakeeper/private/config/nyia.conf" "$project/.nyiakeeper/nyia.conf" \
+             "$project/.nyiakeeper/shared/config/nyia.conf" ${assistant:+"$project/.nyiakeeper/$assistant.conf"}; do
+        [[ -f "$f" ]] || continue
+        v="$(parse_config_file "$f" "$key" 2>/dev/null)" || continue
+        [[ -n "$v" ]] && { printf '%s' "$v"; return 0; }
+    done
+    return 0
+}
+
+# The extra lines of `nyia config view` under one key: the file that won, and why a project value was
+# not used. Arguments: internal key, assistant, project, source label (from the resolver).
+_config_view_origin_lines() {
+    local key="$1" assistant="$2" project="$3" src="$4"
+    _nyia_config_source_file_set "$src" "$project"
+    [[ "$_NYIA_CFG_FILE" == "-" ]] || echo "      file: $(nyia_show_config_text "$_NYIA_CFG_FILE")"
+    _config_project_rule "$key"
+    [[ -n "$_NYIA_CFG_RULE" && "$src" != project* ]] || return 0
+    [[ -n "$(_config_project_file_value "$key" "$assistant" "$project")" ]] \
+        && echo "      a project value is set but not used: $_NYIA_CFG_RULE"
+    return 0
+}
+
+_config_get_usage_error() {
+    echo "nyia config get: $1 (see nyia config --help)" >&2
+    return 2
+}
+
+# The bare value of one setting from `nyia config get`: the same resolver as `view` and the launch.
+_config_get_setting() {
+    local key="$1" assistant="$2" origin="$3" internal project="" tmp text val src
+    internal="$(_map_config_key_name "$key")"
+    [[ -n "$internal" ]] || { echo "Unknown config key: $(nyia_show_config_text "$key") (see nyia config view)" >&2; return 2; }
+    [[ -d "$(pwd)/.nyiakeeper" ]] && project="$(pwd)"
+    tmp="$(mktemp)" || return 1
+    _NYIA_CFG_RAW_VALUE=""; _NYIA_CFG_RAW_SOURCE=""
+    read_effective_config_value "$internal" "$assistant" "$project" > "$tmp" || { rm -f "$tmp"; return 1; }
+    text="$(cat "$tmp")"; rm -f "$tmp"
+    val="$_NYIA_CFG_RAW_VALUE"; src="$_NYIA_CFG_RAW_SOURCE"
+    if [[ -z "$src" ]]; then
+        case "$text" in
+            "(not configured)") val=""; src="default" ;;
+            "(per assistant"*) _config_get_usage_error "$key is set per assistant: add --assistant <name>"; return 2 ;;
+            *) echo "nyia config get: the value of $(nyia_show_config_text "$key") is not valid (see nyia config view)" >&2; return 1 ;;
+        esac
     fi
+    case "$val" in "0 (off)") val=0 ;; "(the built-in small model)"|"(none)") val="" ;; esac
+    if [[ "$origin" == "true" ]]; then
+        printf '%s\t%s\t%s\n' "$(nyia_show_config_text "$val")" "$(nyia_show_config_text "$src")" \
+            "$(nyia_show_config_text "$(nyia_config_source_file "$src" "$project")")"
+    else
+        printf '%s\n' "$(nyia_show_config_text "$val")"
+    fi
+}
+
+# Handle get: nyia config get <key> [--assistant <name>] [--show-origin]. Paths: home, config, data.
+_config_handle_get() {
+    local key="" assistant="" origin="false"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --show-origin) origin="true" ;;
+            --assistant)
+                [[ "${2:-}" =~ ^[a-z][a-z0-9]{1,15}$ ]] || { _config_get_usage_error "--assistant needs a name such as claude"; return 2; }
+                assistant="$2"; shift ;;
+            -*) _config_get_usage_error "unknown option $(nyia_show_config_text "$1")"; return 2 ;;
+            *) [[ -z "$key" ]] || { _config_get_usage_error "one key only"; return 2; }; key="$1" ;;
+        esac
+        shift
+    done
+    [[ -n "$key" ]] || { _config_get_usage_error "a key is required"; return 2; }
     case "$key" in
         NYIAKEEPER_HOME|home) echo "${NYIAKEEPER_HOME:-}" ;;
         CONFIG_DIR|config) echo "${CONFIG_DIR:-}" ;;
         DATA_DIR|data) echo "${NYIAKEEPER_HOME:-}/data" ;;
-        *)
-            echo "Unknown config key: $(nyia_show_config_text "$key")" >&2
-            echo "(config get returns infrastructure paths only: home, config, data;" >&2
-            echo " use 'nyia config view' for registered config keys)" >&2
-            return 1
-            ;;
+        *) _config_get_setting "$key" "$assistant" "$origin" ;;
     esac
 }
 
@@ -390,10 +534,8 @@ nyia_config_command() {
             _config_show_help
             ;;
         *)
-            echo "Error: Unknown config command: $(nyia_show_config_text "$subcommand")" >&2
-            echo "" >&2
-            _config_show_help >&2
-            exit 1
+            echo "Unknown config command: $(nyia_show_config_text "$subcommand") (see nyia config --help)" >&2
+            exit 2
             ;;
     esac
 }

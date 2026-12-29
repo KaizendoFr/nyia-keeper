@@ -72,11 +72,15 @@ The `.nyiakeeper/workspace.conf` file uses a simple line-based format. Each line
 # Directives (optional, key=value format)
 sync_branches=true
 
-# Repository entries: <path> <ro|rw|rw+local>
-~/projects/repo1                  rw    # Read-write — full git guards
-~/projects/api-specs              ro    # Read-only — no git needed
-/absolute/path/to/docs            ro    # Non-git dir OK for ro
-"~/projects/path with spaces"     rw    # Quoted paths supported
+# Repository entries: <path> <ro|rw|rw+local>. A comment goes on its own line.
+# Read-write: full git guards
+~/projects/repo1                  rw
+# Read-only: no git needed
+~/projects/api-specs              ro
+# Non-git dir OK for ro
+/absolute/path/to/docs            ro
+# Quoted paths supported
+"~/projects/path with spaces"     rw
 
 # Empty lines are ignored
 ```
@@ -166,7 +170,8 @@ consolidated=true
 - **Notes**: `<root>/.nyiakeeper/projects/<id>/context.md`.
 - **Sharing**: the root's `.gitignore` shares `projects/*/exclusions.conf` and `projects/*/context.md`.
 - **Git history cutoff**: the root's setting applies to members.
-- **Git in the box**: placeholders and the marker stay out of `git add -A`, through a container-only `core.excludesFile` (this replaces any `core.excludesFile` of your own, in that member, for the session). Tracked placeholders get skip-worktree, cleared at exit. After a crash clear them yourself: `git update-index --no-skip-worktree -- CLAUDE.md`.
+- **Git in the box**: placeholders and the marker stay out of `git add -A`, through a container-only `core.excludesFile` (the rules of a `core.excludesFile` of your own are kept). Tracked placeholders get skip-worktree, cleared at exit. After a crash clear them yourself: `git update-index --no-skip-worktree -- CLAUDE.md`.
+- **Chief of staff**: with the `chief-of-staff` role, the box also gets a read-only copy of each `ro` member's `todo.md`, assistant `context.md` files and open `plan.md` files at `/nyia/members/<id>/`, made on the host at launch and removed at exit. The hidden placeholders above do not change. Any other role gets no copy. See [Chief of staff](CHIEF_OF_STAFF.md#your-other-projects).
 - **ro member**: no marker, nothing written. It can still be opened as its own project, with its own state.
 
 Direct launch in an rw member:
@@ -415,9 +420,12 @@ Edit code while referencing read-only docs/specs:
 ### Mixed: Editable + Reference
 ```
 # workspace.conf
-~/services/my-service        rw    # This is what I'm working on
-~/services/upstream-api      ro    # Just for reference
-~/docs/architecture          ro    # Read-only architecture docs
+# This is what I'm working on
+~/services/my-service        rw
+# Just for reference
+~/services/upstream-api      ro
+# Read-only architecture docs
+~/docs/architecture          ro
 ```
 
 ## Troubleshooting
@@ -454,9 +462,9 @@ All RW repos will be rolled back to their original branches when this happens. R
 
 The directory you launch Nyia from is the **workspace root** — the main workspace itself. You do not need a separate, empty directory to host a workspace.
 
-**Starting from an existing repo is fully supported.** If the workspace root contains a `.git/` directory, Nyia automatically treats it as a full project — with branch safety (assistant branch creation, cleanup, and sync) — *alongside* the additional repos you list. Those additional repos are mounted under `repos/`; the root project is the workspace root itself and is **not** placed in `repos/`.
+**Starting from an existing repo is fully supported.** If the workspace root contains a `.git/` directory, Nyia automatically treats it as a full project — with branch safety (assistant branch creation, cleanup, and sync) — *alongside* the additional repos you list. Those additional repos are mounted under `/workspace-repos/<name>-<hash>`; the root project is the workspace root itself and is **not** placed there.
 
-Because the root is already the main workspace, **do not list the root (current) directory in `workspace.conf`** — Nyia rejects it with an error. Listing only the *additional* repos is correct; "the root project is not under `repos/`" is by design.
+Because the root is already the main workspace, **do not list the root (current) directory in `workspace.conf`** — Nyia rejects it with an error. Listing only the *additional* repos is correct; "the root project is not under `/workspace-repos/`" is by design.
 
 **A fresh, non-git root also works.** If the root has no `.git/`, it's treated as an orchestration directory only — branch operations are skipped for the root and applied solely to the workspace repos.
 

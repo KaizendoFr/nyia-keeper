@@ -17,7 +17,7 @@ source "$script_dir/common-functions.sh"
 
 # Ensure NYIAKEEPER_HOME is set (wrappers export it, but guard for direct invocation)
 if [[ -z "${NYIAKEEPER_HOME:-}" ]]; then
-    export NYIAKEEPER_HOME=$(get_nyiakeeper_home)
+    NYIAKEEPER_HOME="$(get_nyiakeeper_home)" || true; export NYIAKEEPER_HOME
 fi
 
 # Load assistant configuration
@@ -91,7 +91,6 @@ done
 main() {
     # Store assistant name from config BEFORE parsing (CLI parser resets variables)
     config_assistant_name="$ASSISTANT_NAME"
-    config_thematic_alias="$THEMATIC_ALIAS"
     
     # Parse arguments using centralized parser
     parse_args "assistant" "$@"
@@ -107,11 +106,17 @@ main() {
     if [[ -t 2 ]]; then
         type _maybe_show_alpha_eol_notice &>/dev/null && _maybe_show_alpha_eol_notice || true
     fi
-    type check_for_updates_if_due &>/dev/null && check_for_updates_if_due || true
+    # Plan 386: never in an unattended run (the update offer reads /dev/tty).
+    if [[ -z "${NYIA_RUN_SKILL_CLI:-}" ]]; then
+        type check_for_updates_if_due &>/dev/null && check_for_updates_if_due || true
+    fi
 
     # Set project path if not provided
     if [[ -z "$PROJECT_PATH" ]]; then
         PROJECT_PATH=$(pwd)
+        # The mount checks refuse a project folder that is itself a link: use the real one (Plan 509 R8). Only then: a
+        # link higher up always worked, and the project's data folder is named after this path (get_project_hash).
+        if [[ -L "$PROJECT_PATH" ]]; then PROJECT_PATH=$(pwd -P) || PROJECT_PATH=$(pwd); fi
     fi
 
     # === INFO-ONLY EXITS (Plan 187: no project-level side effects) ===
@@ -125,7 +130,7 @@ main() {
 
     # Handle version
     if [[ "$SHOW_VERSION" == "true" ]]; then
-        local version=$(get_installed_version)
+        local version; version="$(get_installed_version)" || true
         echo "Nyia Keeper version: $version"
         exit 0
     fi
@@ -201,6 +206,23 @@ main() {
         exit 0
     fi
 
+    # A global config file that cannot be read as a whole stops here, before any of its settings is used
+    # (73 = refused, for an unattended run).
+    if ! _nyia_load_project_trust || ! nyia_check_global_config "$config_assistant_name"; then
+        [[ -n "${NYIA_RUN_SKILL_CLI:-}" ]] && exit 73
+        exit 1
+    fi
+
+    # Plan 386: the unattended run. The host checks come first (74 not claude or codex, 73 refused), before anything is
+    # reserved or started, so a refusal leaves no status file. From here on no gate may prompt: the launcher's
+    # own stdin is /dev/null and every gate's terminal test (nyia_terminal_can_ask) says no. The deadline of the
+    # whole launch starts in nyia_run_begin.
+    if [[ -n "${NYIA_RUN_SKILL_CLI:-}" ]]; then
+        exec </dev/null
+        nyia_run_host_checks "$ASSISTANT_CLI" "$PROJECT_PATH" || exit $?
+        nyia_run_begin "$PROJECT_PATH" || exit 73
+    fi
+
     # Plan 369a R9: never as a project the home directory, or a directory containing the Nyia home.
     # Placed before the first step that writes into the project (auto-init).
     refuse_project_containing_nyia_home "$PROJECT_PATH" "project" || exit 1
@@ -225,6 +247,13 @@ main() {
         exit 1
     fi
 
+    # Plan 488: --default-models is for nyia-opencodev2 only; a silent ignore would let a user think the
+    # hosted models were switched on.
+    if [[ "${NYIA_OPENCODEV2_DEFAULT_MODELS_CLI:-}" == 1 && "$ASSISTANT_CLI" != opencodev2 ]]; then
+        print_error "--default-models is for nyia-opencodev2 only"
+        exit 1
+    fi
+
     # Workspace mode detection (multi-repository support)
     WORKSPACE_MODE=false
     WORKSPACE_REPOS=()
@@ -235,7 +264,7 @@ main() {
         print_error "The workspace library is not loaded (lib/workspace.sh)"
         exit 1
     fi
-    nyia_workspace_gate "$PROJECT_PATH" || exit 1
+    nyia_workspace_gate "$PROJECT_PATH" || exit $?   # 77: an approval is missing and nobody can be asked
     if [[ "$WORKSPACE_MODE" == "true" ]]; then
         # Plan 369a R9: every repository is mounted too (read-only ones included), so same refusal.
         local _ws_repo
@@ -271,10 +300,10 @@ main() {
 
     # Plan 375 R3: before anything else runs git here. Not behind --skip-checks: this is about what
     # host git would execute, not about the user's preferences. RO repos: the box cannot write them.
-    nyia_git_launch_gate "$PROJECT_PATH" || exit 1
+    nyia_git_launch_gate "$PROJECT_PATH" || exit $?
     for _ws_i in "${!WORKSPACE_REPOS[@]}"; do
         [[ "${WORKSPACE_REPO_MODES[_ws_i]:-rw}" == "ro" ]] && continue
-        nyia_git_launch_gate "${WORKSPACE_REPOS[_ws_i]}" || exit 1
+        nyia_git_launch_gate "${WORKSPACE_REPOS[_ws_i]}" || exit $?
     done
 
     # Auto-initialize project prompts directory (Git-style behavior)
@@ -368,6 +397,9 @@ main() {
         if [[ "$ASSISTANT_CLI" == "opencode" ]]; then
             "$NYIAKEEPER_HOME/bin/opencode-setup.sh"
             exit $?
+        elif [[ "$ASSISTANT_CLI" == "opencodev2" ]]; then
+            print_error "--setup is not available for opencodev2."
+            exit 1
         else
             print_error "Interactive setup is only available for OpenCode assistant"
             exit 1
@@ -385,18 +417,6 @@ main() {
     # them through nyia_cred_value, and the env-file reads the file itself, so no host process the
     # launcher starts (git, docker, hooks) inherits a project-chosen secret.
     read_project_creds_env "$PROJECT_PATH"
-    
-    # Source provider-specific hooks if they exist and call setup hook
-    # (Must happen before login and credential checks)
-    local provider_hooks_file="$DOCKERFILE_PATH/${ASSISTANT_CLI}-hooks.sh"
-    if [[ -f "$provider_hooks_file" ]]; then
-        source "$provider_hooks_file"
-        
-        # Call setup hook if it exists
-        if declare -f setup_env_vars >/dev/null; then
-            setup_env_vars
-        fi
-    fi
     
     # Handle login mode
     if [[ "$LOGIN_ONLY" == "true" ]]; then
@@ -432,7 +452,7 @@ main() {
     local _plans_lib="$script_dir/../lib/plan-commands.sh"
     [[ -f "$_plans_lib" ]] || _plans_lib="$script_dir/../lib/nyiakeeper/plan-commands.sh"
     [[ -f "$_plans_lib" ]] && { source "$_plans_lib" 2>/dev/null || true; }
-    if [[ -t 0 ]]; then
+    if [[ -t 0 && -z "${NYIA_RUN_SKILL_CLI:-}" ]]; then
         # Plan 331f: a once-ever heads-up that the plan layout changed — the preamble to the first migration
         # prompt. Durable marker in the config home; best-effort (never fails the launch). Lives in auto-update.sh.
         type _maybe_show_layout_change_notice &>/dev/null && _maybe_show_layout_change_notice || true
@@ -450,7 +470,14 @@ main() {
     # after every pre-launch exit, so a build or a refused launch leaves no state=running file. A taken or
     # unwritable caller-given --launch-id refuses the launch. A reviewer peer is part of its principal's launch.
     if [[ "${MESH_WORKER:-false}" != "true" ]]; then
+        # Plan 461: the audit log. Ready, or one warning and the launch goes on; --require-audit refuses (76;
+        # an unattended run keeps its own refusal code 73). Before the reservation: a refusal leaves no state file.
+        _nyia_au_rc=0; nyia_audit_begin || _nyia_au_rc=$?
+        if (( _nyia_au_rc != 0 )); then [[ -n "${NYIA_RUN_SKILL_CLI:-}" ]] && exit 73; exit "$_nyia_au_rc"; fi
+        [[ "${NYIA_AUDIT_STATE:-}" != ready ]] || nyia_audit_exit_trap_install   # am461: the catch-all refusal, chained before the role cleanup; the reviewer launcher and nyia_env_traps_install chain it too
         nyia_launch_reserve "$PROJECT_PATH" ${WORKSPACE_REPOS[@]+"${WORKSPACE_REPOS[@]}"} || exit 1
+        # Plan 386: tell the guard (nyia_run_guarded, below) which file this launch owns.
+        [[ -z "${NYIA_RUN_SKILL_CLI:-}" ]] || nyia_run_handoff_write
     fi
 
     # Execute assistant using abstracted functions
@@ -460,7 +487,7 @@ main() {
 
 # === STATUS DISPLAY ===
 show_assistant_status() {
-    local nyiakeeper_home=$(get_nyiakeeper_home)
+    local nyiakeeper_home; nyiakeeper_home="$(get_nyiakeeper_home)" || true
     
     echo "Nyia Keeper ${config_assistant_name} Status:"
     echo "  Project: $(basename "$PROJECT_PATH")"
@@ -469,16 +496,16 @@ show_assistant_status() {
     
     if [[ "$DEV_MODE" == "true" ]]; then
         echo "  Mode: Development"
-        local dev_image=$(get_target_image "$BASE_IMAGE_NAME" "true" "true")
+        local dev_image; dev_image="$(get_target_image "$BASE_IMAGE_NAME" "true" "true")" || true
         echo "  Target image: $dev_image"
         # Try to find what would actually be used
-        local selected_image=$(find_best_image "$BASE_IMAGE_NAME" "true" 2>/dev/null || echo "No suitable image found")
+        local selected_image; selected_image="$(find_best_image "$BASE_IMAGE_NAME" "true" 2>/dev/null || echo "No suitable image found")"
     else
         echo "  Mode: Production (default)"
-        local prod_image=$(get_target_image "$BASE_IMAGE_NAME" "false" "true")
+        local prod_image; prod_image="$(get_target_image "$BASE_IMAGE_NAME" "false" "true")" || true
         echo "  Target image: $prod_image"
         # Try to find what would actually be used
-        local selected_image=$(find_best_image "$BASE_IMAGE_NAME" "false" 2>/dev/null || echo "No suitable image found")
+        local selected_image; selected_image="$(find_best_image "$BASE_IMAGE_NAME" "false" 2>/dev/null || echo "No suitable image found")"
     fi
     
     # Plan 437: a flavor (typed or from nyia.conf) names its own image; no `Flavor:` line here, only the image.
@@ -521,13 +548,14 @@ show_assistant_status() {
     echo ""
     echo "=== Docker Overlays ==="
     # Extract just assistant name (remove nyiakeeper- prefix if present) 
-    local assistant_name=$(basename "$BASE_IMAGE_NAME" | cut -d: -f1 | sed 's/^nyiakeeper-//')
+    local assistant_name; assistant_name="$(basename "$BASE_IMAGE_NAME" | cut -d: -f1 | sed 's/^nyiakeeper-//')" || true
     
     # Check user overlay
     local user_overlay="$HOME/.config/nyiakeeper/$assistant_name/overlay/Dockerfile"
     if [[ -f "$user_overlay" ]]; then
         echo "  User overlay: FOUND"
         echo "    Path: $user_overlay"
+        declare -f nyia_pt_overlay_state >/dev/null 2>&1 && nyia_pt_overlay_state "$assistant_name" && echo "    Approval: $REPLY"
     else
         echo "  User overlay: Not configured"
         echo "    Create at: ~/.config/nyiakeeper/$assistant_name/overlay/Dockerfile"
@@ -538,6 +566,7 @@ show_assistant_status() {
     if [[ -f "$project_overlay" ]]; then
         echo "  Project overlay: FOUND"
         echo "    Path: $project_overlay"
+        declare -f nyia_pt_overlay_state >/dev/null 2>&1 && nyia_pt_overlay_state "$assistant_name" "$PROJECT_PATH" && echo "    Approval: $REPLY"
     else
         echo "  Project overlay: Not configured"
         echo "    Create at: .nyiakeeper/$assistant_name/overlay/Dockerfile"
@@ -568,38 +597,53 @@ show_assistant_status() {
         ((active_count++)) || true
     fi
 
-    if [[ -f "$PROJECT_PATH/.nyiakeeper/shared/prompts/project-overrides.md" ]]; then
-        echo "  ✓ Project shared overrides active"
-        ((active_count++)) || true
-    elif [[ -f "$PROJECT_PATH/.nyiakeeper/prompts/project-overrides.md" ]]; then
-        print_deprecation ".nyiakeeper/prompts/" ".nyiakeeper/shared/prompts/"
-        echo "  ✓ Project overrides active"
-        ((active_count++)) || true
-    fi
-
-    if [[ -f "$PROJECT_PATH/.nyiakeeper/shared/prompts/${config_assistant_name}-project.md" ]]; then
-        echo "  ✓ Project shared ${config_assistant_name}-specific overrides active"
-        ((active_count++)) || true
-    elif [[ -f "$PROJECT_PATH/.nyiakeeper/prompts/${config_assistant_name}-project.md" ]]; then
-        print_deprecation ".nyiakeeper/prompts/" ".nyiakeeper/shared/prompts/"
-        echo "  ✓ Project ${config_assistant_name}-specific overrides active"
-        ((active_count++)) || true
-    fi
+    # Project prompt files: the same classification as the launch (Plan 469). A linked or oversized file is
+    # skipped there, so it is not "active" here. The helper reads through the no-follow reader; the
+    # content is never printed, and its own warning is replaced by the status line.
+    local _pf _label _rc
+    for _pf in "project-overrides.md|Project overrides" "${config_assistant_name}-project.md|Project ${config_assistant_name}-specific overrides"; do
+        _label="${_pf#*|}"
+        _rc=0
+        _nyia_read_project_prompt "$PROJECT_PATH" ".nyiakeeper/shared/prompts/${_pf%%|*}" >/dev/null 2>&1 || _rc=$?
+        if [[ "$_rc" -eq 2 ]]; then
+            _rc=0
+            _nyia_read_project_prompt "$PROJECT_PATH" ".nyiakeeper/prompts/${_pf%%|*}" >/dev/null 2>&1 || _rc=$?
+            [[ "$_rc" -eq 2 ]] && continue
+            [[ "$_rc" -ne 0 ]] || print_deprecation ".nyiakeeper/prompts/" ".nyiakeeper/shared/prompts/"
+        fi
+        if [[ "$_rc" -eq 0 ]]; then
+            echo "  ✓ $_label active"
+            ((active_count++)) || true
+        else
+            echo "  ✗ $_label skipped (not a regular file of at most 256 KiB, or a link)"
+        fi
+    done
 
     if [[ $active_count -eq 0 ]]; then
         echo "  No active customizations (using defaults)"
         echo "  See: nyia-${config_assistant_name} --help for activation instructions"
     fi
 
-    # Show example overlays
     echo ""
     echo "=== Overlay Documentation ==="
     echo "Create custom Dockerfile at overlay location:"
-    local registry=$(get_docker_registry)
+    local registry; registry="$(get_docker_registry)" || true
     echo "  FROM ${registry}/nyiakeeper-${assistant_name}:latest"
     echo "  RUN apt-get update && apt-get install -y your-tools"
     echo ""
     echo "Then build: nyia-$assistant_name --build-custom-image"
 }
 
+# Plan 386: a command line with --run-skill runs under the guard: every exit is 0 or 71 to 75, whatever refuses
+# (the parser, a gate, a check), and a reserved status file is never left state=running. The scan is on the raw
+# words, before the parser can refuse anything.
+_nyia_run_cl=""
+for _nyia_a in "$@"; do
+    case "$_nyia_a" in --run-skill|--run-skill=*) _nyia_run_cl=1 ;; esac
+done
+if [[ -n "$_nyia_run_cl" ]]; then
+    _nyia_run_rc=0
+    nyia_run_guarded main "$@" || _nyia_run_rc=$?
+    exit "$_nyia_run_rc"
+fi
 main "$@"

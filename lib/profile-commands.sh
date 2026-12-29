@@ -349,9 +349,8 @@ handle_profile_command() {
             _profile_show_help
             ;;
         *)
-            print_error "Unknown profile command: $subcommand"
-            _profile_show_help
-            exit 1
+            print_error "Unknown profile command: $subcommand (see nyia profile --help)"
+            exit 2
             ;;
     esac
 }

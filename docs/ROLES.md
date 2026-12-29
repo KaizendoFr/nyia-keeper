@@ -129,7 +129,9 @@ only when **you approved its exact bytes on this host**.
 - `--status` never asks. It shows `Role: dba (project, not approved: launch would skip it)` and the
   role a launch would fall back to.
 - This approval covers role files only. The project prompt files in `.nyiakeeper/shared/prompts/` are
-  not approved this way today.
+  not approved this way today. A project prompt file must be a regular file of at most 256 KiB, not a
+  link (and `.nyiakeeper/tasks.md` the same): a link, a second hard link or a larger file is skipped with
+  a warning.
 
 ### Share a project role with your team
 

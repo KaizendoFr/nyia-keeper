@@ -24,7 +24,7 @@ PUBLIC_REPO="KaizendoFr/nyia-keeper"
 TARBALL_NAME="nyiakeeper-runtime.tar.gz"
 MIN_MACOS_VERSION="13"
 # Replaced at build time by preprocess-runtime.sh (same pattern as install.sh)
-RELEASE_TAG="v0.1.0-beta.27"
+RELEASE_TAG="v0.1.0-beta.30"
 
 # --- Version / Channel resolution ---
 #
@@ -488,9 +488,31 @@ install_nyiakeeper() {
     }
     trap cleanup EXIT
 
-    # Download and extract
-    if ! curl -fsSL "$tarball_url" | tar -xz -C "$temp_dir"; then
+    # Download, verify, then extract: nothing is unpacked before the sha256 matches.
+    local tarball_file="$temp_dir/$TARBALL_NAME" expected_sha actual_sha
+    local sha_re='^[0-9a-fA-F]{64}$'
+    if ! curl -fsSL -o "$tarball_file" "$tarball_url"; then
         fail "Failed to download Nyia Keeper"
+    fi
+    if ! curl -fsSL -o "$tarball_file.sha256" "$tarball_url.sha256"; then
+        fail "Failed to download the release checksum; nothing was installed"
+    fi
+    expected_sha=$(awk 'NR==1{print $1}' "$tarball_file.sha256")
+    if [[ ! "$expected_sha" =~ $sha_re ]]; then
+        fail "The release checksum file is empty or not a SHA-256; nothing was installed"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha=$(sha256sum "$tarball_file" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_sha=$(shasum -a 256 "$tarball_file" | awk '{print $1}')
+    else
+        fail "Neither sha256sum nor shasum found, cannot verify the download; nothing was installed"
+    fi
+    if [[ "$expected_sha" != "$actual_sha" ]]; then
+        fail "Checksum mismatch (expected $expected_sha, got $actual_sha); nothing was installed"
+    fi
+    if ! tar -xzf "$tarball_file" -C "$temp_dir"; then
+        fail "Failed to unpack Nyia Keeper"
     fi
 
     print_success "Downloaded runtime package"

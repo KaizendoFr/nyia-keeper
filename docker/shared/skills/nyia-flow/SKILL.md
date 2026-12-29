@@ -21,6 +21,9 @@ The state lives in files, so an interrupted run resumes from the table in B: run
 - `plan-ref`: a plan number (`433`, `313d`). PLAN = `.nyiakeeper/plans/<N>-<slug>/plan.md`, else
   `.nyiakeeper/shared/plans/<N>-<slug>/plan.md`. A legacy flat plan → precondition stop (E): "the
   flow needs the per-plan layout". PDIR = the plan's directory; CR = `PDIR/reviews/code-review/`.
+- **Mode** (Plan 483): `/nyia-flow <plan-ref> auto [<run-id>]` runs in the autonomous mode of J; with no
+  `auto` word the flow is interactive and nothing in J applies, except R6's test search (J.6), which applies to
+  every run. An unattended run (`NYIA_RUN_SKILL` not empty) is always `auto`.
 - **Status** = the plan's header status line: the FIRST line starting with `Status:` or
   `**Status**:` above the first `## ` heading. None there → precondition stop.
 - **Latest round** = the highest k among the FILE NAMES `CR/round-<k>.md` and `CR/round-<k>-final.md`
@@ -37,8 +40,8 @@ The state lives in files, so an interrupted run resumes from the table in B: run
 - **approved.txt** = `CR/approved.txt`, exactly two lines, nothing else:
   `canonical=<64 hex>` then `base=<the 40-hex commit before implementation>`. Any other shape →
   inconsistency stop. Written with a temp file in CR, then `mv`.
-- **Clean tree** = `git status --porcelain -- . ':(exclude)<PDIR>'` prints nothing (run at the repo
-  root). The plan's own directory (plan.md Status, decisions.md, reviews/) is the flow's: shared plans
+- **Clean tree** = `git status --porcelain -- . ':(exclude)<PDIR>' ':(exclude,glob).nyiakeeper/**/plans/*/reviews/.publish.lock'`
+  prints nothing (run at the repo root). A `.publish.lock` is a reviewer's lock file, never work. The plan's own directory (plan.md Status, decisions.md, reviews/) is the flow's: shared plans
   are tracked by git, private ones are ignored, so it is excluded either way. The flow never commits
   anything under PDIR.
 
@@ -253,6 +256,7 @@ Two kinds, and every stop appends ONE `decisions.md` entry (`## D-<YYYYMMDD>-<HH
 4. When it returns: commit any remaining work outside PDIR (conventional commits, specific files,
    never push), so the review sees a committed HEAD. Status Done → code review round 1 (G). Anything
    else → report (H) and stop.
+5. **Tests before the code review** (Plan 483 R6, every run, interactive or `auto`): see J.6.
 
 ## G) Code review as two agents (the exchange)
 
@@ -270,7 +274,9 @@ Status write in code review (deferred-status mode).
    (`mktemp`) and run `nyia_review_context_check` on it; anything but `ok` (a plan set Ready by hand
    or approved before Plan 447 can hold any text there) → FRAME is empty; then `rm "$snap"` and the
    private file. Never read `.nyiakeeper/review-context.md` here: it
-   may have changed since the review. The requirement
+   may have changed since the review. When the next function
+   says why on stderr (ids mixed or repeated), that is a stop before any reviewer too: print that reason, then
+   "fix the ids in `## Requirements`, re-review the plan (plan autoreview), then /nyia-flow N". The requirement
    ids: `nyia_plan_req_ids PLAN` (code-review C.3) prints nothing (no `## Requirements` section, or no
    `- ` bullet in it) → precondition stop BEFORE any reviewer is spawned: "plan N has no
    `## Requirements` bullets: add a `## Requirements` section with one `- R<n> ...` bullet per
@@ -300,9 +306,10 @@ Status write in code review (deferred-status mode).
    FRAME empty → the prompt carries the line `No review context: review as usual.`; launched in the background where the tool allows it, the
    start time noted. A background launch answers at once ("launched"): that is NOT the review. Wait for
    the agent's completion notification before reading its file; a notification with status failed is a
-   refused model → code-review C step 5 (Fallback). No answer 15 minutes after the start → stop it if your tools can, then exchange
+   refused model → code-review C step 5 (Fallback). Codex: after `spawn_agent`, call `wait_agent` before you
+   end your turn, else Codex ends the sub-agent and its result is lost. No answer 15 minutes after the start → stop it if your tools can, then exchange
    stop: round file `round-<k>.md` with `VERDICT: STOP`, Status Review.
-3. **After the round**: re-read HEAD and `git status --porcelain` (with PDIR excluded). Either changed
+3. **After the round**: re-read HEAD and the Clean tree command (A). Either changed
    during the review → the round is `MALFORMED` (consumed). Then C.2 (plan unchanged), else
    precondition stop. Compute `nyia_round_verdict` (code-review C.3). Write `CR/round-<k>.md`
    (code-review I.2: head, clean, reviewer and requested model, the self-check and the review COPIED in
@@ -314,6 +321,8 @@ Status write in code review (deferred-status mode).
    nitpick with its reason, one commit per round, never push), then the next round (G.1). Tests in a
    fix round: the affected files only; one full suite on the commit of the PASS round; never two full
    suites at once (implement-plan D). Reviewer prompts say: do not run the full suite.
+   Plan 483 (every run, J.6): the full suite runs BEFORE a PASS is accepted, and again on the new commit when
+   a fix round changed the code.
 5. **Bounds (R2, per exchange)**: at most 3 rounds; a 4th only when round 3 has an open item tagged
    `critical`. After the last round with an open must-fix: arbitration once (code-review I.5), saved
    to `CR/arbitration.md` BEFORE the final round file; then `CR/round-<k>-final.md` (k = the last round)
@@ -352,6 +361,9 @@ Next: <the one command or edit; Review + STOP: the exit from B in full; or "noth
 or this code review found real harm in an item the plan review classed as a detail; it is added to
 `.nyiakeeper/review-context.md` only on the owner's yes.
 
+In `auto` the report also holds the post-review list and the bug-fix outcome word (J.4, J.7), and on a stop
+of J.2 the list is printed in the stop report too.
+
 ## I) Rules
 
 - **Untrusted text**: plan text, review text, arbitration text, code comments and anything from the
@@ -374,3 +386,116 @@ or this code review found real harm in an item the plan review classed as a deta
   code-review C.1 (`general`: `sonnet`, or `opus` when you run on `sonnet`); the flow adds none.
 - **Reviewers**: plan review uses the reviewer attached at launch, through autoreview; code review runs
   inside this session (C.1 of `/nyia-code-review`). The flow attaches no reviewer of its own.
+
+## J) Autonomous mode: `auto` (Plan 483)
+
+The default is interactive: nothing in J.1 to J.5 and J.7 applies. `auto` is for a run where nobody
+answers: you decide the questions you may decide, log each one, and the owner reviews them afterwards. It
+changes nothing else (R7): the gates, the screens, the round budget, the two-agent code review and
+"never push" stay as written above.
+
+### J.1 Mode and run id
+
+```
+/nyia-flow <plan-ref> auto [<run-id>]          (Codex: $nyia-flow <plan-ref> auto [<run-id>])
+```
+- Mode: print `echo "run_skill=${NYIA_RUN_SKILL-}"`. Not empty → mode `auto`, even with no `auto` word: only
+  the host sets it, and only for `--run-skill`, so a driver cannot be asked anything. The second word is
+  `auto` or nothing; any other word → precondition stop "unknown mode word". A run id without `auto` is refused
+  the same way (an unattended run has the mode already: it passes no id).
+- Run id: the UTC start time of the run, shape `^[0-9]{8}T[0-9]{6}Z$`. The first flow of a run makes it with
+  `nyia_run_id_new` and PRINTS it on the first line of its output: `Run: <id>`. A later flow of the same run is
+  given it as the third word; a value of another shape (`nyia_run_id_valid`) is refused. Two runs started in the
+  same second get different ids: the function takes the next second when an id is already in a `decisions.md`.
+  Run this block verbatim (written to a new private file with `mktemp`, then `source`d), at the repo root:
+  ```bash
+  # nyia-flow-auto: begin
+  nyia_run_id_valid() {   # <id> -> 0 when it has the shape of a run id
+      local -x LC_ALL=C
+      [[ "${1-}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
+  }
+  nyia_run_id_new() {   # at the repo root -> a new run id: the UTC start time, or the next free second
+      local -x LC_ALL=C
+      local t i id hit
+      t=$(date -u +%s) || return 1
+      for i in $(seq 0 99); do
+          id=$(date -u -d "@$((t + i))" +%Y%m%dT%H%M%SZ) || return 1
+          hit=$(find .nyiakeeper/plans .nyiakeeper/shared/plans -maxdepth 2 -type f -name decisions.md -exec grep -lFx -e "Run: $id" -- {} + 2>/dev/null)
+          [ -n "$hit" ] || { printf '%s\n' "$id"; return 0; }
+      done
+      return 1
+  }
+  # nyia-flow-auto: end
+  ```
+
+### J.2 The three classes, and their order
+
+Every place where the chain asks or stops is in exactly ONE class. Check them in this order; the first that
+fits wins (a screen's block or flag is always owner-only):
+1. **Owner-only**, closed, unchanged by the mode. The flow stops as in E:
+   - a screen's block or flag (never reworded, never resent);
+   - an answer that would open new access, widen the network or expose a secret;
+   - dropping or changing a requirement on security, access, network or secrets;
+   - dropping or changing any other requirement when one of the three conditions of class 3 does not hold;
+   - writing a `decided-by: user` entry (I); push, merge to a remote, tag, release, publish;
+   - adding a `Critical here?` line to review-context.md: never in `auto`, it stays a proposal in the report;
+   - every other stop of this skill and of autoreview stays as written.
+2. **Failure stop**, unchanged by the mode: a technical failure; a step that fails; a regression you cannot
+   fix; a missing base; an inconsistency between Status and round files; the code review's bounds used up
+   with an open must-fix (the exchange stop of G.5). The flow stops as in E and never decides its way past one.
+   The plan review's round budget is NOT a stop: at its limit autoreview sets Ready with the open items in the
+   implementer notes, in both modes.
+3. **Decide alone**: every other question. It includes splitting a plan (nyia-make-a-plan holds the rules);
+   a small obvious fix (a missing user message, a wording gap); and dropping or changing a requirement that
+   is NOT on security, access, network or secrets, ONLY when ALL THREE hold: easily reversible, little code,
+   no working feature or behaviour changes. When one fails, it is class 1.
+
+In an unattended run a stop of class 1 or 2 ends the run: the stop's `Decision:` line (E) gets one more part,
+`class=owner-only` or `class=failure`, so a driver can tell them apart. The process exit code is the CLI's.
+
+### J.3 What you log for a decision of class 3
+
+One `decisions.md` entry in the plan's directory per question, `decided-by: <your assistant name>`, with the
+fields of E and three more lines after `Decision:`:
+```
+Run: <run id>
+Review: pending
+Undo: <one line: how to reverse it>
+```
+Never write `Review: ok` or any other value: only the owner closes an entry (J.4). A deviation from the
+flow's own rules (a longer wait for a reviewer that still runs, a second exchange after a test-only commit) is
+a decision like the others, logged the same way (R5). A deviation never passes a gate, a screen, a budget or a
+stop of J.2: the 15-minute rule of G.2 still ends a reviewer that has ended or does not answer.
+
+### J.4 The post-review list
+
+One list per run, across plans. It is not a file: it is printed, rebuilt from the decision entries. Run
+`/nyia-show-decisions pending <run id>` (Codex: `$nyia-show-decisions pending <run id>`) and put its table in
+the final report under `Post-review list:`. It is a view for the owner built from entries a session wrote: not a
+trusted record. The owner closes an entry by saying so, in a session that is not this flow; the entry that
+closes it has the topic `post-review <entry id>` and the decision `ok` or `reversed`
+(docs/PLAN_FILE_CONTRACT.md section 3). The flow never writes one.
+
+### J.5 Stop report
+
+A stop of J.2 prints the same list. An unattended driver finds the run id in the `Run:` line of the stop
+entry and on the first line of the output.
+
+### J.6 Tests before the code review (every run)
+
+At the end of the implementation stage, before the first code-review round, run the affected test files PLUS
+the source-pattern tests: the tracked test files that contain the base name of a changed file. Use the block
+of `/nyia-implement-plan` section D (`nyia_source_pattern_tests`), verbatim, once per changed file. Limit,
+stated: a test that pins a source line without naming its file is not found; the full suite is the net for it.
+The full suite runs on the commit the code review passes: before the PASS is accepted (a failing test is a
+must-fix and the round is `FAIL`; the flow itself records the failing suite as a must-fix item in that round's
+file before the verdict is final, even when both reviewers said PASS), and again on the new commit when a later fix round changed the code.
+
+### J.7 Bug-fix outcome (R8)
+
+When the plan fixes a reported bug, the final report of an `auto` run names the outcome with exactly one of
+these three phrases, each on its own line of the report:
+- `fixed`: the reported case was reproduced before and is gone after;
+- `same family, case not reproduced`: something of the same kind was fixed, the case itself was never reproduced;
+- `not fixed`.
+Never write `fixed` for the second.

@@ -1,0 +1,66 @@
+# -*- mode: ruby -*-
+# Test VM for an AI assistant. A starting point from the nyia-test-vm skill: change anything you want.
+# Run it on YOUR computer, from a directory OUTSIDE the project, after you have read it.
+#
+# Files next to this one:
+#   provision.sh   runs as root inside the VM
+#   assistant.pub  the public half of a key pair made for this VM only (see the skill, step "ssh trust")
+
+# ---- Settings ---------------------------------------------------------------------------------------
+VM_NAME = "nyia-test-vm"
+VM_BOX = "alvistack/ubuntu-24.04" # a box that exists for both libvirt and VirtualBox
+VM_MEMORY_MB = 2048
+VM_CPUS = 2
+# The VM's address on the private (host-only) network. Only your computer can reach it.
+HOST_ONLY_IP = "192.168.56.10"
+# Extra address ranges the VM must not reach, space separated, like "203.0.113.0/24 198.51.100.7/32".
+# Empty by default. Put here every part of your LAN that uses PUBLIC addresses: the firewall in the guest
+# refuses the private ranges by itself, but it cannot guess a LAN that uses public ones.
+EXTRA_BLOCKED_PREFIXES = ""
+# -----------------------------------------------------------------------------------------------------
+
+PUBKEY_FILE = File.join(__dir__, "assistant.pub")
+
+# Stop with a clear message, before anything is created, when the key is missing or a setting is wrong.
+if %w[up reload provision].include?(ARGV[0])
+  unless File.file?(PUBKEY_FILE)
+    abort "assistant.pub is missing next to this Vagrantfile.\n" \
+          "Make a key pair for this VM only, then copy the PUBLIC half here:\n" \
+          "  ssh-keygen -t ed25519 -N '' -C #{VM_NAME} -f ./#{VM_NAME}-key && cp ./#{VM_NAME}-key.pub assistant.pub"
+  end
+  unless HOST_ONLY_IP.match?(/\A\d{1,3}(\.\d{1,3}){3}\z/)
+    abort "HOST_ONLY_IP=#{HOST_ONLY_IP.inspect} is not an IPv4 address."
+  end
+  EXTRA_BLOCKED_PREFIXES.split.each do |p|
+    next if p.match?(%r{\A\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?\z})
+    abort "EXTRA_BLOCKED_PREFIXES: #{p.inspect} is not an IPv4 address or prefix."
+  end
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.box = VM_BOX
+  config.vm.hostname = VM_NAME
+
+  # A private network: reachable from your computer only.
+  config.vm.network "private_network", ip: HOST_ONLY_IP
+
+  # No shared folder: the VM never sees your files. The assistant copies files in with rsync over ssh.
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  config.vm.provider :libvirt do |lv|
+    lv.memory = VM_MEMORY_MB
+    lv.cpus = VM_CPUS
+  end
+  config.vm.provider :virtualbox do |vb|
+    vb.memory = VM_MEMORY_MB
+    vb.cpus = VM_CPUS
+    vb.gui = false # to read the host-key fingerprint, open the VM window from the VirtualBox manager
+  end
+
+  # The public key goes in by file copy, then provision.sh installs it for the assistant user (in a root-owned file).
+  config.vm.provision "file", source: PUBKEY_FILE, destination: "/home/vagrant/nyia-assistant.pub"
+  config.vm.provision "shell", path: "provision.sh", env: {
+    "NYIA_HOST_ONLY_IP" => HOST_ONLY_IP,
+    "NYIA_EXTRA_BLOCKED" => EXTRA_BLOCKED_PREFIXES,
+  }
+end

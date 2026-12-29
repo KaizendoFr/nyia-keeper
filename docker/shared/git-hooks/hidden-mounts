@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR Proprietary
+# hidden-mounts <dir> — what Nyia hides below <dir> in this container, relative to it, NUL-separated: a hidden file is a
+# mounted placeholder, a hidden folder an empty tmpfs or a mounted folder with a placeholder README.md (the texts are in
+# lib/mount-exclusions.sh). Read by the commit guard and by the entrypoint (Plan 500).
+# WHY the mounts and not a list: they hold for every repository of the session, workspace members included.
+top="$(cd -- "${1:?}" 2>/dev/null && pwd -P)" || exit 0
+while read -r _ _ _ root point rest; do
+    printf -v point '%b' "${point//\\/\\0}"          # the kernel writes a space as \040
+    [[ "$point" == "$top"/* ]] || continue
+    rel="${point#"$top"/}"
+    [[ "/$rel" != */.git/* ]] || continue               # a git-crypt key folder (Plan 514): git never tracks it
+    # Its root is "/" when Nyia made it for this container. Another root: a folder of a host tmpfs, like a project in /tmp.
+    if [[ "$rest" == *" - tmpfs "* && "$root" == / ]]; then
+        [[ "/$rel" != */node_modules ]] || continue     # its own tmpfs: not hidden, only separate from the host's
+    else
+        text="$point"; [[ ! -d "$point" ]] || text="$point/README.md"
+        [[ -f "$text" ]] && head -n 10 -- "$text" 2>/dev/null | grep -aE "FILE EXCLUDED FOR SECURITY|^# .*Directory Excluded for Security" >/dev/null || continue
+    fi
+    printf '%s\0' "$rel"
+done < /proc/self/mountinfo

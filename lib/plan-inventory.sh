@@ -10,7 +10,7 @@
 _pi_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null)" || _pi_dir="."
 [[ -n "${NYIA_PLAN_STATUSES:-}" ]] || source "$_pi_dir/plan-resolution.sh"
 # Plan 373 R0: every write under .nyiakeeper/ goes through the no-follow writer.
-declare -f nyia_safe_write_control_path >/dev/null 2>&1 || source "$_pi_dir/exclusions-cache-utils.sh"
+{ declare -f nyia_safe_write_control_path >/dev/null 2>&1 && declare -f nyia_read_control_classified >/dev/null 2>&1; } || source "$_pi_dir/exclusions-cache-utils.sh"
 
 NYIA_INVENTORY_HEADER="# Project Inventory — GENERATED, do not edit (regenerate: nyia todo)"
 
@@ -54,18 +54,68 @@ generate_todo_inventory() {
     printf '## Plans (by number)\n'
     sorted="$(_inventory_scan "$dir" | LC_ALL=C sort)"   # byte sort on the padded sortkey (33<331<331a<332)
     if [[ -n "$sorted" ]]; then
-        local _sk
+        local _sk REPLY
         while IFS=$'\t' read -r _sk key slug status; do
             [[ -n "$key" ]] || continue
-            printf -- '- %-5s %-42s · %s\n' "$key" "$slug" "$status"
+            nyia_escape_text "$slug"   # a session names the folder: no escape code may reach the terminal
+            printf -- '- %-5s %-42s · %s\n' "$key" "$REPLY" "$status"
         done <<<"$sorted"
     else
         printf -- '- (no plans)\n'
     fi
-    if [[ -n "$tasks" && -f "$tasks" ]]; then
-        printf '\n## Tasks (tasks.md)\n'
-        cat "$tasks"
+    _inventory_tasks_section "$tasks"
+}
+
+# _inventory_tasks_section <tasks_file> — Plan 469: tasks.md is written by the container, so it is read
+# through the no-follow reader (root = the project, rel = .nyiakeeper/tasks.md), never with cat. The
+# reader runs first; its status 0 means accepted, an empty file included. A refused file (link, second
+# hard link, non-regular, over 256 KiB, reader library not loaded) is left out with ONE warning on
+# stderr; an absent one is silent. Trailing newlines are kept as they were with cat (the "x" guard).
+_inventory_tasks_section() {
+    local tasks="${1:-}" root rel body rc=0
+    [[ -n "$tasks" ]] || return 0
+    case "$tasks" in
+        */.nyiakeeper/*) root="${tasks%/.nyiakeeper/*}"; rel=".nyiakeeper/${tasks##*/.nyiakeeper/}" ;;
+        .nyiakeeper/*)   root="."; rel="$tasks" ;;
+        */*)             root="${tasks%/*}"; rel="${tasks##*/}" ;;
+        *)               root="."; rel="$tasks" ;;
+    esac
+    if declare -F nyia_read_control_classified >/dev/null 2>&1; then
+        body="$(nyia_read_control_classified "$root" "$rel" 262144 2>/dev/null; rc=$?; printf x; exit "$rc")" || rc=$?
+        body="${body%x}"
+    elif [[ -e "$root/$rel" || -L "$root/$rel" ]]; then
+        rc=1
+    else
+        rc=2
     fi
+    case "$rc" in
+        0) printf '\n## Tasks (tasks.md)\n'; printf '%s' "$body" | LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' ;;   # no escape codes
+        2) ;;
+        *) printf "Skipped project file '%s': it must be a regular file of at most 256 KiB (no link, no second hard link)\n" "$rel" >&2 ;;
+    esac
+    return 0
+}
+
+# Plan 357: this lib's own folder, absolute, fixed ONCE when the file loads. Never recomputed at call
+# time and never relative: a later cd into a project (or a CDPATH it controls) must not make the
+# handler below source a footprint-policy.sh that belongs to the project.
+_NYIA_TI_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || _NYIA_TI_LIB_DIR=""
+
+# _ti_ensure_ignore_rules <project> <rel-file>... — put Nyia's git ignore rules in force before the
+# caller writes those files (Plan 357). Always returns 0 (warn and write). When the library cannot be
+# loaded, ONE warning line says the rules were not checked, even outside git, and git is never called.
+_ti_ensure_ignore_rules() {
+    if ! declare -F nyia_ensure_ignore_rules >/dev/null 2>&1 \
+       && [[ -n "$_NYIA_TI_LIB_DIR" && "$_NYIA_TI_LIB_DIR" == /* ]]; then
+        # shellcheck source=lib/footprint-policy.sh
+        source "$_NYIA_TI_LIB_DIR/footprint-policy.sh" >/dev/null 2>&1 || true
+    fi
+    if declare -F nyia_ensure_ignore_rules >/dev/null 2>&1; then
+        nyia_ensure_ignore_rules "$@"
+    else
+        printf 'Nyia Keeper: git ignore rules not checked (library not loaded) for: %s\n' "${*:2}" >&2
+    fi
+    return 0
 }
 
 # write_todo_inventory <plans_dir> <out_file> [tasks_file] — generate in memory, then ONE no-follow write.
@@ -76,9 +126,23 @@ write_todo_inventory() {
     local dir="${1:-$NYIA_PLANS_DIR}" out="$2" tasks="${3:-}" body
     [[ -n "$out" ]] || return 2
     _todo_out_is_writable "$dir" "$out" || return 4
+    _todo_ensure_rules "$out"
     # The trailing "x" keeps the body's final newline(s) through the command substitution.
     body="$(generate_todo_inventory "$dir" "$tasks" && printf x)" || return 1
     printf '%s' "${body%x}" | nyia_safe_write_control_path "$out" || return 1
+}
+
+# _todo_ensure_rules <out_file> — Plan 357: todo.md holds private plan titles. Only the project's own
+#   <project>/.nyiakeeper/todo.md is covered: any other path is not Nyia's file, so no rule is written for it.
+_todo_ensure_rules() {
+    local project
+    case "$1" in
+        */.nyiakeeper/todo.md) project="${1%/.nyiakeeper/todo.md}" ;;
+        .nyiakeeper/todo.md)   project="." ;;
+        *) return 0 ;;
+    esac
+    [[ -n "$project" ]] || return 0
+    _ti_ensure_ignore_rules "$project" .nyiakeeper/todo.md
 }
 
 # _todo_out_is_writable <plans_dir> <out_file> — the two refusals of write_todo_inventory (rc 4 there).
@@ -106,51 +170,13 @@ _todo_out_is_writable() {
 #   MF-2 fence-only `Status:` must not count — read_plan_status skips fenced lines, so the gate must too, else
 #   the board could silently rot once the mandate is swapped.)
 _plan_has_explicit_status() {
-    local line in_fence=0
+    local line in_fence=0 REPLY
+    _plan_head_text "$1"
     while IFS= read -r line || [[ -n "$line" ]]; do
         case "$line" in '```'*) in_fence=$((1 - in_fence)); continue ;; esac
         [[ $in_fence -eq 1 ]] && continue
         [[ "$line" =~ ^Status:[[:space:]]+(Draft|Ready|Active|Blocked|Review|Done|Dropped)([[:space:]]|$) ]] && return 0
-    done < "$1"
-    return 1
-}
-
-# mandate_swap_preconditions <plans_dir> — G1 interlock. Return 0 only when it is safe to swap the
-# CLAUDE.md/prompt mandate to the write-routing rule: 331b's migration is VERIFIED (.migration-verified)
-# AND every live plan carries an explicit valid Status: (so the generated inventory isn't half-empty).
-# On failure: name the missing precondition on stderr, return non-zero, and touch NOTHING.
-mandate_swap_preconditions() {
-    local dir="${1:-$NYIA_PLANS_DIR}" d f base missing=0 seen=0
-    if [[ ! -f "$dir/.migration-verified" ]]; then
-        printf 'blocked: migration not verified (%s/.migration-verified absent) — run `nyia plans migrate` first\n' "$dir" >&2
-        return 1
-    fi
-    for d in "$dir"/[0-9]*-*/; do
-        [[ -d "$d" && -f "${d}plan.md" ]] || continue
-        seen=1
-        _plan_has_explicit_status "${d}plan.md" || { printf 'blocked: plan %s has no explicit Status:\n' "$(nyia_show_config_text "$(basename "${d%/}")")" >&2; missing=1; }   # 410-safe: every name is inside nyia_show_config_text (nested substitution)
-    done
-    for f in "$dir"/[0-9]*-*.md; do
-        [[ -f "$f" ]] || continue
-        base="$(basename "$f")"
-        case "$base" in plan-review-*|pair-review-*|code-review-*) continue ;; esac
-        seen=1
-        _plan_has_explicit_status "$f" || { printf 'blocked: plan %s has no explicit Status:\n' "$(nyia_show_config_text "$base")" >&2; missing=1; }
-    done
-    # SF-2: an empty plan store is not "ready" — a vacuous pass would swap the mandate over an empty board.
-    [[ "$seen" -eq 1 ]] || { printf 'blocked: no plans found in %s\n' "$dir" >&2; return 1; }
-    [[ "$missing" -eq 0 ]]
-}
-
-# inventory_is_stale <plans_dir> <out_file> — 0 (stale) if out_file is absent or any plan Status is
-# newer than it; non-zero if current. "Stale" only means "re-run nyia todo" — never a lost edit.
-inventory_is_stale() {
-    local dir="${1:-$NYIA_PLANS_DIR}" out="$2" f
-    [[ -f "$out" ]] || return 0
-    for f in "$dir"/[0-9]*-*/plan.md "$dir"/[0-9]*-*.md; do
-        [[ -f "$f" ]] || continue
-        [[ "$f" -nt "$out" ]] && return 0
-    done
+    done <<< "$REPLY"
     return 1
 }
 
@@ -168,12 +194,13 @@ derive_plan_status() {
 
 # _plan_has_status_line <file> — 0 if ANY (canonical/legacy) status line exists (fence-aware).
 _plan_has_status_line() {
-    local line in_fence=0
+    local line in_fence=0 REPLY
+    _plan_head_text "$1"
     while IFS= read -r line || [[ -n "$line" ]]; do
         case "$line" in '```'*) in_fence=$((1 - in_fence)); continue ;; esac
         [[ $in_fence -eq 1 ]] && continue
         [[ "$line" =~ ^[[:space:]]*(#+[[:space:]]*)?(\*\*)?Status(\*\*)?:[[:space:]]*(.+)$ ]] && return 0
-    done < "$1"
+    done <<< "$REPLY"
     return 1
 }
 
@@ -187,7 +214,7 @@ _plan_write_checked() {
     got="$(wc -c < "$f" 2>/dev/null)" || got=0
     if (( want != got )); then
         printf 'ERROR: %s is incomplete after the Status rewrite (%s of %s bytes); restore it from a copy\n' \
-            "$f" "$(( got ))" "$(( want ))" >&2
+            "$(nyia_show_config_text "$f")" "$(( got ))" "$(( want ))" >&2
         return 1
     fi
 }
@@ -196,14 +223,37 @@ _plan_write_checked() {
 #   and (apply=1) insert it right after the first line (atomic). Prints "<action>\t<status>\t<file>".
 #   TEMPORARY migration aid — see the legacy-Status sunset in plan-resolution.sh.
 backfill_plan_status() {
-    local f="$1" apply="${2:-0}" s tmp first second cr="" fix_line=0 i cand stamp_tok=""
+    local snap rc=0
+    # One no-follow read of the whole file; everything below works on this private copy. WHY: a session that swaps
+    # plan.md for a link between two reads got the text of a host file written into its project (Plan 509 R13).
+    snap="$(mktemp)" || return 1
+    if nyia_safe_read_control_path "$1" > "$snap" && _plan_is_text "$snap"; then
+        _backfill_from_snapshot "$1" "${2:-0}" "$snap" || rc=$?
+    else
+        printf 'ERROR: %s was not read: it must be a regular text file, and no link\n' "$(nyia_show_config_text "$1")" >&2; rc=1
+    fi
+    rm -f -- "$snap"
+    return "$rc"
+}
+
+# _plan_is_text <file> — 0 when the shell can hold every byte of it (a NUL byte would be lost in the rewrite).
+_plan_is_text() {
+    local -x LC_ALL=C
+    local body; body="$(tr -d '\0' < "$1" | wc -c)" || return 1
+    [[ "$(( body ))" == "$(( $(wc -c < "$1") ))" ]]
+}
+
+# _backfill_from_snapshot <file> <apply:0|1> <private copy> — the work of backfill_plan_status.
+_backfill_from_snapshot() {
+    local f="$1" apply="$2" src="$3" shown s tmp first second cr="" fix_line=0 i cand stamp_tok="" _PLAN_READ_WHOLE=1
+    shown="$(nyia_show_config_text "$f")"
     # Plan 336 (R6): a PREVIOUS backfill may have stamped a non-enum token (`Status: the`, from a prose
     # line's first word) at line 1 or 2 — REPLACE that line instead of inserting a second Status. Only the
     # stamped shape qualifies: a single-token `^Status: X$` (CR-tolerant), invalid, on line 1–2, and not
     # inside a fence (line 1 is a fence opener). Prose `Status: …` lines are never touched.
     # Scanned BEFORE the explicit-status short-circuit (336 review): read_plan_status is first-match, so a
     # stamped invalid line wins over a valid `Status:` further down and must be repaired even then.
-    { IFS= read -r first || true; IFS= read -r second || true; } < "$f"
+    { IFS= read -r first || true; IFS= read -r second || true; } < "$src"
     if [[ "${first%$'\r'}" != '```'* ]]; then
         for i in 1 2; do
             cand="$first"; [[ $i -eq 2 ]] && cand="$second"
@@ -213,12 +263,12 @@ backfill_plan_status() {
             fi
         done
     fi
-    if [[ "$fix_line" -eq 0 ]] && _plan_has_explicit_status "$f" 2>/dev/null; then printf 'skip\t-\t%s\n' "$f"; return 0; fi
+    if [[ "$fix_line" -eq 0 ]] && _plan_has_explicit_status "$src" 2>/dev/null; then printf 'skip\t-\t%s\n' "$shown"; return 0; fi
     if [[ "$fix_line" -gt 0 ]]; then
         # Derive from the file WITHOUT the stamped line: the next Status: line (the legacy original, or a
         # valid one someone added later) is the truth; the stamp itself carries no information.
         local view; view="$(mktemp)" || return 1
-        sed "${fix_line}d" "$f" > "$view" 2>/dev/null || { rm -f "$view"; return 1; }
+        sed "${fix_line}d" "$src" > "$view" 2>/dev/null || { rm -f "$view"; return 1; }
         if _plan_has_status_line "$view"; then
             s="$(derive_plan_status "$view")" || true
         else
@@ -226,7 +276,7 @@ backfill_plan_status() {
         fi
         rm -f "$view"
     else
-        s="$(derive_plan_status "$f")" || true       # 336: an invalid value yields Draft (rc 1) — never the raw word
+        s="$(derive_plan_status "$src")" || true       # 336: an invalid value yields Draft (rc 1) — never the raw word
     fi
     [[ -n "$s" ]] || s="Draft"
     if [[ "$apply" == "1" ]]; then
@@ -235,22 +285,22 @@ backfill_plan_status() {
         # The trailing "x" keeps the body's final newline(s) through the command substitution.
         if [[ "$fix_line" -gt 0 ]]; then
             # In-place: everything before the stamped line, the repaired line (CR preserved), everything after.
-            tmp="$( { [[ $fix_line -eq 2 ]] && printf '%s\n' "$first"; printf 'Status: %s%s\n' "$s" "$cr"; tail -n +$(( fix_line + 1 )) "$f"; } && printf x)" || return 1
+            tmp="$( { [[ $fix_line -eq 2 ]] && printf '%s\n' "$first"; printf 'Status: %s%s\n' "$s" "$cr"; tail -n +$(( fix_line + 1 )) "$src"; } && printf x)" || return 1
             if _plan_write_checked "$f" "${tmp%x}"; then
-                printf 'fixed\t%s\t%s\n' "$s" "$f"; return 0
+                printf 'fixed\t%s\t%s\n' "$s" "$shown"; return 0
             fi
             return 1
         fi
         # F1: `IFS= read` returns non-zero at EOF on a no-trailing-newline file even though it populated
         # $first — the old `&& printf` then DROPPED that line (data loss on a single-line stub). Emit it
         # whenever non-empty, independent of read's exit status; an empty file still gets no leading blank.
-        tmp="$( { [[ -n "$first" ]] && printf '%s\n' "$first"; printf 'Status: %s\n' "$s"; tail -n +2 "$f"; } && printf x)" || return 1
+        tmp="$( { [[ -n "$first" ]] && printf '%s\n' "$first"; printf 'Status: %s\n' "$s"; tail -n +2 "$src"; } && printf x)" || return 1
         if _plan_write_checked "$f" "${tmp%x}"; then
-            printf 'wrote\t%s\t%s\n' "$s" "$f"; return 0
+            printf 'wrote\t%s\t%s\n' "$s" "$shown"; return 0
         fi
         return 1
     else
-        if [[ "$fix_line" -gt 0 ]]; then printf 'would-fix\t%s\t%s\n' "$s" "$f"; else printf 'would-write\t%s\t%s\n' "$s" "$f"; fi
+        if [[ "$fix_line" -gt 0 ]]; then printf 'would-fix\t%s\t%s\n' "$s" "$shown"; else printf 'would-write\t%s\t%s\n' "$s" "$shown"; fi
     fi
 }
 
@@ -287,6 +337,6 @@ handle_todo_command() {
             if write_todo_inventory "$plans_dir" "$out" "$tasks"; then printf 'Regenerated %s\n' "$out"
             else printf 'Inventory generation failed; %s left unchanged\n' "$out" >&2; return 1; fi ;;
         ""|--print) generate_todo_inventory "$plans_dir" "$tasks" ;;
-        *) printf 'Unknown todo option: %s (use --write)\n' "$1" >&2; return 1 ;;
+        *) printf 'Unknown todo option: %s (see nyia todo --help)\n' "$1" >&2; return 2 ;;
     esac
 }

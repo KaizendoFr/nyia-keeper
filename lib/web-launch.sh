@@ -561,13 +561,13 @@ nyia_web_fixed_port() {
 
 # nyia_web_pick_port [project hash] - the project's fixed port when it is free, else a random one, with one line.
 nyia_web_pick_port() {
-    local i p
+    local p
     NYIA_WEB_PORT=""
     if [[ -n "${1:-}" ]] && p=$(nyia_web_fixed_port "$1"); then
         if ! _nyia_web_port_busy "$p"; then NYIA_WEB_PORT="$p"; return 0; fi
         _nyia_web_info "Web UI: this project's usual address, http://127.0.0.1:$p, is already in use (another web session of this project, or another program). This launch uses another address: pair again with its link."
     fi
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
         p=$((20000 + RANDOM % 30000))
         if ! _nyia_web_port_busy "$p"; then NYIA_WEB_PORT="$p"; return 0; fi
     done
@@ -679,6 +679,7 @@ nyia_web_prepare() {
     # Plan 463 R4: the written file is read back; a policy without the prompt or the hosted-model block never runs.
     nyia_web_policy_verify "$pol" "$cli" "$prompt" "$model" "$ws" "$@" || { nyia_web_cleanup; return 1; }
     nyia_web_pick_port "$hash" || { nyia_web_cleanup; return 1; }
+    # shellcheck disable=SC2034  # read by bin/common-functions.sh
     NYIA_WEB_RUN_ARGS=(
         --log-driver none
         -v "$NYIA_WEB_T3_DIR:$NYIA_WEB_C_T3_DIR:ro"

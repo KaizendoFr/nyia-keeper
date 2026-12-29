@@ -32,7 +32,7 @@ See [Windows (WSL2) Setup Guide](WSL2_SETUP.md). (WSL1 is not supported.)
 nyia list                    # Show available assistants
 ```
 
-Available options: `claude`, `codex`, `opencode`, `vibe`
+Available options: `claude`, `codex`, `opencode`, `opencodev2`, `vibe`
 
 ## Setup Authentication
 
@@ -71,9 +71,11 @@ nyia-claude                  # Or nyia-codex, nyia-opencode, etc.
 
 ## Branch Management
 
-By default, Nyia Keeper creates timestamped branches for your work:
+By default, Nyia Keeper works on your current branch. Nyia asks for a work branch when you launch on a protected branch. It checks once, at launch.
+For a timestamped branch at each launch, set `auto_branch=true`:
 
 ```bash
+nyia config project auto_branch=true
 nyia-claude                    # Creates: claude-2026-01-11-143052
 ```
 
@@ -91,7 +93,7 @@ See [docs/BRANCH_MANAGEMENT.md](BRANCH_MANAGEMENT.md) for detailed workflows.
 
 ## Built-in Skills
 
-All assistants include 12 built-in skills (following the [Agent Skills](https://agentskills.io) standard), all
+All assistants include built-in skills (following the [Agent Skills](https://agentskills.io) standard), all
 prefixed **`nyia-`** — type `/nyia-` to list them. Any other slash command is the assistant CLI's own or yours.
 
 > **Autocomplete tip** — in Claude Code, a `/` at the *start* of a line matches fuzzily (`/ck` finds `nyia-checkpoint`),
@@ -114,7 +116,10 @@ prefixed **`nyia-`** — type `/nyia-` to list them. Any other slash command is 
 | **nyia-whatsup** | `/nyia-whatsup` | Team news — read what changed since your last session, or publish an entry. `/nyia-whatsup nyia`: what is new in Nyia itself |
 | **nyia-overlay** | `/nyia-overlay` | Customize the assistant's Docker image with extra packages or tools |
 | **nyia-to-web** | `/nyia-to-web` | Continue the terminal work in the web UI of a `--web` launch (saves the state, opens a new chat with a handover) |
+| **nyia-test-vm** | `/nyia-test-vm` | Helper for a safe test VM: two templates (Vagrantfile, provision script) the assistant adapts to the project, and a report of what differs |
 | **nyia-cos-triage** | `/nyia-cos-triage` | Too much open or late? One proposal per task, until the list is back inside your limits |
+| **nyia-cos-week** | `/nyia-cos-week` | Plan the week or look back on it: carried over, focus, tasks inside your limits and, if you set a weekly capacity, inside your hours |
+| **nyia-cos-members** | `/nyia-cos-members` | Chief of staff in Nyia Keeper: what is open in the other projects of your workspace (read-only, a copy made at launch) |
 | **nyia-cos-setup** | `/nyia-cos-setup` | Set or review the limits and preferences of the `chief-of-staff` role |
 
 Skills are invoked as slash commands within your assistant session.
@@ -131,11 +136,14 @@ work with the plan files directly ([the file contract](PLAN_FILE_CONTRACT.md)).
 # Custom image overlays
 mkdir -p ~/.config/nyiakeeper/claude/overlay
 cat > ~/.config/nyiakeeper/claude/overlay/Dockerfile << 'EOF'
-FROM ghcr.io/kaizendofr/nyiakeeper-claude:latest
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+USER root
 RUN apt-get update && apt-get install -y python3-dev build-essential
+USER node
 EOF
 
-nyia-claude --build-custom-image
+nyia-claude --build-custom-image     # shows the overlay and asks before it builds
 nyia-claude --flavor custom          # run it
 # after `nyia update`, rebuild it (the launch warns when its base is outdated)
 ```
@@ -152,9 +160,8 @@ open -a Docker                  # macOS
 
 **Authentication Problems:**
 ```bash
-# Reset credentials
-rm -rf ~/.config/nyiakeeper/creds/
-nyia-claude --login
+# Log in again, even when a login is already stored (also nyia-codex; the other assistants print how to log in)
+nyia-claude --login --force
 ```
 
 **Permission Errors:**

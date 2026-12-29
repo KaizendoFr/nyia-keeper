@@ -474,7 +474,8 @@ _mesh_serve_argv() {
         # ⚠️ 313g R8 cl.1d -- STATED GAP, not an oversight: the claude path carries
         # --max-budget-usd, and `codex exec` has no equivalent spend flag to pass. So the per-run
         # SPEND cap covers one provider only; on the codex path the effective bounds are the worker's
-        # task-count and wall-clock ceilings (both clamped above). Do not invent a flag here -- if
+        # task-count and wall-clock ceilings (clamped above, checked BETWEEN two reviews), and
+        # MESH_SERVE_SECONDS for one call. Do not invent a flag here -- if
         # upstream adds one, wire it and delete this note.
         codex)  MESH_SERVE_ARGV=(codex exec --ephemeral --ignore-user-config --ignore-rules \
                     --skip-git-repo-check --sandbox read-only -c 'mcp_servers={}' --json "$prompt") ;;
@@ -493,6 +494,9 @@ _mesh_serve_argv() {
 # More shell calls than command items = a command was lost; then one `codex sandbox -- true` probe in
 # THIS container says whether bwrap is the cause. A review that merely QUOTES a bwrap error moves
 # neither count, so it is never flagged.
+# Plan 504 R3 (e): one review call is stopped after this (the longest on record took 102 s). A CLI that hangs
+# would otherwise block every later request for as long as the session lives.
+readonly MESH_SERVE_SECONDS=1800
 readonly MESH_CODEX_SERVE_RUST_LOG="error,codex_core::tools::parallel=info"
 readonly MESH_CODEX_SHELL_TOOLS_RE='[[:space:]]tool_name=(exec_command|shell|shell_command|local_shell)[[:space:]].*[[:space:]]execution_started=true([[:space:]]|$)'
 
@@ -666,7 +670,11 @@ mesh_serve_task() {
     _MESH_SERVE_ERR="$err"
     local _serve_rust_log="${RUST_LOG-}"
     [[ "$assistant" == codex ]] && _serve_rust_log="$MESH_CODEX_SERVE_RUST_LOG"
-    RUST_LOG="$_serve_rust_log" "${MESH_SERVE_ARGV[@]}" < /proc/self/fd/$_sfd > "/proc/self/fd/$_ofd" 2> "$err"; rc=$?
+    local _secs="$MESH_SERVE_SECONDS"
+    [[ "${MESH_SERVE_SECONDS_TEST:-}" =~ ^[1-9][0-9]?$ ]] && _secs="$MESH_SERVE_SECONDS_TEST"      # tests: shorter only
+    _mesh_login_watch "$assistant"
+    RUST_LOG="$_serve_rust_log" timeout -k 10 "$_secs" "${MESH_SERVE_ARGV[@]}" < /proc/self/fd/$_sfd > "/proc/self/fd/$_ofd" 2> "$err" {_MLW_FD}<&-; rc=$?
+    _mesh_login_watched
     exec {_sfd}<&-
     _MESH_RESULT_SHA=$(_mesh_sha256_stdin < "/proc/self/fd/$_ofd") || _MESH_RESULT_SHA=""
     # Publish by same-directory temp + rename. A plain `mv` onto $result was unsafe twice over:
@@ -686,6 +694,9 @@ mesh_serve_task() {
     fi
     exec {_ofd}<&-
     (( rc == 0 )) && return 0
+    if (( rc == 124 || rc == 137 )); then
+        _mesh_err "mesh serve: the review call was stopped after ${_secs}s without an answer (out: ${result}.failed, err: $err)"; return 1
+    fi
     _mesh_err "mesh serve: assistant CLI exited $rc (out: ${result}.failed, err: $err)"
     return 1
 }
@@ -724,7 +735,9 @@ _mesh_stage_dir() {   # <base>
 #      found by the 2026-10-07 flag reality-check: the artifact would otherwise have carried the whole
 #      result envelope, cost fields included);
 #   2. JSONL (codex exec --json): the text of the LAST `agent_message` item;
-#   3. the raw bytes, so an unexpected shape still reaches the human rather than vanishing.
+#   3. the raw bytes, so an unexpected shape still reaches the human rather than vanishing. Never for the two
+#      KNOWN shapes (Plan 504 R6): a claude result object or a codex event stream with no review text in it is
+#      a failed review, not a review that reads `{"type":"thread.started"...`.
 # Never signs silence: an empty extraction is handed back empty and the caller REFUSES (below).
 _mesh_extract_review_text() {   # <result file>
     local f="$1" t
@@ -733,9 +746,13 @@ _mesh_extract_review_text() {   # <result file>
     if jq -e 'select(type=="object") | .is_error == true' "$f" >/dev/null 2>&1; then return 0; fi
     t=$(jq -r 'select(type=="object") | (.review // .result // empty) | tostring' "$f" 2>/dev/null) || t=""
     if [[ -n "$t" && "$t" != "null" ]]; then printf '%s' "$t"; return 0; fi
-    t=$(jq -rs '[ .[] | select(type=="object" and .type=="item.completed" and (.item|type)=="object"
-                 and .item.type=="agent_message") | .item.text ] | last // empty' "$f" 2>/dev/null) || t=""
+    # Line by line: one line that is not JSON must not hide the review after it, nor make its raw output one.
+    t=$(jq -rRn '[ inputs | fromjson? | select(type=="object")
+                   | if .type=="item.completed" and (.item|type)=="object" and .item.type=="agent_message" then .item.text
+                     elif .type=="result" and .is_error != true then .result else empty end ] | last // empty' "$f" 2>/dev/null) || t=""
     if [[ -n "$t" && "$t" != "null" ]]; then printf '%s' "$t"; return 0; fi
+    jq -e 'select(type=="object") | .type == "result"' "$f" >/dev/null 2>&1 && return 0
+    jq -eRn 'any(inputs | fromjson? | select(type=="object") | .type; . == "thread.started" or . == "result")' "$f" >/dev/null 2>&1 && return 0
     cat "$f" 2>/dev/null
 }
 
@@ -1091,6 +1108,50 @@ mesh_write_review_outbox() {
     ( set -C; : > "$entry/ready" ) 2>/dev/null || { _mesh_err "mesh outbox: could not mark the entry ready"; return 1; }
     printf '%s\n' "$round"
 }
+
+# Was the codex login renewed DURING a judge's call, and was another codex judge running then? (Plan 504, owner
+# decision: codex lets two judges renew one login at the same moment; accepted, documented, and logged here.)
+# codex itself says nothing about a renewal (measured, 0.179.0, trace level), so the sign is ours: the shared
+# login file is another one after the call. "Another judge" is a SHARED flock on the login's folder, held for the
+# length of a call and never waited for: it orders nothing and refuses nothing. The file is never read, only its
+# inode, time and size. A codex session that writes the folder can only change the word in the log.
+# Sets _MESH_LOGIN_NOTE to alone or together; empty means not renewed. The caller logs it and empties it.
+_MESH_LOGIN_NOTE=""; _MLW_FD=""; _MLW_OTHER=0; _MLW_STAMP=""
+_mesh_login_path() {   # -> the login file itself, not the private home's link to it
+    local f="${CODEX_HOME:-$HOME/.codex}/auth.json"
+    [[ ! -L "$f" ]] || f=$(readlink "$f") || return 1
+    printf '%s' "$f"
+}
+_mesh_login_watch() {   # <assistant>   just before the CLI call
+    local f; _MLW_OTHER=0; _MLW_STAMP=""
+    # Always a real descriptor: the caller closes it FOR THE CLI (`{_MLW_FD}<&-` on the command), or a process
+    # the CLI leaves behind would keep the lock and the next judge would be told it is not alone.
+    exec {_MLW_FD}< /dev/null
+    [[ "$1" == codex ]] && f=$(_mesh_login_path) && [[ -f "$f" ]] || return 0
+    _MLW_STAMP=$(stat -Lc '%i %y %s' "$f" 2>/dev/null) || return 0
+    exec {_MLW_FD}<&-
+    { exec {_MLW_FD}< "${f%/*}"; } 2>/dev/null || { exec {_MLW_FD}< /dev/null; return 0; }
+    flock -xn "$_MLW_FD" 2>/dev/null || _MLW_OTHER=1
+    flock -s -w 1 "$_MLW_FD" 2>/dev/null || true
+    return 0
+}
+_mesh_login_watched() {   # just after the CLI call
+    local f now
+    [[ -n "$_MLW_FD" ]] || return 0
+    [[ -z "$_MLW_STAMP" ]] || flock -xn "$_MLW_FD" 2>/dev/null || _MLW_OTHER=1
+    exec {_MLW_FD}<&-; _MLW_FD=""
+    [[ -n "$_MLW_STAMP" ]] || return 0
+    f=$(_mesh_login_path) && now=$(stat -Lc '%i %y %s' "$f" 2>/dev/null) || now="$_MLW_STAMP"
+    if [[ "$now" != "$_MLW_STAMP" ]]; then
+        if (( _MLW_OTHER )); then _MESH_LOGIN_NOTE=together; else _MESH_LOGIN_NOTE="${_MESH_LOGIN_NOTE:-alone}"; fi
+    fi
+    _MLW_STAMP=""; return 0
+}
+# The two texts the callers log, fixed words only (events: mesh.login.renewed*, screen.login.renewed*).
+# shellcheck disable=SC2034  # read by lib/mesh-inbox.sh and docker/shared/mesh-screen-watch.sh
+readonly MESH_LOGIN_ALONE_TEXT="the codex login was renewed during this call"
+# shellcheck disable=SC2034
+readonly MESH_LOGIN_TOGETHER_TEXT="the codex login was renewed while another codex reviewer or screen was running: two renewals at once are possible; if codex asks you to log in again, this is why"
 
 # --- Worker plumbing shared with the loop in lib/mesh-inbox.sh (mesh_inbox_worker_loop) ---
 

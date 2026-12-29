@@ -18,13 +18,13 @@ layer on top. See [How Nyia compares](COMPARISON.md).
 - **Your secrets in the project.** Sensitive files are excluded from the mount and replaced with a
   read-only placeholder ([Mount Exclusions](MOUNT_EXCLUSIONS.md)). The default patterns are a
   **starting point** — review them and add your own private files before your first launch.
-- **Your branches.** Work runs on a work branch; protected branches are guarded
+- **Your branches.** Nyia asks for a work branch when you launch on a protected branch. It checks once, at launch.
   ([Branch Management](BRANCH_MANAGEMENT.md)).
 
 - **Your provider keys, one box at a time.** A Claude box receives Anthropic credentials only, a Vibe box
   Mistral only, a Codex box OpenAI only; OpenCode receives all of them. Other allow-listed `creds/env` names
   reach every box. A session that runs hostile code can take only the keys it was given
-  ([Configuration](CONFIGURATION.md#provider-keys-each-box-gets-its-own-plan-342)).
+  ([Configuration](CONFIGURATION.md#provider-keys-each-box-gets-its-own)).
   - `creds/env` is read without following links. A container that plants `creds/env` (or `private/`) as a link
     to a host file gets a warning at the next launch, not the file's content.
   - The launcher does not export `creds/env` values, so host programs it starts do not inherit them.
@@ -58,7 +58,21 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   project overlay) is used only after you approved it in a terminal; the approval is a record on the
   host, over the file's exact bytes. Otherwise the host value applies, with one notice. Limits: a value
   you approve is then trusted until the file changes; a workspace member's own `nyia.conf` is only
-  checked, never asked about (open the member as a project to approve it).
+  checked, never asked about (open the member as a project to approve it). Your personal overlay
+  (`~/.config/nyiakeeper/<assistant>/overlay/Dockerfile`) has the same approval: every session can write it.
+  A project's own `restrict-local` or `command_mode=safe` that a session deletes is noticed too: the next launch
+  asks, or refuses without a terminal.
+
+- **The chief-of-staff role sees a copy of each read-only member's todo, plans and notes (Plan 496).** In a
+  consolidated workspace every member's `.nyiakeeper` is hidden. For this one role the host also copies a
+  closed set of files of each `ro` member (`todo.md`, `<assistant>/context.md`, the `plan.md` of at most 20 open
+  plans, 256 KiB a file, 1 MiB a member) into a private folder and mounts it read-only at `/nyia/members/<id>/`.
+  The member's `.nyiakeeper`, credentials, exclusion files and assistant folders are never in it; a link, a
+  second hard link or a special file is left out. No guard stops a project's own config from setting the role
+  (it already chooses which members are mounted), and a member's files can never set the root's role. Why:
+  without that reading the role cannot list your open actions. It is a deliberate, small opening for one role;
+  the text it reads is data. It is a snapshot of the launch. Other roles get nothing. A reviewer container
+  attached to such a session gets no copy either.
 
 - **Codex's inner sandbox on restricted hosts (Plan 432).** With `kernel.apparmor_restrict_unprivileged_userns=1`
   Codex's bubblewrap cannot start, so safe-mode Codex runs no command (red lines at start and close). The opt-in
@@ -76,8 +90,9 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   [restrict-local](NETWORK_EGRESS.md) (Linux) when that matters — but note it closes the **LAN/host**
   half only: public web egress stays open, so it does not stop exfiltration.
 - **One assistant config dir is shared by every project.** `~/.config/nyiakeeper/<assistant>/` (or
-  `profiles/<p>/<assistant>/`) is mounted read-write in every session of every project: login data,
-  conversation history and the CLI's own state are shared. Since Plan 389 the files and dirs the CLI
+  `profiles/<p>/<assistant>/`) is mounted read-write in every session of every project: login data and
+  the CLI's own state are shared. Conversation history and memory are per project since Plan 418
+  ([CONFIGURATION.md](CONFIGURATION.md#per-project-history-and-memory)). Since Plan 389 the files and dirs the CLI
   runs or reads as instructions at start (hooks, `settings.json`, `CLAUDE.md`, `AGENTS.md`, skills,
   agents, plugins, MCP-bearing configs: the list is in [CONFIGURATION.md](CONFIGURATION.md#protected-assistant-config))
   are read-only in sessions, at every path the dir is mounted at; you edit them on the host. Limits:
@@ -101,7 +116,14 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   `baseURL` — with your keys, inside the box, and with ordinary egress. Nyia never writes those files,
   refuses to write through a repository-planted link in the project, and runs a best-effort key-name scan
   that warns once (a determined repository can hide a key); the review is yours (see
-  [CONFIGURATION.md](CONFIGURATION.md#opencode-configuration--the-layers)).
+  [CONFIGURATION.md](CONFIGURATION.md#opencode-layers)).
+  - In a workspace, this also applies to each member repository, `ro` ones included, unless the workspace
+    sets `consolidated=true` (the template does). Measured with Vibe 3.0.4: Vibe loads a member's
+    `.vibe/agents/` with no trust question, so a member can turn off Vibe's approval prompts for the
+    session (an agent with `bypass_tool_permissions = true`) and add text to the system prompt. Not
+    measured: a member's `.vibe/hooks.toml`, tools and skills, and the other assistants' member config.
+    It stays inside the box. With `consolidated=true`, Nyia hides each member's assistant config
+    (`.vibe`, `.claude`, `.codex`, `.opencode`, `.mcp.json`): see [WORKSPACE.md](WORKSPACE.md#consolidated-mode).
 - **A remote MCP server you authenticate is a third party in the session.** `--mcp-auth`
   (see "OAuth MCP servers" in [CLI_REFERENCE.md](CLI_REFERENCE.md)) stores an OAuth
   grant, and the assistant then calls that server's tools; each call carries whatever the model puts in
@@ -109,6 +131,11 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   in that path and cannot scope it, and the grant stands until you revoke it **at the server**. That is
   a trust decision about the operator — distinct from the planted-config bullet above, which is about a
   *repository* adding a server you did not choose.
+- **Nyia's own scripts come from its installation.** The launcher never sources a script, or takes its firewall
+  layer, from the folder you typed the command in. Releases up to beta.27 did: a project holding
+  `docker/<assistant>/<assistant>-hooks.sh` ran that file on the host at launch, as you. A project overlay
+  Dockerfile is still built, after you approve it. The Python it starts on the host ignores the current
+  folder too (up to beta.27, `nyia mesh verify` ran a `hmac.py` of the project).
 - **Your own git on the host.** Nyia's own host git calls ignore what the repository sets. Your git, your
   editor and your prompt do not, so the box must not be able to change what they run:
   - `.git/config`, `.git/hooks` and `.git/commondir` are read-only in the container, and `.git` cannot be
@@ -131,11 +158,19 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   - Launched directly in a host worktree or a submodule, git in the container fails with rc=128. Example: after
     `git worktree add ../wt` on the host, `cd ../wt && nyia-claude`, then `git status` in the box gives rc=128.
     A worktree does the same on beta.16.
+  - What Nyia's own git calls switch off, whatever the repository says: hooks in `.git/hooks`, hooks set in the
+    config (`hook.<name>.command`, git 2.54 and later), `core.fsmonitor`, pagers, editors, external diff and
+    text conversion programs, filter programs, and entering a nested repository in `status`, `diff` and
+    `checkout`, also when `.gitmodules` says `ignore = none`.
+    - **Known limit:** filter programs are switched off by the names Nyia reads just before git runs; git has no
+      switch for all of them. A second session running on the same project could add a name in that moment.
+    - A hook event that a later git adds stays on in Nyia's calls until Nyia's list has it. The launch report
+      still shows the setting.
   - A launch refuses `include.path` and `includeIf` in a repository config, `extensions.worktreeConfig`, and
     `remote.<n>.uploadpack` beside a promisor remote. Example: `Nyia refuses to start: /path/repo/.git/config
     sets include.path.` Move it to `~/.gitconfig`.
   - At launch, Nyia shows what your git can run in this repository, and asks once per change (no terminal:
-    it refuses). Example: an executable `.git/hooks/post-merge`. It checks again at session end and warns
+    it refuses). Example: an executable `.git/hooks/post-merge`, or `hook.lint.command` in the config. It checks again at session end and warns
     before the prompt returns. **If you approve a setting that was already planted, it can still run.**
   - Git aliases in a repository config are shown in one line at launch, and never stop it. Git runs one only
     when you type that name. A repository alias overrides yours of the same name. Example: `alias.st` in
@@ -245,8 +280,7 @@ dir, which already implies local code execution.)*
   history cutoff can't be prepared — the launch is **refused**, not silently downgraded.
 - **Safe-parsed config.** Team and project config is read as plain `key=value` — no shell expansion,
   no command execution.
-- **Per-assistant branch isolation** and an **object-isolated shallow `.git`** for history cutoff, so
-  one assistant's work and old commits stay contained.
+- An **object-isolated shallow `.git`** for history cutoff, so old commits stay contained.
 
 ## Verify it yourself
 
@@ -258,5 +292,6 @@ nyia exclusions test            # the Docker mounts a launch would use
 ```
 
 After launch, excluded files show a `FILE EXCLUDED FOR SECURITY` placeholder inside the container,
-while normal files stay readable. Every release is also gated by an automated end-to-end suite
-(secret-exclusion + MCP-handshake smokes) before images publish.
+while normal files stay readable. An end-to-end suite on real Docker exists (secret-exclusion and
+MCP-handshake smokes, [TESTING_E2E.md](TESTING_E2E.md)); it is run by hand. No release workflow runs it
+yet, so a release is not gated by it.

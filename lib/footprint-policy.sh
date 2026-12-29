@@ -156,10 +156,18 @@ _fp_exclude_markers() {
 # top, with no redirection, and git must agree. A linked worktree or a submodule (a gitfile) is
 # indistinguishable from a planted one and is skipped (Plan 375 OWNER-3 default; dev skipped it too).
 _fp_exclude_target() {
-    local proj top d common ex
+    local proj top d common ex out
+    local -a ans
     proj="$(nyia_physical_path "$1")" || return 1
-    top="$(nyia_host_git "$proj" rev-parse --show-toplevel 2>/dev/null)" || return 1
-    top="$(nyia_physical_path "$top")" || return 1
+    # Plan 516: the four questions in ONE git call, because each call re-checks the repo's config first.
+    # Git's status is tested before the split, and a path with a line break gives more than four lines: refused.
+    # --git-path canonicalizes THROUGH a planted .git/info link; --git-common-dir does not (compared below).
+    out="$(nyia_host_git "$proj" rev-parse --is-inside-work-tree --show-toplevel \
+        --path-format=absolute --git-common-dir --git-path info/exclude 2>/dev/null)" || return 1
+    mapfile -t ans <<< "$out"
+    [[ "${#ans[@]}" -eq 4 && "${ans[0]}" == true ]] || return 1
+    common="${ans[2]}"; ex="${ans[3]}"
+    top="$(nyia_physical_path "${ans[1]}")" || return 1
     [[ "$proj" == "$top" || "$proj" == "$top"/* ]] || return 1
     d="$proj"
     while [[ "$d" != "$top" && ! -e "$d/.git" && ! -L "$d/.git" ]]; do d="${d%/*}"; done
@@ -168,10 +176,7 @@ _fp_exclude_target() {
     # Plan 425: the launch leaves the placeholder in every repo it binds; anything else redirects.
     [[ ! -e "$top/.git/commondir" && ! -L "$top/.git/commondir" ]] \
         || _nyia_hg_is_placeholder "$(_nyia_hg_read_value "$top/.git" commondir 2>/dev/null)" || return 1
-    common="$(nyia_host_git "$proj" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
     [[ "$(nyia_physical_path "$common")" == "$top/.git" ]] || return 1
-    # --git-path canonicalizes THROUGH a planted .git/info link; --git-common-dir does not.
-    ex="$(nyia_resolve_exclude_file "$proj")" || return 1
     [[ "$ex" == "$common/info/exclude" ]] || return 1
     _FP_XROOT="$top"; _FP_XREL=".git/info/exclude"
 }
@@ -439,6 +444,29 @@ nyia_apply_gitignore_policy() {
     fi
     nyia_remove_gitignore_footprint "$project" || true
     nyia_footprint_report "$project" "$([[ "${VERBOSE:-false}" == true ]] && echo full)"
+    return 0
+}
+
+# _fp_unignored <project> <rel>... — print each project-relative path git does not ignore, one per line.
+# A git error (anything but "ignored") counts as not ignored: the warning is the safe side.
+_fp_unignored() {
+    local project="$1" f; shift
+    for f in "$@"; do
+        nyia_host_git "$project" check-ignore -q -- "$f" >/dev/null 2>&1 || printf '%s\n' "$f"
+    done
+}
+
+# nyia_ensure_ignore_rules <project> <rel-file>... — Plan 357: a `nyia` subcommand is about to write
+# private files (todo.md, the exclusions cache, the migration backup). Put Nyia's rules in force first (the
+# launch writer, report and diagnostics silenced), then check each file with git. Files still not ignored
+# are named on ONE stderr line. Always returns 0: warn and write, never refuse (D-20261218-224600-d357).
+# Outside a git work tree it does nothing: .gitignore has no meaning there.
+nyia_ensure_ignore_rules() {
+    local project="$1" bad; shift
+    _fp_in_worktree "$project" || return 0
+    nyia_apply_gitignore_policy "$project" >/dev/null 2>&1 || true
+    bad="$(_fp_unignored "$project" "$@" | paste -sd' ' -)"
+    [[ -z "$bad" ]] || printf 'Nyia Keeper: not ignored by git (add them to .gitignore): %s\n' "$bad" >&2
     return 0
 }
 

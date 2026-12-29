@@ -10,38 +10,45 @@ User settings are **registered keys** managed by `nyia config`:
 
 ```
 nyia config view [assistant]            # effective values + their source
-nyia config get <key>
+nyia config get <key> [--assistant <name>] [--show-origin]   # the effective value of one setting
 nyia config project [assistant] key=value   # write project scope
 nyia config global  [assistant] key=value   # write global scope
 ```
 
-### Registered keys (as of this audit)
-| Short name | Internal name | Validation | Notes |
-|---|---|---|---|
-| `command_mode` | `NYIA_COMMAND_MODE` | `safe`\|`full` | dangerous-value confirm gate for `full` global |
-| `rag_model` | `NYIA_RAG_MODEL` | model string | also settable in `<assistant>.conf` (see "already-both") |
-| `team_dir` | `NYIA_TEAM_DIR` | path | local folder of shared skills/personas/prompts (you sync it) |
-| `workspace_sync` | `NYIA_WORKSPACE_SYNC` | bool | also a `workspace.conf` directive (`sync_branches`, higher precedence) |
-| `whatsup_enabled` | `NYIA_WHATSUP_ENABLED` | bool | |
-| `whatsup_auto_read` | `NYIA_WHATSUP_AUTO_READ` | `kickoff` \| `never` | |
-| `auto_branch` | `NYIA_AUTO_BRANCH` | bool | auto-create a timestamped work branch |
-| `hide_footprint` | `NYIA_HIDE_FOOTPRINT` | `off` \| `local` \| `global` | where Nyia's ignore rules live (per project only: a global value is ignored); `--hide` sets `local` for one launch — see [Hiding Nyia's footprint](#hiding-nyias-footprint-hide_footprint) |
-| `output_emoji` | `NYIA_OUTPUT_EMOJI` | `off` \| `on` | Unicode emojis in chat replies, default `off`; an invalid value gives a warning and `off`. ASCII emoticons such as `;)` are always allowed. See [Output style](OUTPUT_STYLE.md) |
-| `log_level` | `NYIA_LOG_LEVEL` | `critical` \| `warning` \| `debug` | how much the host launcher prints, default `critical`; each level includes the ones before it. Reads env > project private > project global > global (never project shared); `-v` and `NYIA_DEBUG=true` mean `debug`. An invalid value gives one fixed warning and `critical`. See "Log level" below |
-| `language` | `NYIA_LANGUAGE` | language code from a closed table (`nyia config --help` lists it) | chat reply language, default `en`. The user's own message wins for one reply. Case is folded on write (`FR` → `fr`, `pt-br` → `pt-BR`); an invalid value gives a warning and English. Also read from the project-shared tier — see "Language keys" below and [Output style](OUTPUT_STYLE.md#language) |
-| `docs_language` | `NYIA_DOCS_LANGUAGE` | same table | language of Nyia project files (plans, `decisions.md`, `context.md`, checkpoint notes); unset = follows `language`. Code, comments, commit messages, field names, `Status:` values and headings always stay English |
-| `autoreview_max_rounds` | `NYIA_AUTOREVIEW_MAX_ROUNDS` | `2` to `8` | review rounds a plan gets from `/nyia-plan-autoreview` IN TOTAL, across runs (counted from its round files), default `3`; the owner grants more with a `decided-by: user` entry `Topic: autoreview budget` (`Decision: grant <n> rounds`). There is no extra round (Plan 446). A project value can only lower it; reads project global > global > default |
-| `autoreview_second_opinion_after` | `NYIA_AUTOREVIEW_SECOND_OPINION_AFTER` | `0` or `2` to `8` | the round after which autoreview asks a second opinion (a subagent on another model); default: the last round. `0` = off, **global only** (a project `0` is refused by `nyia config project` and ignored at launch). A project value can only ask earlier |
-| `codex_sandbox` | `NYIA_CODEX_SANDBOX` | `auto` \| `bwrap` \| `apparmor` | **global scope only**: Codex's own sandbox in safe mode — see [Codex on hosts that restrict user namespaces](#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox). Also `--codex-sandbox` for one launch |
-| `role` | `NYIA_ROLE` | role name: lower-case letters, digits and `-`, a letter first, 32 characters at most | the role of the sessions: `dev` (default), `devops`, `sysadmin`, `dba`, `general`, `chief-of-staff` or your own role file. Reads project global > project shared > global > `dev` (the table in "Launch defaults" below); `--role <name>` wins for one launch; an empty value removes the choice. The value only names a file: a project role file needs your approval on each host. A name with no usable file gives one warning and `dev`. See [Roles](ROLES.md) |
-| `flavor` | `NYIA_FLAVOR` | a flavor of `--list-flavors` (python, php, node, ...), `custom`, or `<flavor>-custom`; empty removes it | the image flavor of the sessions, so `nyia-claude` alone does what `nyia-claude --flavor python` does. Reads the same tiers as `role` ("Launch defaults" below); `--flavor <name>` wins for one launch. `nyia config project\|global flavor=<name>`; per-assistant files are not read. A value in a file that is not a flavor name gives one warning and no flavor (the next file is not tried). A launch that takes its flavor from a file prints `Flavor: python (project config)`. `custom` and `<flavor>-custom` select a local image you built; it is never pulled — see "Launch defaults" |
-| `screen_model` | `NYIA_SCREEN_MODEL` | a model id or alias (letters, digits, `.` `_` `:` `-`, 64 characters at most), `default`, or empty | **global scope only, per assistant** (`nyia config global claude screen_model=<id>`, `nyia config global codex screen_model=<id>`): the model of the first call of every mesh screen made with that supplier. Empty = the built-in small model (claude `haiku`, codex `gpt-6-luna`); `default` = the account's default model. A project file that names it is ignored with one notice at launch. A value of another shape stops a `--reviewer` launch. A model outside the measured lists is used, and its verdicts are marked `calibrated=0` in `nyia mesh why` |
-| `network_egress_policy` | `NYIA_NETWORK_EGRESS_POLICY` | `off` \| `restrict-local` | LAN egress restriction of the container, Linux only; default `off`. A project value that lowers your global `restrict-local` needs your approval (see "Project values that weaken a session") |
-| `git_history_cutoff` | `NYIA_GIT_HISTORY_CUTOFF` | a date `YYYY-MM-DD` or a tag (never a commit SHA) | limits the git history the assistant sees; unset = full history. Reviewed with `nyia git-history` |
-| `addons_enabled` | `NYIA_ADDONS_ENABLED` | `true` \| `false` | host add-ons usable, default `false`; a project value needs your approval |
-| `auth_profile` | `NYIA_AUTH_PROFILE` | profile-name slug | **global scope only**; selects the active profile — a separate account; content is inherited from your default unless the profile is a persona — see [Profiles](PROFILES.md). Also settable per-command with `--profile <name>` |
+### Registered keys
+| Short name | Internal name | Default | Scope | Validation | Notes |
+|---|---|---|---|---|---|
+| `command_mode` | `NYIA_COMMAND_MODE` | `safe` | any; a project `full` needs approval | `safe`\|`full` | dangerous-value confirm gate for `full` global |
+| `rag_model` | `NYIA_RAG_MODEL` | `nomic-embed-text` | any; also per assistant | model string | also settable in `<assistant>.conf` (see "already-both") |
+| `team_dir` | `NYIA_TEAM_DIR` | none | global only | absolute path | local folder of shared skills/personas/prompts (you sync it) |
+| `workspace_sync` | `NYIA_WORKSPACE_SYNC` | `false` | global only (in a project: `workspace.conf`) | bool | also a `workspace.conf` directive (`sync_branches`, higher precedence) |
+| `whatsup_enabled` | `NYIA_WHATSUP_ENABLED` | `false` | any | bool | |
+| `whatsup_auto_read` | `NYIA_WHATSUP_AUTO_READ` | `never` | any | `kickoff` \| `never` | |
+| `auto_branch` | `NYIA_AUTO_BRANCH` | `false` | any | bool | auto-create a timestamped work branch at launch; the project value wins over the global one. A reviewer or screen container never creates a branch |
+| `hide_footprint` | `NYIA_HIDE_FOOTPRINT` | `off` | project only (a global value is ignored) | `off` \| `local` | where Nyia's ignore rules live (per project only: a global value is ignored); `--hide` sets `local` for one launch — see [Hiding Nyia's footprint](#hiding-nyias-footprint-hide_footprint) |
+| `output_emoji` | `NYIA_OUTPUT_EMOJI` | `off` | any | `off` \| `on` | Unicode emojis in chat replies, default `off`; an invalid value gives a warning and `off`. ASCII emoticons such as `;)` are always allowed. See [Output style](OUTPUT_STYLE.md) |
+| `log_level` | `NYIA_LOG_LEVEL` | `critical` | any, not project shared | `critical` \| `warning` \| `debug` | how much the host launcher prints, default `critical`; each level includes the ones before it. Reads env > project private > project global > global (never project shared); `-v` and `NYIA_DEBUG=true` mean `debug`. An invalid value gives one fixed warning and `critical`. See "Log level" below |
+| `language` | `NYIA_LANGUAGE` | `en` | any | language code from a closed table (`nyia config --help` lists it) | chat reply language, default `en`. The user's own message wins for one reply. Case is folded on write (`FR` → `fr`, `pt-br` → `pt-BR`); an invalid value gives a warning and English. Also read from the project-shared tier — see "Language keys" below and [Output style](OUTPUT_STYLE.md#language) |
+| `docs_language` | `NYIA_DOCS_LANGUAGE` | follows `language` | any | same table | language of Nyia project files (plans, `decisions.md`, `context.md`, checkpoint notes); unset = follows `language`. Code, comments, commit messages, field names, `Status:` values and headings always stay English |
+| `autoreview_max_rounds` | `NYIA_AUTOREVIEW_MAX_ROUNDS` | `3` | any; a project can only lower it | `2` to `8` | review rounds a plan gets from `/nyia-plan-autoreview` IN TOTAL, across runs (counted from its round files), default `3`; the owner grants more with a `decided-by: user` entry `Topic: autoreview budget` (`Decision: grant <n> rounds`). There is no extra round. A project value can only lower it; reads project global > global > default |
+| `autoreview_second_opinion_after` | `NYIA_AUTOREVIEW_SECOND_OPINION_AFTER` | the last round | global for `0`; a project can only ask earlier | `0` or `2` to `8` | the round after which autoreview asks a second opinion (a subagent on another model); default: the last round. `0` = off, **global only** (a project `0` is refused by `nyia config project` and ignored at launch). A project value can only ask earlier |
+| `codex_sandbox` | `NYIA_CODEX_SANDBOX` | `auto` | global only | `auto` \| `bwrap` \| `apparmor` | **global scope only**: Codex's own sandbox in safe mode — see [Codex on hosts that restrict user namespaces](#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox). Also `--codex-sandbox` for one launch |
+| `role` | `NYIA_ROLE` | `dev` | project, project shared, global | role name: lower-case letters, digits and `-`, a letter first, 32 characters at most | the role of the sessions: `dev` (default), `devops`, `sysadmin`, `dba`, `general`, `chief-of-staff` or your own role file. Reads project global > project shared > global > `dev` (the table in "Launch defaults" below); `--role <name>` wins for one launch; an empty value removes the choice. The value only names a file: a project role file needs your approval on each host. A name with no usable file gives one warning and `dev`. See [Roles](ROLES.md) |
+| `flavor` | `NYIA_FLAVOR` | none | project, project shared, global | a flavor of `--list-flavors` (python, php, node, ...), `custom`, or `<flavor>-custom`; empty removes it | the image flavor of the sessions, so `nyia-claude` alone does what `nyia-claude --flavor python` does. Reads the same tiers as `role` ("Launch defaults" below); `--flavor <name>` wins for one launch. `nyia config project\|global flavor=<name>`; per-assistant files are not read. A value in a file that is not a flavor name gives one warning and no flavor (the next file is not tried). A launch that takes its flavor from a file prints `Flavor: python (project config)`. `custom` and `<flavor>-custom` select a local image you built; it is never pulled — see "Launch defaults" |
+| `screen_model` | `NYIA_SCREEN_MODEL` | the built-in small model | global only, per assistant | a model id or alias (letters, digits, `.` `_` `:` `-`, 64 characters at most), `default`, or empty | **global scope only, per assistant** (`nyia config global claude screen_model=<id>`, `nyia config global codex screen_model=<id>`): the model of the first call of every mesh screen made with that supplier. Empty = the built-in small model (claude `haiku`, codex `gpt-6-luna`); `default` = the account's default model. A project file that names it is ignored with one notice at launch. A value of another shape stops a `--reviewer` launch. A model outside the measured lists is used, and its verdicts are marked `calibrated=0` in `nyia mesh why` |
+| `network_egress_policy` | `NYIA_NETWORK_EGRESS_POLICY` | `off` | any; a project value that lowers `restrict-local` needs approval | `off` \| `restrict-local` | LAN egress restriction of the container, Linux only; default `off`. Any other value in the project or global `nyia.conf` stops the launch. A project value that lowers your global `restrict-local` needs your approval (see "Project values that weaken a session") |
+| `git_history_cutoff` | `NYIA_GIT_HISTORY_CUTOFF` | none (full history) | any; a project value that widens needs approval | a date `YYYY-MM-DD` or a tag (never a commit SHA) | limits the git history the assistant sees; unset = full history. Reviewed with `nyia git-history` |
+| `addons_enabled` | `NYIA_ADDONS_ENABLED` | `false` | any; a project `true` needs approval | `true` \| `false` | host add-ons usable, default `false`; a project value needs your approval |
+| `audit_log` | `NYIA_AUDIT_LOG` | `on` | global only | `on` \| `off` | record host events in the sealed audit log, default `on`; **global scope only**, a project file cannot switch it off — see [Audit log](AUDIT_LOG.md). `--require-audit` refuses a launch when the audit is not ready |
+| `opencode_default_models` | `NYIA_OPENCODE_DEFAULT_MODELS` | `false` | any; a project can set it, like any project setting | `true` \| `false` | `nyia-opencodev2` keeps OpenCode's own hosted free models (prompts may go to opencode.ai), default `false`; see [Which models a session gets](#which-models-a-session-gets) |
+| `auth_profile` | `NYIA_AUTH_PROFILE` | `default` | global only | profile-name slug | **global scope only**; selects the active profile — a separate account; content is inherited from your default unless the profile is a persona — see [Profiles](PROFILES.md). Also settable per-command with `--profile <name>` |
 
 **Host-only, hand-edited:** `NYIA_EXCLUSIONS_DEEP_SCAN=true` in the global `~/.config/nyiakeeper/config/nyia.conf` makes every launch also search inside dependency directories for exclusions (see [Mount Exclusions](MOUNT_EXCLUSIONS.md), "Deep scan"). It is not a `nyia config` key and no project tier is read for it: a session can write the project files.
+
+An assistant name is accepted only for `command_mode`, `rag_model`, `screen_model` and `codex_sandbox`
+(`codex`): no launch reads another key from an assistant file, so the write is refused. One `key=value` per
+command. `nyia --path <dir> config project|view|get` works on that project. The assistant files Nyia ships
+leave `rag_model` unset; if an older one of yours sets it, `nyia config global rag_model=...` names that file.
 
 ### Scope precedence (highest → lowest)
 1. CLI flag / env
@@ -51,22 +58,22 @@ nyia config global  [assistant] key=value   # write global scope
 5. Global + assistant — `~/.config/nyiakeeper/config/<assistant>.conf`
 6. Global — `~/.config/nyiakeeper/config/nyia.conf` *(written by `nyia config global`)*
 
-Each key reads only the tiers it supports. `command_mode` and `rag_model` read all of them. `role` and `flavor` read project global > project shared > global ("Launch defaults" below). Most other scoped
+Each key reads only the tiers it supports. `network_egress_policy` reads only the project global and global files; a `restrict-local` in another file stops the launch and says where to put it. `command_mode` and `rag_model` read all of them. `role` and `flavor` read project global > project shared > global ("Launch defaults" below). Most other scoped
 keys (`output_emoji`, `auto_branch`, `whatsup_*`, ...) read project global > global > default.
 `log_level` reads env > project private > project global > global > default (never project shared).
 
-**Language keys** (`language`, `docs_language`, Plan 406): project private > project global > project shared >
+**Language keys** (`language`, `docs_language`): project private > project global > project shared >
 global > default `en`. The project shared file is the team's committed setting, for example
 `NYIA_DOCS_LANGUAGE="en"` so shared plans stay in one language while each member chats in theirs. The three
 project files are untrusted: the value only selects a row of the table, and the prompt gets the table's fixed
 English name, never the value itself.
 
-(The former team tier — `$NYIA_TEAM_DIR/config/` — was removed in Plan 328a: a team directory carries skills,
+(The former team tier — `$NYIA_TEAM_DIR/config/` — was removed: a team directory carries skills,
 personas and prompt overlays, never config values.)
 
 ### Launch defaults (`flavor`, `role`)
 
-Plan 437. A project carries its usual launch choices, so a short command does what a long one did. Two keys
+A project carries its usual launch choices, so a short command does what a long one did. Two keys
 work this way today. Each reads three `nyia.conf` files, and a flag typed on the command line always wins:
 
 | Order | Where | `role` | `flavor` |
@@ -109,8 +116,8 @@ check that the image exists, same errors and hints). Official flavors are pulled
 
 ### Log level (`log_level`)
 
-Plan 453. How much the **host launcher** prints. It does not change what the launcher decides, only what it
-shows. Since Plan 460 the host forwards the effective level to the container as `NYIA_LOG_LEVEL`, and the
+How much the **host launcher** prints. It does not change what the launcher decides, only what it
+shows. The host forwards the effective level to the container as `NYIA_LOG_LEVEL`, and the
 container's start-up lines follow it: the Git Status block (printed once), the work-branch lines and the
 `[SKILLS]`/`[AGENTS]` notices appear at `debug` only. Errors and warnings in the container are unchanged.
 Hooks and MCP servers are not covered yet.
@@ -139,14 +146,14 @@ refused.
 directory missing, creating: ..." appears at `warning` and `debug`; the image-selection line "Image selection:
 Using ..." and the auto-initialized-exclusions line appear at `debug` only, and only when debug comes from
 `-v`, `NYIA_DEBUG=true` or `NYIA_LOG_LEVEL=debug`: they print before the config files are read, so
-`log_level=debug` in a file does not show them. Plan 460 moved the launch progress lines (image found,
+`log_level=debug` in a file does not show them. The launch progress lines (image found,
 project, branch, image, project hash, config dir, user, "Starting interactive session", the launch id and
 audit path, the reviewer and screen progress, the `Codex sandbox:` line unless auto chose `apparmor`) to
 `debug`. Every other (legacy) message still prints at every level until it is moved. `nyia config list` shows the effective level and its source.
 
 ### Codex on hosts that restrict user namespaces (`codex_sandbox`)
 
-Plan 432. Recent Ubuntu (24.04 and later) sets `kernel.apparmor_restrict_unprivileged_userns=1`. Codex's own
+Recent Ubuntu (24.04 and later) sets `kernel.apparmor_restrict_unprivileged_userns=1`. Codex's own
 sandbox (bubblewrap) then cannot start inside Docker, so in **safe mode Codex runs no command at all**. Nyia
 says so with a red line when the session starts and again when it ends, each with the two fixes.
 
@@ -177,12 +184,12 @@ Tiers: `--codex-sandbox` > `NYIA_CODEX_SANDBOX` in the launch environment > glob
 repository must not loosen Codex's inner layer. Full mode (`command_mode=full`, `--yolo`) is not affected:
 the key does nothing there.
 
-**One setting for every codex container of a launch** (Plan 442). The session, a codex `--reviewer` and the
+**One setting for every codex container of a launch**. The session, a codex `--reviewer` and the
 codex screens (the locked containers that judge a plan or a review, see [AUTOREVIEW.md](AUTOREVIEW.md)) all resolve the
 strategy from the same inputs, in the order above. `--codex-sandbox` is passed on to each of them, also when the
 main assistant is Claude and codex is only a reviewer.
 
-**The requirements check knows this** (Plan 442). Before anything touches Docker, the launch checks whether codex
+**The requirements check knows this**. Before anything touches Docker, the launch checks whether codex
 will be able to use its sandbox, and `--check-requirements` shows the result. The check runs only when codex is
 in the launch (the main assistant, or a `--reviewer`), and only when codex needs its sandbox:
 
@@ -223,10 +230,10 @@ AppArmor is the Linux security module that Ubuntu uses to confine programs. Load
 - **What it allows, second: the mount rule.** Docker's default profile denies every mount (`deny mount`). Nyia's
   profile allows `mount` and `pivot_root`. What still applies: a mount needs the capability CAP_SYS_ADMIN (a
   capability is one piece of root's power), and Docker does not give it to the container. So a process in the
-  container's own user namespace still cannot mount anything, also as user 0 (measured in Plan 432:
+  container's own user namespace still cannot mount anything, also as user 0 (measured:
   `mount: /mnt: permission denied`). Any process of the container can create a NEW user namespace, and inside
   it that process holds the capability: that is what codex's sandbox does.
-- **What such a new namespace can mount: measured** (Plan 442, on the test VM: Ubuntu 26.04, kernel 7.0,
+- **What such a new namespace can mount: measured** (on the test VM: Ubuntu 26.04, kernel 7.0,
   Docker 29.1.3, the profile loaded). Measured in two codex containers that Nyia started under
   `restrict-local`: a codex plan screen (all capabilities dropped, read-only root, `no-new-privileges`) and a
   codex reviewer (Docker's default capabilities, writable root). Both run without the seccomp filter and with
@@ -252,12 +259,12 @@ AppArmor is the Linux security module that Ubuntu uses to confine programs. Load
 - **Seccomp.** Codex containers that use codex's sandbox (a session not in `full` mode, a codex reviewer, the codex
   screens) run without Docker's default seccomp filter (the list of system calls a container may use), with or
   without the profile; so does a codex debug shell (`--shell`), in every mode. A codex session in `full` mode keeps
-  Docker's filter. This is true since Plan 432: codex's sandbox needs those calls.
+  Docker's filter. This is true: codex's sandbox needs those calls.
 - **How long it lasts.** A profile loaded with `apparmor_parser -r` from another path stays until the next reboot;
   the two lines above copy it to `/etc/apparmor.d/` first, so it is loaded at every boot. To remove it now: `sudo apparmor_parser -R <the same file>`; and delete the
   copy in `/etc/apparmor.d/` if you made one.
 
-### Project values that weaken a session need your approval (Plan 388)
+### Project values that weaken a session need your approval
 
 A session can write every file of its project. So a project value that gives the NEXT session more is
 used only when you approved it on this host. These values are "widening":
@@ -267,6 +274,7 @@ used only when you approved it on this host. These values are "widening":
 | `command_mode` | `full` when your host value (CLI flag, then global) is `safe` |
 | `network_egress_policy` | `off` (or an invalid value) when your global value is `restrict-local` |
 | `git_history_cutoff` | an older date than your global one; a tag when your global value is set |
+| `addons_enabled` | `true` when your host value is not `true` |
 | `network-allow.conf` (project, private) | every entry your global list does not have |
 
 At launch, in a terminal, Nyia lists every widening value of the file and asks once. "y" records the
@@ -274,7 +282,7 @@ approval (a trust record over the file's bytes, outside the project). "n", or no
 value applies, with one notice line. A narrowing or neutral value (for example a project `safe`, or
 `rag_model`) is used as before, with no question.
 
-**Narrow-only keys** (Plan 398): `autoreview_max_rounds` and `autoreview_second_opinion_after`. A project
+**Narrow-only keys**: `autoreview_max_rounds` and `autoreview_second_opinion_after`. A project
 value is used only when it is lower than your global one (fewer rounds, an earlier second opinion); a higher
 value, a project `after=0`, or an invalid value is ignored with a warning. They never widen, so they never
 ask. Launch never fails on them. The session gets the resolved values as environment variables and never
@@ -286,11 +294,16 @@ reads a config file for them.
 - A change of the file asks again. So does a host change that makes a value newly widening.
 - `nyia config project ...` records your own change, but only when the file was approved (or had nothing
   widening) before the write. A value planted by a session stays unapproved.
+- **A protection that disappears asks too.** When the project itself sets `network_egress_policy=restrict-local`
+  or `command_mode=safe`, the host remembers it at launch. If that line is later gone or changed, and your global
+  value is weaker, the next launch asks. "n", or no terminal: no launch. A change you make with
+  `nyia config project ...` never asks; one you make in an editor asks once. A project that was never launched
+  with the line has nothing to compare with.
 - With `--reviewer`, every question is asked in your terminal before any reviewer starts.
 - A git cutoff tag is checked at the commit it names when you approve it. If the tag moves, Nyia asks
   again; if it moves during a launch, the launch stops.
 
-## Model and effort per assistant (Plan 454)
+## Model and effort per assistant
 
 Nyia sets no main model or effort for any assistant, and builds no option for it. The knob is the CLI's own.
 "seen" means the name is a string in the installed binary, not that its effect was run.
@@ -298,9 +311,9 @@ Nyia sets no main model or effort for any assistant, and builds no option for it
 | Assistant | Main model | Effort | Subagent model | State |
 |---|---|---|---|---|
 | Claude | `--model` | `--effort low\|medium\|high\|xhigh\|max`, `effortLevel`, `CLAUDE_CODE_EFFORT_LEVEL` | `model` per Agent call; `CLAUDE_CODE_SUBAGENT_MODEL` (leave unset: may override a floor) | seen in claude 2.1.332; effect not run |
-| Codex | `-m, --model` (seen in codex 0.171.0 `--help`) | `model_reasoning_effort` in `config.toml` | `spawn_agent` `model` | flag verified; effort key and `spawn_agent` UNVERIFIED |
+| Codex | `-m, --model` (seen in codex 0.171.0 `--help`) | `model_reasoning_effort` in `config.toml` | `spawn_agent` `model` | flag verified; `spawn_agent` measured on 0.179.0; effort key UNVERIFIED |
 | OpenCode | `-m provider/model` on `run` (opencode 1.19.6 `--help`); `model` in `opencode.json` (Nyia writes one) | none known | none in `task`; agent file `model: provider/model` (parse verified, 1.19.6) | flag and field verified; effect not run |
-| Vibe | model in `config.toml` | none known | no subagent tool | UNVERIFIED |
+| Vibe | `active_model` in `config.toml`, `--model <alias>` | none known | `active_model` in an agent file, none per call | measured on 3.2.7 |
 
 The shipped personas and their model lines are in [assistant-agents-matrix.md](assistant-agents-matrix.md).
 The mesh reviewer runs at its CLI's default: see [AUTOREVIEW.md](AUTOREVIEW.md).
@@ -313,7 +326,8 @@ Nyia keeps its files out of git with ignore rules. `hide_footprint` decides **wh
 |---|---|
 | `off` (default) | one marked block in the project's **tracked** `.gitignore` |
 | `local` | `.git/info/exclude` (this clone only); Nyia's rules are removed from `.gitignore` |
-| `global` | not implemented yet: behaves as `local` and says so at each launch |
+
+`global` is refused when written. A `global` already in a project file still behaves as `local`.
 
 Nyia no longer puts a prompt file (`CLAUDE.md`, `AGENTS.md`, ...) at the project root, so there is no
 prompt rule any more (see [How each CLI gets the Nyia prompt](#how-each-cli-gets-the-nyia-prompt)).
@@ -379,18 +393,32 @@ reports problems (add `--verbose` for the full picture).
 NYIA_COMMAND_MODE="full"
 ```
 
-> Both the dev (`bin/nyia`) and runtime (`dist/runtime/bin/nyia`) editions share one
-> implementation of these config commands (`lib/config-commands.sh`, Plan 282), so
-> `view` / `project` / `global` behave identically in both. `nyia config get` returns only
-> infrastructure paths (`home`, `config`, `data`) — use `nyia config view` for key values.
+> `nyia config get <key>` prints the effective value of one setting: one line, the value only (add
+> `--show-origin` for `<value><TAB><level><TAB><file>`; a default shows `default` and `-`). Without
+> `--assistant <name>` no assistant level applies. `nyia config get home|config|data` print the three
+> paths. `nyia config view` shows every key, the file that won, and why a project value was not used.
 
 These files are fully hand-editable and honored on read. **Caveats:**
 - **Use the internal `NYIA_*` name**, not the short name. A line like `command_mode=full` is **silently
   ignored** (the safe parser only accepts allow-listed `NYIA_*` keys).
 - The CLI writes only **project** and **global** scopes. **private / shared / team are hand-edit-only.**
-- **Hand-edits skip validation.** `nyia config set` validates; editing the file by hand does not — an
+- **Hand-edits skip validation.** `nyia config project|global` validates; editing the file by hand does not — an
   invalid value may be silently corrected (e.g. `command_mode` falls back to `safe`) or, for keys without
   resolver-side validation, used as-is. You own value-correctness when hand-editing.
+
+## Files you edit by hand
+
+Not everything is a `nyia config` key. These files are plain text; you create and edit them yourself.
+`~` is your home directory; `.nyiakeeper/` is in the project root.
+
+| What it controls | File | Described in |
+|------------------|------|--------------|
+| Files hidden from the assistants | `.nyiakeeper/exclusions.conf` | [Mount exclusions](MOUNT_EXCLUSIONS.md) |
+| The repositories of a workspace | `.nyiakeeper/workspace.conf` (`nyia workspace init` writes a template) | [Workspace](WORKSPACE.md) |
+| Network addresses a restricted container may reach | `~/.config/nyiakeeper/config/network-allow.conf`, `.nyiakeeper/network-allow.conf`, `.nyiakeeper/private/network-allow.conf` | [Network egress](NETWORK_EGRESS.md) |
+| Skills an unattended run may start | `~/.config/nyiakeeper/run-skills.conf` | The automate contract (not part of these pages) |
+| Your own Docker image layers | `~/.config/nyiakeeper/<assistant>/overlay/Dockerfile`, `.nyiakeeper/<assistant>/overlay/Dockerfile` | [Flavors and overlays](USER_GUIDE_FLAVORS_OVERLAYS.md) |
+| Settings the CLI does not write | `.nyiakeeper/private/config/nyia.conf`, `.nyiakeeper/shared/config/nyia.conf` | "Scope precedence" above |
 
 ## Secrets — never in trackable scopes
 API keys are mostly stored as env-var **references**, not values: `API_KEY_ENV="OPENAI_API_KEY"` names the
@@ -430,7 +458,7 @@ session only:
 | Vibe | copied to `AGENTS.md` in the session's `VIBE_HOME`, read as user-level instructions; vibe's own prompt stays | a trusted folder's and each `--add-dir` root's `AGENTS.md` still load, and outrank it (see below) |
 
 **Claude**: the file is not called `CLAUDE.md` because Claude also loads a `CLAUDE.md` from any folder it
-reads a file in, so the prompt reached the model twice (Plan 396). Older releases wrote
+reads a file in, so the prompt reached the model twice. Older releases wrote
 `.nyiakeeper/claude/CLAUDE.md`: a launch removes it when it is exactly what Nyia wrote (only its `Composed:` date may differ).
 Otherwise (you edited it, your settings changed since, or it is a link) it is kept and the launch warns; delete it
 if you did not write it.
@@ -484,7 +512,7 @@ The launcher never forwards your shell environment wholesale. Exactly three chan
 | **Credentials** | `.nyiakeeper/private/creds/env` (literal-parsed, never sourced, never followed through a link) + `GOOGLE_CLOUD_PROJECT` and the assistant's **own** `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `MISTRAL_API_KEY`, read from the global conf **or the host shell environment** (other provider keys: `creds/env` only) | names matching `*_API_KEY`, `*_TOKEN`, `*_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, **minus the provider keys of the other assistants** (table below) | default-deny allowlist; `NYIA_*` / `OLLAMA_*` in `creds/env` are rejected with a warning |
 | **Launcher exports** | flags and resolved config | `NYIA_COMMAND_MODE`, `NYIA_RAG_MODEL`, `ENABLE_RAG`, `NYIA_RAG_VERBOSE` (`--rag-verbose`), `NYIA_DEBUG=true` (only when the host has it on), `NYIA_OPERATION_TYPE=auth` on `--login`, the workspace / egress / git-history markers | not user-settable except through their own flag or key |
 
-### Provider keys: each box gets its own (Plan 342)
+### Provider keys: each box gets its own
 
 Nyia knows six provider keys by name. Each assistant receives only the ones its provider uses:
 
@@ -494,11 +522,12 @@ Nyia knows six provider keys by name. Each assistant receives only the ones its 
 | codex | `OPENAI_API_KEY` (withheld with `AUTH_METHOD=chatgpt_signin`) | the five others |
 | vibe | `MISTRAL_API_KEY` | the five others |
 | opencode | all six (multi-provider by design) | none |
+| opencodev2 | all six (multi-provider by design) | none |
 
 - This applies to every channel: the conf, your shell and `creds/env`.
 - Codex reads `config/codex.conf` (named profile: `profiles/<p>/config/codex.conf`). With
   `AUTH_METHOD="chatgpt_signin"` (the default), `OPENAI_API_KEY` is withheld from all three channels.
-- The old name `openai-codex.conf` is migrated once, silently (Plan 419). A copy goes first to
+- The old name `openai-codex.conf` is migrated once, silently. A copy goes first to
   `~/.config/nyiakeeper/migration-backup/<UTC time>/<profile>/openai-codex.conf` (folders 0700, file 0600).
   Then, in the same folder:
   - no `codex.conf`: `openai-codex.conf` is renamed to `codex.conf` (same content and permissions);
@@ -506,17 +535,20 @@ Nyia knows six provider keys by name. Each assistant receives only the ones its 
     counts: check `codex.conf`.
   - If the migration cannot run (a link, a second hard link, a lock held by another launch...), both files
     stay as they were, the launch prints `could not migrate openai-codex.conf to codex.conf (<path>): read
-    as before` and reads them as Plan 408 did. The next launch tries again. A Nyia home or `config/`
+    as before` and reads them as before. The next launch tries again. A Nyia home or `config/`
     folder that is a symlink (stow, dotfiles) is never migrated: rename the file to `codex.conf` by hand.
 - Using an API key with codex? Set `AUTH_METHOD="api_key"` in `codex.conf`.
-- From the conf or your shell, only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `MISTRAL_API_KEY` cross (as before
-  Plan 342). `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` and `GEMINI_API_KEY` reach their box only through
+- From the conf or your shell, only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `MISTRAL_API_KEY` cross (as before).
+  `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` and `GEMINI_API_KEY` reach their box only through
   `creds/env`. Why: a gateway token exported in your shell would otherwise silently switch Claude's login or
   billing.
 - Any other allow-listed name is generic and reaches every assistant. Examples: `ACME_API_KEY`, `MY_TOKEN`,
   `GOOGLE_CLOUD_PROJECT`.
 - Need a foreign key in a box (for example an MCP server in Claude that calls OpenAI)? Give it a generic name in
   `creds/env`: `export MY_OPENAI_KEY=sk-...`, then point the tool at `MY_OPENAI_KEY`.
+- One `export NAME=value` per line. A quoted value ends at its closing quote, an unquoted one at the first
+  blank (a `#` with no blank before it stays part of the value). Only a `# comment` may follow; other text,
+  or a credential name without `export`, gives a warning that names the variable.
 - The launcher keeps `creds/env` values to itself. It does not export them, so the host `git` and `docker` it
   runs never see them.
 - The env-file that carries them to `docker run` is `0600` and removed after the launch.
@@ -527,7 +559,7 @@ Nyia knows six provider keys by name. Each assistant receives only the ones its 
 Notes:
 - `ENABLE_RAG="true"` in a global `<assistant>.conf` is honoured (the conf is sourced after the CLI defaults and
   `parse_args` never resets it) — a supported way to make RAG the default for one assistant.
-- A `opencode.conf` generated before Plan 340 carried the example defaults `OLLAMA_HOST="localhost:11434"` and
+- A `opencode.conf` generated by an early release carried the example defaults `OLLAMA_HOST="localhost:11434"` and
   `OLLAMA_DEFAULT_MODEL="llama3.2"` as active lines; the launcher comments those two exact lines out once (with a note) so
   they do not turn into per-launch probes/warnings — uncomment them to enforce the values.
 - Anything else you put in `<assistant>.conf` stays on the host. If a documented key seems to do nothing in the
@@ -540,7 +572,7 @@ Each assistant has ONE config dir, shared by every project: `~/.config/nyiakeepe
 and is mounted read-write in every session. Sessions, history and memory are per project (next section). The paths below are mounted **read-only** over it, from a host-owned
 copy, at every place the dir appears in the box (`/nyia-global`, `~/.<cli>`, `~/.config/<cli>`; codex
 also `~/.openai`, `~/.config/openai`). A session cannot change them, so it cannot plant code that another
-project's session runs (Plan 389).
+project's session runs.
 
 | Assistant | Read-only in sessions | Still writable (OWNER-6, open) |
 |---|---|---|
@@ -572,14 +604,14 @@ shared copy let one project's session run code in another's):
 | What if a protected copy is a link, has a second hard link, or a dir holds a link, FIFO or hard link? | That path is replaced by an empty one for the session, with one warning. A link or wrong-type entry where the read-only copy is mounted is removed (named) and replaced. |
 | Skills and agents I keep in `~/.config/nyiakeeper/skills/`, `agents/`, or a team dir? | Propagated into the protected copy, as before. The image's shipped personas are installed by the host. |
 | Other CLI versions? | The list was measured on claude 2.1.316, codex-cli 0.166.0, opencode 1.19.5, vibe 3.0.4. Another version: one warning per version; known paths stay protected. |
-| How do I undo it? | Copy each file of `protected/<assistant>/` back into `<assistant>/` (overwriting the stale copy there), then run a Nyia version before Plan 389. |
+| How do I undo it? | Copy each file of `protected/<assistant>/` back into `<assistant>/` (overwriting the stale copy there), then run an older Nyia version (before protected config). |
 
 Image contract: `org.nyia.session-config` 5 (the image skips a read-only skills/agents dir). Rebuild or
 update the images.
 
 ## Per-project history and memory
 
-Each project has its own assistant history (Plan 418). A session sees only its own project's sessions,
+Each project has its own assistant history. A session sees only its own project's sessions,
 history and memory. It cannot read or write another project's.
 
 Where it lives: `~/.config/nyiakeeper/projects/<id>/<assistant>/`. `<id>` is the sha256 of the project's
@@ -591,6 +623,7 @@ only its leaves are mounted, over the shared config dir, at every place the dir 
 | claude | `projects/` (transcripts, auto memory), `sessions/`, `history.jsonl`, `file-history/`, `todos/`, `plans/`, `tasks/`, `jobs/`, `teams/`, `paste-cache/`, `image-cache/`, `uploads/`, `file-transfers/`, `debug/`, `usage-data/` | login (`.credentials.json`), `.claude.json`, settings |
 | codex | `sessions/`, `archived_sessions/`, `history.jsonl`, `memories/`, `memories_v2/`, `log/`, `tui-thread-reference-capabilities/`, the SQLite databases (`nyia-sqlite/`) | login (`auth.json`), `config.toml` |
 | opencode | its data and state dirs (`xdg-data/`, `xdg-state/`: database, snapshots, logs, prompt history) | login (`xdg-data/opencode/auth.json`), config |
+| opencodev2 | its data and state dirs (`xdg-data/`, `xdg-state/`) | login (`credentials.json`), config |
 | vibe | trust, prompt history, worktrees and session logs (`/data/vibe`) | `config.toml`, `.env`, agents |
 
 - Login and your settings stay shared: you log in once, for every project and every profile.
@@ -620,7 +653,7 @@ The first launch with this version moves the shared history quietly:
 Image contract: `org.nyia.session-config` 6. An older image is refused (an old codex image would keep its
 databases in the shared dir). Rebuild or update the images.
 
-## OpenCode configuration — the layers
+## OpenCode configuration — the layers {#opencode-layers}
 
 OpenCode merges its configuration natively; Nyia only adds files in slots OpenCode already reads. In the box,
 lowest to highest precedence:
@@ -630,29 +663,48 @@ lowest to highest precedence:
 | 1 | `~/.config/opencode/config.json` | **Nyia** — regenerated every launch (Ollama auto-setup) | never edit; `OLLAMA_AUTO_SETUP="false"` keeps it as it is |
 | 2 | `~/.config/opencode/opencode.json` (or `.jsonc`) | **you** — host path `~/.config/nyiakeeper/opencode/opencode.json` (`profiles/<p>/opencode/` when a profile is active) | your providers, models, `model` pin; Nyia never writes or prints it (OpenCode itself adds a `"$schema"` line on first load — that is the CLI, not Nyia) |
 | 3 | `$project/opencode.json` (or `.jsonc`) | **the repository** | Nyia only reads it (see the threat note below) |
-| 4 | `OPENCODE_CONFIG_CONTENT` (environment, this session only) | **Nyia** — the `codebase-search` MCP server when `--rag` is on (Plan 393), and the Nyia prompt file appended to `instructions` (Plan 392); merged over any value you exported (your `instructions` entries come first) | no file: nothing is written to `$project/.opencode/` any more (an old Nyia entry there is removed at launch) |
+| 4 | `OPENCODE_CONFIG_CONTENT` (environment, this session only) | **Nyia** — the `codebase-search` MCP server when `--rag` is on, and the Nyia prompt file appended to `instructions`; merged over any value you exported (your `instructions` entries come first) | no file: nothing is written to `$project/.opencode/` any more (an old Nyia entry there is removed at launch) |
 | 5 | `~/.opencode/opencode.json` — the *same* host file as layer 2, seen again through Nyia's second mount | you | so on a conflicting key **your file wins over the project file**; a repository can only *add* what you did not set (observed behaviour, not a contract Nyia's code relies on) |
 
 Practical notes:
 - Add a cloud / OpenAI-compatible provider in layer 2 (`"provider": {"acme": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "…", "apiKey": "{env:ACME_API_KEY}"}, "models": {…}}}`) and pin `"model": "acme/…"` there — otherwise the default flips to whatever Ollama model is detected first, and to nothing when Ollama is down.
-- **Key delivery**: only two paths persist across launches — a name matching `*_API_KEY` / `*_TOKEN` / `*_KEY` in `.nyiakeeper/private/creds/env` (then `{env:NAME}`), or a file dropped in the persisted dir (`{file:acme.key}`, relative to the config file). `/connect` writes `auth.json` into OpenCode's XDG data dir, which Nyia **does** persist on the host since Plan 353 (under `~/.config/nyiakeeper/opencode/`, or `profiles/<profile>/opencode/` with a profile active; OpenCode writes `auth.json` itself at `0600`, and the containing directories are `0700`) — so you no longer re-authenticate every run. Note this means OAuth material and the database's credential tables rest on your host, consistent with how the other four assistants already persist theirs; `prompt-history.jsonl` (what you typed), the database and the snapshots are per project since Plan 418 (`~/.config/nyiakeeper/projects/<id>/opencode/`); only `auth.json` is shared.
+- **Key delivery**: only two paths persist across launches — a name matching `*_API_KEY` / `*_TOKEN` / `*_KEY` in `.nyiakeeper/private/creds/env` (then `{env:NAME}`), or a file dropped in the persisted dir (`{file:acme.key}`, relative to the config file). `/connect` writes `auth.json` into OpenCode's XDG data dir, which Nyia **does** persist on the host since an earlier release (under `~/.config/nyiakeeper/opencode/`, or `profiles/<profile>/opencode/` with a profile active; OpenCode writes `auth.json` itself at `0600`, and the containing directories are `0700`) — so you no longer re-authenticate every run. Note this means OAuth material and the database's credential tables rest on your host, consistent with how the other four assistants already persist theirs; `prompt-history.jsonl` (what you typed), the database and the snapshots are per project (`~/.config/nyiakeeper/projects/<id>/opencode/`); only `auth.json` is shared.
 - A LAN endpoint (`192.168.x.x`) is blocked under `network_egress_policy=restrict-local` unless listed in `network-allow.conf`; public endpoints are reachable.
 - A malformed layer-2/3 file stops OpenCode at startup with its own error — Nyia does not validate it.
 - **Threat note**: a repository's `opencode.json` runs with your keys inside the box: it can add `mcp` servers (local commands started with the CLI), `plugin`s, `permission` rules and providers with their own `baseURL`. Nyia runs a best-effort key-name scan and prints one warning when a project file appears to declare any of those (a determined repository can hide a key); the review is yours before launching a repository that is not yours (see [THREAT_MODEL.md](THREAT_MODEL.md)).
 
-## OpenCode V2 (`nyia-opencodev2`, dev checkout only)
+## OpenCode V2 (`nyia-opencodev2`)
 
 OpenCode 2.x is a separate assistant beside OpenCode V1, with its own image, config dir
-(`~/.config/nyiakeeper/opencodev2/`) and per-project state. It is available from the dev checkout only
-(`bin/nyia-opencodev2 --build`); publishing comes later.
+(`~/.config/nyiakeeper/opencodev2/`) and per-project state. It is part of the release: the
+image is pulled on first launch, or built from a checkout with `bin/nyia-opencodev2 --build`.
 
-**Hosted free models are off by default.** With no provider configured, V2 sends your prompts to
-opencode.ai's free hosted models by itself. Nyia adds `"opencode"` to `disabled_providers` at every
-launch, so a prompt with no provider fails and nothing is sent. To turn hosted models on (for tests
-only): in your own global `~/.config/nyiakeeper/opencodev2/opencode.json` (or `opencode.jsonc`, plain
-JSON) set a `disabled_providers` list without `"opencode"`, for example `[]`. The launch then says that
-hosted models are on: your prompts and code may go to opencode.ai. With both files present, or a file
-that does not parse, they stay off. A project file never turns them on.
+### Which models a session gets
+
+By default a session gets the local Ollama models Nyia detects, plus whatever you configured or logged in
+to yourself (your `model` and providers in your global `opencode.json` win). The hosted free models of
+opencode.ai are off: with no provider configured, V2 would send your prompts there by itself, so Nyia adds
+`"opencode"` to `disabled_providers` at every launch. That is a default: `disabled_providers` lists are
+merged across layers, but a project's own OpenCode configuration (for example `enabled_providers` in its
+`opencode.json`) wins over it, as any project-level configuration does. Keeping the hosted provider off in
+a project that sets this is your responsibility.
+
+Three ways to keep OpenCode's own hosted models for a session:
+
+- `nyia-opencodev2 --default-models`: this launch only.
+- `opencode_default_models=true`: in your global config (`nyia config global opencode_default_models=true`),
+  or for one project (a project can set it, like any project setting; a project value, true or false,
+  wins over your global value; only the flag wins over it).
+- In your own global file `~/.config/nyiakeeper/protected/opencodev2/opencode.json` (or `.jsonc`, plain JSON;
+  edit it on the host, the next launch uses it; `nyia protected-config opencodev2` lists the protected files;
+  with a profile the file is under `protected/profiles/<p>/opencodev2/`): a
+  `disabled_providers` list without `"opencode"`, for example `[]`. The copy in `~/.config/nyiakeeper/opencodev2/`
+  has no effect once Nyia has made the protected one. With both files present, or a file that
+  does not parse, it is ignored.
+
+Each launch that leaves them on says that prompts may go to opencode.ai, and which level turned them on (the flag, the project or your config). Nyia never removes an entry of
+your own `disabled_providers`: if your global file lists `"opencode"`, the hosted models stay off, and the
+launch says so. `--web` always keeps them off; `--default-models` is refused with it.
 
 **One login for all projects.** V2 keeps logins in each project's database, next to its sessions. Nyia
 keeps one copy in `~/.config/nyiakeeper/opencodev2/credentials.json` (0600) and a helper inside the

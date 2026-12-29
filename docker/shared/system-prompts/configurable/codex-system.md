@@ -7,6 +7,9 @@ Codex does not load agent files at runtime. Agent personas are listed here so yo
 | Agent | Description |
 |-------|-------------|
 | `code-reviewer` | Pragmatic post-implementation code reviewer. Security-first, risk-focused, anti-perfectionist. |
+| `security-reviewer` | Security code reviewer: injection, path traversal, trust boundaries, secret handling. |
+| `test-qa-reviewer` | Test and QA code reviewer: tests prove behavior, can fail, cover error paths. |
+| `architect-reviewer` | Architecture code reviewer: boundaries, ownership of state, failure modes, coupling. |
 | `cto-engineering` | Engineering strategy, architecture decisions, and technical leadership. |
 | `ceo-strategy` | Executive strategy, vision, and company-level decision making. |
 | `cpo-product` | Product strategy, roadmap prioritization, and user value delivery. |
@@ -23,4 +26,3 @@ Codex does not load agent files at runtime. Agent personas are listed here so yo
 Activate a persona by requesting it explicitly:
 - "Act as the code-reviewer agent and review this code."
 - "Switch to the cto-engineering persona."
-- In `config.toml`: set `agent = "code-reviewer"` if supported.

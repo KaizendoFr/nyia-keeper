@@ -2,10 +2,10 @@
 # lib/plan-commands.sh — Plan 331b: the `nyia plans` command group + launch-time migration offer.
 #
 # Split of concerns:
-#   - detect_plan_layout / should_offer_migration / mark_migration_asked  — PURE, unit-tested.
+#   - detect_plan_layout / mark_migration_asked  — PURE, unit-tested.
 #   - plans_migrate                                                       — command entry (thin glue
-#     over the pure gate + execute_migration from plan-migration.sh).
-# The launch path only DETECTS + OFFERS (see should_offer_migration); the actual migration runs ONLY via
+#     over detect_plan_layout + execute_migration from plan-migration.sh).
+# The launch path never migrates; the actual migration runs ONLY via
 # the explicit `nyia plans migrate` command, so a concurrent auto-launch can never trigger a migration.
 
 _pc_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,23 +37,47 @@ detect_plan_layout() {
     return 0
 }
 
-# should_offer_migration <plans_dir> <is_tty:0|1> <force:0|1> — 0 to offer, non-zero to stay silent.
-#   force=1 (explicit `nyia plans migrate`): offer whenever there is anything to migrate, ignoring TTY + nag-guard.
-#   force=0 (launch path): offer ONLY when legacy/mixed AND interactive AND not already asked (CI/non-TTY never auto-offer).
-should_offer_migration() {
-    local dir="${1:-$NYIA_PLANS_DIR}" tty="${2:-0}" force="${3:-0}" layout
-    layout="$(detect_plan_layout "$dir")"
-    case "$layout" in legacy|mixed) ;; *) return 1 ;; esac   # new/empty → nothing to migrate
-    [[ "$force" == "1" ]] && return 0
-    [[ "$tty" == "1" ]]   || return 1                        # non-TTY / CI: never auto-offer
-    [[ -f "$dir/$NYIA_MIGRATE_ASKED" ]] && return 1          # offered once already
-    return 0
-}
-
 # mark_migration_asked <plans_dir> — set the durable nag-guard (best-effort; a read-only dir must not fail launch).
 mark_migration_asked() {
     local dir="${1:-$NYIA_PLANS_DIR}"
     : > "$dir/$NYIA_MIGRATE_ASKED" 2>/dev/null || true
+}
+
+# Plan 357: this lib's own folder, absolute, fixed ONCE when the file loads. Never recomputed at call
+# time and never relative: a later cd into a project (or a CDPATH it controls) must not make the
+# handler below source a footprint-policy.sh that belongs to the project.
+_NYIA_PC_LIB_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || _NYIA_PC_LIB_DIR=""
+
+# _pc_ensure_ignore_rules <project> <rel-file>... — put Nyia's git ignore rules in force before the
+# caller writes those files (Plan 357). Always returns 0 (warn and write). When the library cannot be
+# loaded, ONE warning line says the rules were not checked, even outside git, and git is never called.
+_pc_ensure_ignore_rules() {
+    if ! declare -F nyia_ensure_ignore_rules >/dev/null 2>&1 \
+       && [[ -n "$_NYIA_PC_LIB_DIR" && "$_NYIA_PC_LIB_DIR" == /* ]]; then
+        # shellcheck source=lib/footprint-policy.sh
+        source "$_NYIA_PC_LIB_DIR/footprint-policy.sh" >/dev/null 2>&1 || true
+    fi
+    if declare -F nyia_ensure_ignore_rules >/dev/null 2>&1; then
+        nyia_ensure_ignore_rules "$@"
+    else
+        printf 'Nyia Keeper: git ignore rules not checked (library not loaded) for: %s\n' "${*:2}" >&2
+    fi
+    return 0
+}
+
+# _pc_ensure_migrate_rules <plans_dir> — Plan 357: ONE call before the first write, for both files the
+#   migration leaves beside the plans: the backup archive, then the .migrate-asked marker.
+_pc_ensure_migrate_rules() {
+    local project
+    case "${1%/}" in
+        */.nyiakeeper/plans) project="${1%/.nyiakeeper/plans}" ;;
+        .nyiakeeper/plans)   project="." ;;
+        *) return 0 ;;
+    esac
+    [[ -n "$project" ]] || return 0
+    _pc_ensure_ignore_rules "$project" \
+        ".nyiakeeper/.plan-archive/plans-premigration-${NYIA_MIGRATION_ID:-$(date +%Y%m%d-%H%M%S)}.tgz" \
+        ".nyiakeeper/plans/$NYIA_MIGRATE_ASKED"
 }
 
 # plans_migrate <plans_dir> [--dry-run|--yes] — the `nyia plans migrate` command entry.
@@ -92,6 +116,7 @@ plans_migrate() {
         plan_migration "$dir"
         return 0
     fi
+    _pc_ensure_migrate_rules "$dir"
     if [[ "$mode" == "confirm" ]]; then
         if [[ "$layout" == "new" ]]; then
             printf 'Finalize the migration now (route the leftovers, write the layout markers)?\n'
@@ -228,13 +253,15 @@ handle_plans_command() {
             handle_todo_command "$@" ;;
         help|--help|-h)
             printf 'Usage: nyia plans <command>\n\n'
-            printf '  migrate [--dry-run|--yes]         Migrate flat plans/NNN-*.md to per-plan dirs, or finalize a migration that stopped early (full backup first)\n'
-            printf '  status                            Show the detected plan layout (empty|new|legacy|mixed) and whether the migration is finalized\n'
+            printf '  migrate [--dry-run|--yes]         Migrate flat plans/NNN-*.md to per-plan dirs, or finish a\n'
+            printf '                                    migration that stopped early (full backup first)\n'
+            printf '  status                            Show the plan layout (empty|new|legacy|mixed) and whether\n'
+            printf '                                    the migration is finished\n'
             printf '  todo [--write]                    The generated plan inventory (alias of `nyia todo`)\n'
-            printf '  status-backfill [--yes]           Write a canonical Status: into plans that lack one (dry-run default)\n'
+            printf '  status-backfill [--yes]           Write a Status: line into plans without one (dry run by default)\n'
             printf '  decisions [N] [--by X] [--since]  Show recorded decisions for plan N (or all plans)\n'
             ;;
-        *) printf 'Unknown plans command: %s (try: nyia plans help)\n' "$subcommand" >&2; return 1 ;;
+        *) printf 'Unknown plans command: %s (see nyia plans --help)\n' "$subcommand" >&2; return 2 ;;
     esac
 }
 
@@ -257,7 +284,11 @@ refresh_todo_inventory_quiet() {
     case "$layout" in legacy|mixed|empty) return 0 ;; esac
     [[ "$(type -t write_todo_inventory)" == function ]] || source "$_pc_dir/plan-inventory.sh" 2>/dev/null || return 0
     out="$project/.nyiakeeper/todo.md"; tasks="$project/.nyiakeeper/tasks.md"
-    NYIA_PLANS_DIR="$plans" write_todo_inventory "$plans" "$out" "$tasks" >/dev/null 2>&1 || rc=$?
+    # Plan 469: stderr is kept apart so the one "Skipped project file" line (a refused tasks.md) is shown;
+    # every other message stays silent, as before.
+    local err
+    err="$(NYIA_PLANS_DIR="$plans" write_todo_inventory "$plans" "$out" "$tasks" 2>&1 >/dev/null)" || rc=$?
+    [[ "$err" != *"Skipped project file"* ]] || printf '%s\n' "$err" | grep -F "Skipped project file" >&2 || true
     if [[ "$rc" -eq 4 && "$hint" == "--hint" ]]; then
         printf 'note: .nyiakeeper/todo.md is hand-written — not regenerated (archive it, or NYIA_TODO_FORCE=1 nyia todo --write)\n' >&2
     fi

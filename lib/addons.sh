@@ -263,7 +263,7 @@ _nyia_addon_entry_file() {
     IFS= read -r first < "$dir/$e" || true
     case "$first" in
         "#!/bin/bash"|"#!/usr/bin/env bash") _NYIA_AI_NAME=bash ;;
-        "#!/bin/sh"|"#!/usr/bin/env sh") _NYIA_AI_NAME=sh ;;
+        "#!/bin/sh"|"#!/usr/bin/env sh") _NYIA_AI_NAME="sh" ;;
         "#!/usr/bin/python3"|"#!/usr/bin/env python3") _NYIA_AI_NAME=python3 ;;
         *) _NYIA_ADDON_REASON="entry starts with an interpreter line that is not allowed"; return 1 ;;
     esac
@@ -389,6 +389,7 @@ nyia_addon_find() {
         [[ "${_AD_NAME[i]}" == "$1" && "${_AD_SRC[i]}" == own ]] && { INDEX="$i"; return 0; }
     done
     for (( i = 0; i < ${#_AD_NAME[@]}; i++ )); do
+        # shellcheck disable=SC2034  # the caller reads INDEX
         [[ "${_AD_NAME[i]}" == "$1" && "${_AD_SRC[i]}" == team ]] && { INDEX="$i"; return 0; }
     done
     return 1
@@ -592,31 +593,28 @@ nyia_addon_run_row() {
 # bind source equal to, inside, or an ancestor of those two dirs. Active once add-ons are enabled for the
 # launch OR addon-trust/ exists (R6-MF1), so disabling the switch does not reopen the door.
 
-# _nyia_addon_overlap <a> <b> — 0 when the canonical paths are equal or one contains the other.
-_nyia_addon_overlap() {
-    local a b
-    a="$(_nyia_canonical_path "$1")" || return 0
-    b="$(_nyia_canonical_path "$2")" || return 0
-    [[ "$a" == "$b" || "$a" == "${b%/}/"* || "$b" == "${a%/}/"* ]]
-}
+# _nyia_addon_overlap <a> <b> — 0 when two canonical paths are equal or one contains the other. Text only: the caller
+# resolves each path once (109 mounts took 10 s when every pair was resolved again, Plan 509 R11).
+_nyia_addon_overlap() { [[ "$1" == "$2" || "$1" == "${2%/}/"* || "$2" == "${1%/}/"* ]]; }
 
-# _nyia_addon_spec_dest <flag> <spec> — the container destination of one bind, for the message.
+# _nyia_addon_spec_dest <flag> <spec> — REPLY = the container destination of one bind, for the message.
 _nyia_addon_spec_dest() {
     local rest
     if [[ "$1" == -v ]]; then
-        rest="${2#*:}"; [[ "$rest" == "$2" ]] && { printf '%s' "(unknown)"; return; }
-        printf '%s' "${rest%%:*}"
+        rest="${2#*:}"; [[ "$rest" == "$2" ]] && { REPLY="(unknown)"; return; }
+        REPLY="${rest%%:*}"
     else
         rest="${2#*destination=}"; [[ "$rest" == "$2" ]] && rest="${2#*target=}"
-        printf '%s' "${rest%%,*}"
+        REPLY="${rest%%,*}"
     fi
 }
 
 # _nyia_addon_bind_rows — one "source<TAB>destination<TAB>mode" row per bind of VOLUME_ARGS and
 # NYIA_CFG_MOUNT_ARGS and the spool args (_spool_args of the caller: dynamic scope) = the argv `docker run` receives.
 _nyia_addon_bind_rows() {
+    # shellcheck disable=SC2154  # _spool_args is a local of the caller (found by shellcheck 0.11, not by 0.9)
     local -a all=(${VOLUME_ARGS[@]+"${VOLUME_ARGS[@]}"} ${NYIA_CFG_MOUNT_ARGS[@]+"${NYIA_CFG_MOUNT_ARGS[@]}"} ${_spool_args[@]+"${_spool_args[@]}"})
-    local i flag spec src mode
+    local i flag spec src mode REPLY
     for (( i = 0; i + 1 < ${#all[@]}; i++ )); do
         flag="${all[i]}"; spec="${all[i+1]}"; mode=rw
         case "$flag" in
@@ -627,7 +625,8 @@ _nyia_addon_bind_rows() {
             *) continue ;;
         esac
         [[ "$src" == /* ]] || continue   # a named volume is no host path: never resolve it against the cwd
-        printf '%s\t%s\t%s\n' "$src" "$(_nyia_addon_spec_dest "$flag" "$spec")" "$mode"
+        _nyia_addon_spec_dest "$flag" "$spec"
+        printf '%s\t%s\t%s\n' "$src" "$REPLY" "$mode"
     done
 }
 
@@ -656,8 +655,8 @@ _nyia_addon_resolve_below() {
 
 # nyia_addon_recheck <project> [extra_source]... — 0 to go on; 1 = refuse the launch (fail closed).
 nyia_addon_recheck() {
-    local project="$1" home row src dest mode p r rsrc rdest rmode phys; shift
-    local -a rows=() prot=()
+    local project="$1" home row src dest mode p rsrc phys real; shift
+    local -a rows=() prot=() rprot=() rw_src=()
     declare -f resolve_config_value_raw >/dev/null 2>&1 \
         || { echo "Nyia Keeper: refusing to launch: the add-on switch cannot be read (config resolver not loaded)" >&2; return 1; }
     home="$(_nyia_addon_home)" || home=""
@@ -667,27 +666,37 @@ nyia_addon_recheck() {
     fi
     [[ -e "$home/$_NYIA_ADDON_TRUST_REL" || -L "$home/$_NYIA_ADDON_TRUST_REL" ]] || nyia_addons_enabled "$project" || return 0
     prot=("$home/$_NYIA_ADDON_OWN_REL" "$home/$_NYIA_ADDON_TRUST_REL")
+    for p in "${prot[@]}"; do
+        real="$(_nyia_canonical_path "$p")" \
+            || { echo "Nyia Keeper: refusing to launch: the add-on folder $p cannot be resolved" >&2; return 1; }
+        rprot+=("$real")
+    done
     mapfile -t rows < <(_nyia_addon_bind_rows; for p in "$@"; do [[ -n "$p" ]] && printf '%s\t(config)\trw\n' "$p"; done)
+    # The writable sources, read from the rows once: with 109 mounts the loop below compares 12,000 pairs.
     for row in "${rows[@]}"; do
         IFS=$'\t' read -r src dest mode <<< "$row"
-        for p in "${prot[@]}"; do
-            if _nyia_addon_overlap "$src" "$p"; then
-                echo "Nyia Keeper: refusing to launch: the mount source $src (container path $dest) is, contains or lies inside the add-on folder $p. Add-ons must never be reachable from a session." >&2
+        if [[ "$mode" == rw ]]; then rw_src+=("$src"); fi
+    done
+    for row in "${rows[@]}"; do
+        IFS=$'\t' read -r src dest mode <<< "$row"
+        real="$(_nyia_canonical_path "$src")" || real=/          # not resolvable: refused below, as an ancestor of everything
+        for p in "${!prot[@]}"; do
+            if _nyia_addon_overlap "$real" "${rprot[p]}"; then
+                echo "Nyia Keeper: refusing to launch: the mount source $src (container path $dest) is, contains or lies inside the add-on folder ${prot[p]}. Add-ons must never be reachable from a session." >&2
                 return 1
             fi
         done
         # R6-MF2 (decision mf2, option b): a source below another WRITABLE bind could be redirected by a session
         # that swaps a component. Walk it without following links, then resolve it and test the real path.
-        for r in "${rows[@]}"; do
-            IFS=$'\t' read -r rsrc rdest rmode <<< "$r"
-            [[ "$rmode" == rw && "$rsrc" != "$src" && "$src" == "${rsrc%/}/"* ]] || continue
+        for rsrc in ${rw_src[@]+"${rw_src[@]}"}; do
+            [[ "$rsrc" != "$src" && "$src" == "${rsrc%/}/"* ]] || continue
             if ! phys="$(_nyia_addon_resolve_below "$rsrc" "$src")"; then
                 echo "Nyia Keeper: refusing to launch: the mount source $src (container path $dest) lies below the writable mount $rsrc and a link or an unresolvable component is on the way." >&2
                 return 1
             fi
-            for p in "${prot[@]}"; do
-                if _nyia_addon_overlap "$phys" "$p"; then
-                    echo "Nyia Keeper: refusing to launch: the mount source $src (container path $dest) resolves to $phys, which is, contains or lies inside the add-on folder $p." >&2
+            for p in "${!prot[@]}"; do
+                if _nyia_addon_overlap "$phys" "${rprot[p]}"; then
+                    echo "Nyia Keeper: refusing to launch: the mount source $src (container path $dest) resolves to $phys, which is, contains or lies inside the add-on folder ${prot[p]}." >&2
                     return 1
                 fi
             done

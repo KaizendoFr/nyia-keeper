@@ -17,10 +17,10 @@ snapshot of `todo.md`.
 /nyia-share <subcommand> [args]
 
 subcommand:
-  plan <N>          → move plan N + reviews to shared/plans/, rewrite todo.md path
+  plan <N>          → move plan N + reviews to shared/plans/
   todo              → copy todo.md to shared/todo.md (snapshot)
   list              → show what's currently shared
-  unshare plan <N>  → move plan N + reviews back to plans/, rewrite todo.md path
+  unshare plan <N>  → move plan N + reviews back to plans/
   unshare todo      → remove shared/todo.md
 ```
 
@@ -44,17 +44,12 @@ subcommand:
    - `plan-review-*-plan-{N}-*.md`
    - `code-review-plan-{N}*.md`
 
-5. **Rewrite todo.md reference**: find any line containing `Plan: plans/{N}-` and
-   replace with `Plan: shared/plans/{N}-` (preserving the rest of the filename).
-   If `todo.md` doesn't exist or has no matching reference, skip silently.
-
-6. **Print summary**:
+5. **Print summary**:
    ```
    Shared plan {N}:
      Moved: {plan-file}
      Moved: {review-file-1}  (if any)
      Moved: {review-file-2}  (if any)
-     Updated: todo.md path reference  (if applicable)
    ```
 
 ## C) `/nyia-share unshare plan <N>`
@@ -69,10 +64,7 @@ subcommand:
 
 3. **Move associated review files** (legacy flat plans only; same patterns as share, from `shared/plans/` to `plans/`).
 
-4. **Rewrite todo.md reference**: find any line containing `Plan: shared/plans/{N}-` and
-   replace with `Plan: plans/{N}-` (preserving the rest of the filename).
-
-5. **Print summary** (same format as share, with "Unshared" label).
+4. **Print summary** (same format as share, with "Unshared" label).
 
 ## D) `/nyia-share todo`
 
@@ -113,6 +105,5 @@ subcommand:
 - **Plans are private by default** — `/nyia-share` is an explicit publish action.
 - **Review files travel with their plan** — never split plan from its reviews (a plan directory carries them in `reviews/`).
 - **Todo is a snapshot copy** — private todo.md remains the working copy.
-- **Todo.md paths are rewritten** on share/unshare to keep omitted-argument workflows working.
 - **Context.md is never shared** — it contains per-assistant session state.
 - **Idempotent**: sharing an already-shared plan prints a message, doesn't error hard.

@@ -175,6 +175,4 @@ Before removing or changing code, ensure tests cover valid and invalid inputs, b
 error conditions and integration points. If they do not, **write the tests first**.
 
 3. **ALWAYS test changes** - Run the code, don't just write it
-4. **ALWAYS handle errors** - No naked try/catch or ignored promises
 12. **PLAN-DEV-VALIDATE-TEST** - For non-trivial features, plan first, implement, user validates, then write tests
-13. **COMPREHENSIVE TESTS** - Use negative testing, BVA, and edge cases - not just happy path

@@ -16,8 +16,12 @@ source "$script_dir/common-functions.sh" 2>/dev/null || {
 }
 
 # Configuration
-NYIAKEEPER_HOME=$(get_nyiakeeper_home)
-CONFIG_DIR="$NYIAKEEPER_HOME/config"
+# The home is created on first use: it is set up after the help gate (below), so a help request
+# writes nothing, not even the first-run config directory.
+_nyia_init_home() {
+    NYIAKEEPER_HOME=$(get_nyiakeeper_home)
+    CONFIG_DIR="$NYIAKEEPER_HOME/config"
+}
 
 # Source auto-update library (runtime only — best-effort)
 _auto_update_lib="$script_dir/../lib/nyiakeeper/auto-update.sh"
@@ -183,6 +187,14 @@ show_global_status() {
     
     list_available_assistants "compact"
     
+    # Show team dir info (installed layout keeps libs under ../lib/nyiakeeper/)
+    local policy_lib="$script_dir/../lib/command-policy.sh"
+    [[ -f "$policy_lib" ]] || policy_lib="$script_dir/../lib/nyiakeeper/command-policy.sh"
+    if [[ -f "$policy_lib" ]]; then
+        source "$policy_lib"
+        nyia_show_team_status
+    fi
+
     # Show data storage info
     echo "Data Storage:"
     local data_dir="$NYIAKEEPER_HOME/data"
@@ -200,7 +212,7 @@ show_global_status() {
     if command -v docker >/dev/null; then
         # List both GHCR-pulled (dash-form) and locally-built (slash-form) images
         local found=false
-        for pattern in "nyiakeeper-*" "nyiakeeper/*"; do
+        for pattern in "nyiakeeper-*" "nyiakeeper/*" "ghcr.io/*/nyiakeeper-*"; do
             if docker images --filter "reference=${pattern}" --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedAt}}" 2>/dev/null | tail -n +2 | grep -q .; then
                 docker images --filter "reference=${pattern}" --format "  {{.Repository}}:{{.Tag}} ({{.Size}}, {{.CreatedAt}})" 2>/dev/null
                 found=true
@@ -225,16 +237,12 @@ clean_old_images() {
     # List images that would be cleaned
     echo ""
     echo "Images that will be removed:"
-    # List both GHCR-pulled (dash-form) and locally-built (slash-form) dangling images
-    for pattern in "nyiakeeper-*" "nyiakeeper/*"; do
-        docker images --filter "reference=${pattern}" --filter "dangling=true" --format "  {{.Repository}}:{{.Tag}} ({{.Size}})" 2>/dev/null
-    done
-    # Show fallback if no dangling images found
-    local dangling_count=0
-    for pattern in "nyiakeeper-*" "nyiakeeper/*"; do
-        dangling_count=$((dangling_count + $(docker images --filter "reference=${pattern}" --filter "dangling=true" --format "1" 2>/dev/null | wc -l)))
-    done
-    if [[ "$dangling_count" -eq 0 ]]; then
+    # List by the label the prune below uses, so the list is what gets removed
+    local dangling
+    dangling=$(docker images --filter "label=nyiakeeper=true" --filter "dangling=true" --format "  {{.Repository}}:{{.Tag}} {{.ID}} ({{.Size}})" 2>/dev/null) || dangling=""
+    if [[ -n "$dangling" ]]; then
+        echo "$dangling"
+    else
         echo "  No dangling images found"
     fi
     
@@ -281,15 +289,33 @@ done
 if [[ -n "$PROJECT_PATH" ]]; then
     # These commands honor --path (each resolves ${PROJECT_PATH:-$(pwd)}); same list as bin/nyia.
     case "${1:-help}" in
-        exclusions|exclusion|plans|plan|todo|git-history|git-shallow|mesh|workspace|addon) ;;
-        *) print_warning "--path option ignored for '${1:-help}' command (used by: exclusions, plans, todo, git-history, mesh, workspace, addon)" ;;
+        config|exclusions|exclusion|plans|plan|todo|git-history|git-shallow|mesh|workspace|addon) ;;
+        *) print_warning "--path option ignored for '${1:-help}' command (used by: config, exclusions, plans, todo, git-history, mesh, workspace, addon)" ;;
     esac
 fi
 # <<< global --path (Plan 407)
 
-# Startup update check (skip for utility commands)
-case "${1:-}" in
-    update|rollback|help|--help|-h|--version|config|"") ;;
+# Help gate: a help request (-h, --help anywhere before "--", or "help" first) never acts. Same rule and
+# same library as the dev bin/nyia. Runs before the update check and before any command.
+_nh_delegated=""   # never trust a value preset in the environment: only the gate below sets it
+_nh_lib="$script_dir/../lib/command-help.sh"
+[[ -f "$_nh_lib" ]] || _nh_lib="$script_dir/../lib/nyiakeeper/command-help.sh"
+if [[ -f "$_nh_lib" ]]; then
+    source "$_nh_lib"
+    _nh_rc=0
+    nyia_help_gate_argv "$@" || _nh_rc=$?
+    case "$_nh_rc" in
+        0) exit 0 ;;
+        2) exit 2 ;;
+        10) set -- "$NYIA_HELP_TARGET" --help; _nh_delegated="true" ;;
+    esac
+    unset _nh_lib _nh_rc
+fi
+[[ "${_nh_delegated:-}" == "true" ]] || _nyia_init_home   # help never creates the home
+
+# Startup update check (skip for utility commands and for every help request)
+case "${_nh_delegated:-}${1:-}" in
+    true*|update|rollback|help|--help|-h|--version|config|"") ;;
     *) type check_for_updates_if_due &>/dev/null && check_for_updates_if_due || true ;;
 esac
 
@@ -305,7 +331,7 @@ case "${1:-help}" in
         done
         echo "Nyia Keeper version: ${_ver:-unknown}"
         # Plan 383 R3: the outside-driver contract version (docs/AUTOMATE_CONTRACT.md); the only discovery path.
-        echo "automate-contract: 0"
+        echo "automate-contract: 2"
         exit 0
         ;;
     config)
@@ -320,6 +346,7 @@ case "${1:-help}" in
         # shellcheck disable=SC1090
         source "$_cc"
         shift  # drop 'config'
+        nyia_config_enter_path "${1:-}"
         case "${1:-}" in
             list)
                 _show_origin="false"
@@ -341,9 +368,8 @@ case "${1:-help}" in
             case "$_list_arg" in
                 --compact) _list_mode="compact" ;;
                 *)
-                    echo "Error: Unknown option for 'list': $_list_arg" >&2
-                    echo "Usage: nyia list [--compact]" >&2
-                    exit 1
+                    echo "Unknown option for 'list': $_list_arg (see nyia list --help)" >&2
+                    exit 2
                     ;;
             esac
         done
@@ -359,6 +385,7 @@ case "${1:-help}" in
         shift
         if type handle_update_command &>/dev/null; then
             handle_update_command "$@"
+            exit $?   # stop here: this file may just have been replaced
         else
             echo "Error: Update commands library not available." >&2
             exit 1
@@ -368,6 +395,7 @@ case "${1:-help}" in
         shift
         if type handle_update_command &>/dev/null; then
             handle_update_command "rollback" "$@"
+            exit $?   # stop here: this file may just have been replaced
         else
             echo "Error: Update commands library not available." >&2
             exit 1
@@ -494,6 +522,16 @@ case "${1:-help}" in
         handle_addon_command "$@"
         exit $?
         ;;
+    audit)
+        # The audit log (Plan 461): show, verify, status, stop. Handler lives in the shipped lib, shared with bin/nyia.
+        shift
+        script_dir_real="$(dirname "$(realpath "$0")")"
+        _aud_lib="$script_dir_real/../lib/audit-commands.sh"
+        [[ -f "$_aud_lib" ]] || _aud_lib="$script_dir_real/../lib/nyiakeeper/audit-commands.sh"
+        if [[ -f "$_aud_lib" ]]; then source "$_aud_lib"; else echo "Error: audit-commands library not found" >&2; exit 1; fi
+        handle_audit_command "$@"
+        exit $?
+        ;;
     protected-config)
         # Plan 389: which config paths of an assistant are read-only in sessions, and their host copy.
         shift
@@ -526,7 +564,7 @@ case "${1:-help}" in
             gate)        mesh_cmd_gate "$_mesh_base" "$_mesh_project" "${1:-}" ;;
             gate-verify) mesh_cmd_gate_verify "$_mesh_base" "$_mesh_project" "$@" ;;
             help|--help|-h) mesh_help ;;
-            *) echo "Error: unknown mesh command: $_mesh_sub" >&2; mesh_help; exit 1 ;;
+            *) echo "Unknown mesh command: $_mesh_sub (see nyia mesh --help)" >&2; exit 2 ;;
         esac
         exit $?
         ;;
@@ -567,16 +605,18 @@ case "${1:-help}" in
                     exit 1
                 fi
                 ;;
+            --help|-h)
+                echo "Usage: nyia completions <bash|zsh>"
+                echo ""
+                echo "Print the shell completion script for bash or zsh."
+                echo ""
+                echo "Examples:"
+                echo "  eval \"\$(nyia completions bash)\""
+                echo "  eval \"\$(nyia completions zsh)\""
+                ;;
             *)
-                echo "Usage: nyia completions <shell>"
-                echo ""
-                echo "Available shells:"
-                echo "  bash    Generate Bash completion script"
-                echo "  zsh     Generate Zsh completion script"
-                echo ""
-                echo "To enable auto-completion:"
-                echo "  Bash: eval \"\$(nyia completions bash)\""
-                echo "  Zsh:  eval \"\$(nyia completions zsh)\""
+                echo "Unknown shell: ${shell_arg:-(none)}; use bash or zsh (see nyia completions --help)" >&2
+                exit 2
                 ;;
         esac
         ;;
@@ -584,9 +624,12 @@ case "${1:-help}" in
         echo "Nyia Keeper Multi-Assistant Infrastructure"
         echo "AI-powered development assistants for your projects"
         echo ""
-        echo "QUICK START:"
-        echo "  1. Configure an assistant: nyia-codex --help"
-        echo "  2. Start using: nyia-codex"
+        echo "COMMON TASKS:"
+        echo "  nyia-claude                           # Start an assistant in this project"
+        echo "  nyia-claude --login                   # Log in (once per assistant)"
+        echo "  nyia config project key=value         # Set a value for this project"
+        echo "  nyia exclusions lockdown              # Hide secrets from the assistants"
+        echo "  nyia update                           # Update Nyia Keeper"
         echo ""
         echo "COMMANDS:"
         echo "  nyia list                   # List available assistants"
@@ -594,8 +637,7 @@ case "${1:-help}" in
         echo "  nyia ps                     # List Nyia's running containers"
         echo "  nyia web                    # List the running web UIs and their address"
         echo "  nyia restart <name|ID>      # Restart a plan sentinel (other roles are refused)"
-        echo "  nyia config <command>       # Configure system settings"
-        echo "  nyia clean                  # Clean old Docker images"
+        echo "  nyia config <command>       # Show and set settings (config view; config project key=value)"
         echo "  nyia exclusions [command]   # Manage file exclusions"
         echo "  nyia workspace <command>    # This project's workspace: init, edit, status"
         echo "  nyia profile <command>      # Profiles: list, create (separate account or persona)"
@@ -603,15 +645,17 @@ case "${1:-help}" in
         echo "  nyia todo [--write]         # Print the generated plan inventory"
         echo "  nyia git-history <command>  # Review the assistant's commits under a history cutoff"
         echo "  nyia addon <command>        # Host add-ons: list, show, run team and own scripts"
+        echo "  nyia audit <command>        # The audit log: show, verify, status, stop"
         echo "  nyia protected-config <a>   # Config files of an assistant that are read-only in sessions"
         echo "  nyia update <subcommand>    # Update management"
         echo "  nyia rollback               # Rollback to previous version"
         echo "  nyia completions <shell>    # Generate shell auto-completion (bash, zsh)"
-        echo "  nyia help                   # Show this help"
+        echo "  nyia help [command]         # Show this help, or the help of one command (also: --help)"
         echo ""
         echo "GLOBAL OPTIONS:"
         echo "  nyia --path <dir> <command> # Run on another project (exclusions, plans, todo,"
         echo "                              #   git-history, workspace, addon)"
+        echo "  nyia --version, -V          # Show the installed version"
         echo ""
         echo "UPDATE MANAGEMENT:"
         echo "  nyia update status          # Show version, channel, last check"
@@ -626,16 +670,19 @@ case "${1:-help}" in
         echo "  nyia-claude [options]       # Anthropic Claude (advanced reasoning)"
         echo "  nyia-codex [options]        # OpenAI Codex (code generation)"
         echo "  nyia-opencode [options]     # Open-source models (local/custom)"
+        echo "  nyia-opencodev2 [options]   # OpenCode 2.x (own image, local models)"
         echo "  nyia-vibe [options]         # Mistral Vibe"
         echo ""
         echo "CONFIGURATION:"
         echo "  nyia config list [--show-origin]     # Show configuration values"
         echo "  nyia config dump                     # Show all configuration"
         echo "  nyia config view                     # Show effective configuration"
-        echo "  nyia config get <key>                # Get specific value"
+        echo "  nyia config get <key>                # Print the effective value of one setting"
+        echo "  nyia config project|global key=value # Set a value"
         echo ""
         echo "EXCLUSIONS (Security):"
         echo "  nyia exclusions lockdown    # Scan project, generate exclude-everything config"
+        echo "  nyia exclusions audit       # Gitleaks: find secrets by content, offer to hide those files"
         echo "  nyia exclusions list        # Show excluded files/patterns"
         echo "  nyia exclusions list --deep # Also search dependency dirs (node_modules ...), once"
         echo "  nyia exclusions status      # Check exclusion system status"
@@ -650,7 +697,6 @@ case "${1:-help}" in
         echo "  nyia status                           # Check system status"
         echo "  nyia config list                      # Show current configuration"
         echo "  nyia config get home                  # Get home directory path"
-        echo "  nyia clean                            # Clean up old Docker images"
         echo "  nyia-claude --login                   # Configure Claude"
         echo "  nyia-claude                            # Start Claude session"
         echo ""

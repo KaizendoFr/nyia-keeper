@@ -112,7 +112,7 @@ is_ntfs_path() {
 # Configuration
 get_project_home() {
     # Get the base directory for the project
-    local script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local script_dir; script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || true
     echo "$(cd "$script_dir/../.." && pwd)"
 }
 
@@ -145,28 +145,13 @@ portable_realpath() {
         # BSD readlink (limited functionality)
         readlink -f "$path" 2>/dev/null || {
             # Fallback for macOS
-            python3 -c "import os; print(os.path.realpath('$path'))" 2>/dev/null || \
-            python -c "import os; print(os.path.realpath('$path'))" 2>/dev/null || \
+            python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path" 2>/dev/null || \
+            python -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path" 2>/dev/null || \
             echo "$path"
         }
     else
         # Last resort - use cd
         echo "$(cd "$path" 2>/dev/null && pwd)" || echo "$path"
-    fi
-}
-
-# Convert relative path to absolute path
-resolve_absolute_path() {
-    local path="$1"
-    if [[ "$path" == /* ]]; then
-        # Already absolute
-        echo "$path"
-    else
-        # Convert relative to absolute using portable realpath
-        portable_realpath "$path" || {
-            print_error "Path does not exist: $path"
-            exit 1
-        }
     fi
 }
 
@@ -337,158 +322,6 @@ EOF
     fi
 }
 
-# Show help for common options
-show_common_help() {
-    cat << 'EOF'
-Common Options:
-  --help|-h                       Show help
-  --build                         Build Docker image
-  --status                        Show current project info
-  --path /other/project           Work on different project
-  --write                         Write mode - can modify code
-  --base-branch <branch>          Write mode with specific base branch
-
-Git Integration:
-  - Read-only mode (default): No Git operations, pure consultation
-  - Write mode (--write): Creates work branch for modifications
-  - Interactive session: Always creates work branch, auto-cleanup on exit
-  - Exit cleanup: Empty branch deleted, changes prompt to keep or delete
-  - Interactive commands: /branch, /switch, /commit, /push
-  - PR creation: Must be done outside container for security (use gh pr create)
-
-Environment:
-  Current directory is mounted to /workspace in container
-  Project context is automatically managed in provider-specific directory
-  Authentication and theme saved globally (setup once, use everywhere)
-EOF
-}
-
-# Validate project path
-validate_project_path() {
-    local project_path="$1"
-    
-    if [[ ! -d "$project_path" ]]; then
-        print_error "Project path does not exist: $project_path"
-        exit 1
-    fi
-    
-    return 0
-}
-
-# Get provider-specific data directory
-get_provider_data_dir() {
-    local provider="$1"
-    local project_path="$2"
-    local project_home="$3"
-    
-    local project_hash=$(get_project_hash "$project_path")
-    echo "$project_home/data/$provider/$project_hash"
-}
-
-# Get provider-specific global directory
-get_provider_global_dir() {
-    local provider="$1"
-    local project_home="$2"
-    
-    echo "$project_home/$provider"
-}
-
-# Check if running in container
-is_in_container() {
-    [[ -f /.dockerenv ]]
-}
-
-# Get container name for provider
-get_container_name() {
-    local provider="$1"
-    local project_path="$2"
-    
-    local project_name=$(basename "$project_path" | sed 's/[^a-zA-Z0-9._-]/-/g' | tr '[:upper:]' '[:lower:]')
-    echo "nyiakeeper-$provider-$project_name-$(date +%s)"
-}
-
-# Common argument parsing helpers
-parse_common_args() {
-    local -n args_ref=$1
-    local -n write_mode_ref=$2
-    local -n base_branch_ref=$3
-    local -n project_path_ref=$4
-    
-    while [[ ${#args_ref[@]} -gt 0 ]]; do
-        case "${args_ref[0]}" in
-            --write)
-                write_mode_ref="true"
-                args_ref=("${args_ref[@]:1}")
-                ;;
-            --base-branch)
-                base_branch_ref="${args_ref[1]}"
-                args_ref=("${args_ref[@]:2}")
-                ;;
-            --path)
-                project_path_ref=$(resolve_absolute_path "${args_ref[1]}")
-                args_ref=("${args_ref[@]:2}")
-                ;;
-            --help|-h)
-                return 1  # Signal caller to show help
-                ;;
-            *)
-                break
-                ;;
-        esac
-    done
-    
-    return 0
-}
-
-# Environment variable helpers
-check_env_var() {
-    local var_name="$1"
-    local var_value="${!var_name}"
-    
-    if [[ -z "$var_value" ]]; then
-        print_warning "Environment variable $var_name is not set"
-        return 1
-    fi
-    
-    return 0
-}
-
-# File system helpers
-ensure_directory() {
-    local dir="$1"
-    
-    if [[ ! -d "$dir" ]]; then
-        mkdir -p "$dir" || {
-            print_error "Failed to create directory: $dir"
-            return 1
-        }
-    fi
-    
-    return 0
-}
-
-# Configuration helpers
-load_provider_config() {
-    local provider="$1"
-    local config_file="$2"
-    
-    if [[ -f "$config_file" ]]; then
-        # Source the config file if it's a shell script
-        if [[ "$config_file" == *.sh ]]; then
-            source "$config_file"
-        fi
-    fi
-}
-
-# Error handling
-handle_error() {
-    local exit_code="$1"
-    local error_message="$2"
-    
-    print_error "$error_message"
-    exit "$exit_code"
-}
-
 # Signal handlers
 setup_signal_handlers() {
     trap 'handle_interrupt' INT TERM
@@ -578,16 +411,6 @@ debug_log() {
     fi
 }
 
-# Performance helpers
-time_command() {
-    # date +%s.%N is GNU-only (%N not supported on macOS BSD date)
-    local start_time=$(date +%s)
-    "$@"
-    local end_time=$(date +%s)
-    local duration=$(( end_time - start_time ))
-    debug_log "Command took ${duration}s: $*"
-}
-
 # === PROMPT GENERATION AND CONTEXT MANAGEMENT ===
 
 # Create local context directory for assistant (common across all assistants)
@@ -631,8 +454,8 @@ generate_context_template() {
     local assistant_cli="$2"
     local assistant_name="$3"
     
-    local project_name=$(basename "$project_path")
-    local timestamp=$(date +%Y-%m-%d)
+    local project_name; project_name="$(basename "$project_path")"
+    local timestamp; timestamp="$(date +%Y-%m-%d)"
     
     cat << EOF
 # Project: $project_name - $assistant_name Context
@@ -685,7 +508,6 @@ ensure_assistant_context() {
     local project_path="$1"
     local assistant_cli="$2"
     local assistant_name="$3"
-    local prompt_content="$4"
     
     if declare -f print_status_debug >/dev/null 2>&1; then print_status_debug "Ensuring complete $assistant_name context setup..."; fi   # Plan 460 R10
     
@@ -753,7 +575,7 @@ _resolve_host_version() {
         return
     fi
 
-    printf '%s'
+    printf ''
 }
 
 # Resolve the host channel (Plan 270 — single shared resolver, R4/H1).
@@ -874,7 +696,7 @@ fi
 # Get full image name with registry prefix
 get_image_name() {
     local assistant="$1"
-    local registry=$(get_docker_registry)
+    local registry; registry="$(get_docker_registry)" || true
     local image_tag
     image_tag=$(_get_runtime_image_tag)
 
@@ -900,6 +722,15 @@ is_registry_image() {
     [[ "$first_segment" == *.* ]] || [[ "$first_segment" == *:* ]]
 }
 
+# nyia_refuse_short_pull <image> — 0 = refuse (with the reason): the name has no registry in it. Docker reads
+# such a name as Docker Hub, but Nyia uses it only for images built on this computer; its published images
+# come from get_docker_registry (GHCR today). An image from Docker Hub needs its full name, docker.io/...
+nyia_refuse_short_pull() {
+    is_registry_image "$1" && return 1
+    print_error "Not downloading '$(nyia_show_config_text "$1")': a name with no registry is an image built on this computer."
+    return 0
+}
+
 # Get full image name for flavor images with dev mode support
 # Used by build_docker_image() for consistent flavor tagging in BUILD phase
 # @param assistant - assistant name (e.g., "claude", "codex")
@@ -910,7 +741,7 @@ get_flavor_image_name() {
     local flavor="$2"
     local dev_mode="${3:-false}"
 
-    local registry=$(get_docker_registry)
+    local registry; registry="$(get_docker_registry)" || true
     local flavor_name="${assistant}-${flavor}"
     local image_tag
     image_tag=$(_get_runtime_image_tag)
@@ -920,7 +751,7 @@ get_flavor_image_name() {
         echo "${registry}/nyiakeeper-${flavor_name}:${image_tag}"
     elif [[ "$dev_mode" == "true" ]]; then
         # Dev mode: branch-tagged
-        local branch=$(sanitize_branch_name "$(get_current_branch)")
+        local branch; branch="$(sanitize_branch_name "$(get_current_branch)")" || true
         echo "nyiakeeper/${flavor_name}:dev-${branch}"
     else
         # Default local: latest tag
@@ -1356,7 +1187,7 @@ resolve_flavor_image() {
     local docker_image="${3:-${DOCKER_IMAGE:-}}"
     
     # Extract assistant name from base image name
-    local assistant_name=$(basename "$base_image_name" | sed 's/^nyiakeeper-//')
+    local assistant_name; assistant_name="$(basename "$base_image_name" | sed 's/^nyiakeeper-//')" || true
     
     # Precedence 1: Explicit --image flag (highest priority)
     if [[ -n "$docker_image" ]]; then
@@ -1423,7 +1254,7 @@ resolve_flavor_image() {
         fi
 
         # Build flavor image name with registry support
-        local registry=$(get_docker_registry)
+        local registry; registry="$(get_docker_registry)" || true
         local image_tag
         image_tag=$(_get_runtime_image_tag)
         local flavor_image

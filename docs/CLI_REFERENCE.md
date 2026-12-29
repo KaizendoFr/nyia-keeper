@@ -9,27 +9,31 @@ Complete reference for all CLI flags and their interactions.
 | `-w`, `--work-branch <name>` | Branch | - | - | Switch to specific work branch |
 | `--create` | Branch | `--work-branch` | - | Create branch if missing |
 | `--base-branch <name>` | Branch | - | - | Source branch for new branch |
-| `--build-custom-image` | Build | - | - | Build with user overlays |
-| `--base-image <image>` | Build | `--build-custom-image` | `--flavor` | Override base image for overlay build (dev only) |
-| `--no-cache` | Build | `--build`* or `--build-custom-image` | - | Force rebuild without Docker cache |
-| `--flavor <name>` | Image | - | `--image`* | Use flavor image |
-| `--image <tag>` | Image | - | `--flavor`* | Use specific image |
+| `--build-custom-image` | Build | - | - | Build with your personal and project overlays |
+| `--egress` | Build | `--build-custom-image` | - | Build the egress-hardened variant of the custom image |
+| `--no-cache` | Build | `--build-custom-image` | - | Force rebuild without Docker cache |
+| `--flavor <name>` | Image | - | `--image` | Use flavor image (`--image` wins) |
+| `--image <tag>` | Image | - | `--flavor` | Use specific image |
 | `--list-images` | Image | - | - | List available images |
 | `--list-flavors` | Image | - | - | List available flavors |
+| `--list-skills` | Agent | - | - | List available skills (project, shared, team, global) |
 | `--agent <name>` | Agent | - | - | Select agent persona for session |
 | `--list-agents` | Agent | - | - | List available agent personas |
 | `--rag` | RAG | Ollama | - | Enable codebase search |
-| `--rag-verbose` | RAG | `--rag` | - | Debug RAG indexing |
+| `--rag-verbose` | RAG | - | - | Debug RAG indexing (turns `--rag` on) |
 | `--login` | Auth | - | - | Authenticate assistant |
-| `--force` | Auth | `--login` | - | Bypass auth checks |
-| `--set-api-key` | Auth | - | - | Set API key (OpenCode) |
+| `--force` | Auth | - | - | Bypass the authentication check of `--login` |
+| `--set-api-key` | Auth | - | - | Set API key (Codex) |
 | `--profile <name>` | Auth | - | - | Use a named profile (separate account; auth-only keeps your content) |
 | `--role <name>` | Config | - | - | Role of this session: `dev` (default), `devops`, `sysadmin`, `dba`, `general`, `chief-of-staff` or your own role file. Wins over the `role` config for this launch; a name with no usable role file stops the launch with the list of names — see [Roles](ROLES.md) |
-| `--status` | Config | - | - | Show current configuration |
-| `--setup` | Config | - | - | Interactive setup |
+| `--command-mode <mode>` | Config | - | - | Command approval for this launch: `safe` (default) or `full` |
+| `--prompt <text>`, `-p` | Session | - | - | Start the session with this first prompt |
+| `--launch-id <id>` | Session | - | - | Name this launch's end-of-session audit file |
+| `--status` | Config | - | - | Show current configuration and overlays |
+| `--setup` | Config | - | - | `nyia-opencode` only: interactive setup |
 | `--path <dir>` | Config | - | - | Work on different project |
 | `--shell` | System | - | - | Interactive bash shell |
-| `--mcp-auth` | Auth | - | - | OAuth an MCP server (OpenCode, Linux only) |
+| `--mcp-auth` | Auth | - | - | OAuth an MCP server (OpenCode and OpenCode V2, Linux only) |
 | `--check-requirements` | System | - | - | Verify system requirements |
 | `--reviewer <cli>` | Review | - | - | Attach a second assistant (`codex` or `claude`) that reviews your plans and code — see [AUTOREVIEW.md](AUTOREVIEW.md) |
 | `--reviewer-image <ref>` | Review | `--reviewer` | - | Image for the preceding `--reviewer` |
@@ -38,13 +42,45 @@ Complete reference for all CLI flags and their interactions.
 | `--disable-exclusions` | System | - | - | Disable mount exclusions |
 | `--codex-sandbox <s>` | Config | - | - | Codex's own sandbox in safe mode for this launch: `auto` (default), `bwrap` or `apparmor` (needs Nyia's AppArmor profile, loaded once with sudo) — see [CONFIGURATION.md](CONFIGURATION.md#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox) |
 | `--hide` | Config | - | - | Keep Nyia's ignore rules in `.git/info/exclude` for this launch (`hide_footprint=local`) |
-| `--web` | System | - | - | `nyia-claude` only: start T3 Code (a web UI, downloaded once from the vendor and checked against a pinned sha256) in the container beside the claude terminal session (T3 stops when claude exits). Needs a current image (session-config 7; rebuild or update), and `--command-mode full` and the default network mode; T3 listens on 127.0.0.1 only and prints a one-time pairing URL |
+| `--default-models` | Config | - | - | `nyia-opencodev2` only: keep OpenCode's own hosted free models for this launch (prompts may go to opencode.ai). Same as `opencode_default_models=true` for one launch; not with `--web`; a denial in your own global `opencode.json` still holds |
+| `--web` | System | - | - | `nyia-claude` and `nyia-opencodev2` only: start T3 Code (a web UI, downloaded once from the vendor and checked against a pinned sha256) in the container beside the terminal session (T3 stops when the session ends). Needs a current image (session-config 7; rebuild or update), and `--command-mode full` and the default network mode; T3 listens on 127.0.0.1 only and prints a one-time pairing URL |
 | `--force-old-image` | System | - | - | UNSAFE, this launch only: start an image whose `org.nyia.session-config` label is below what this Nyia needs |
+| `--require-audit` | System | - | - | Refuse to launch (exit 76) unless the audit log is ready, also when `audit_log=off` (see [Audit log](AUDIT_LOG.md)) |
 | `--skip-checks` | System | - | - | Skip startup checks |
 | `--verbose, -v` | Output | - | - | Verbose output: same as log level `debug` (see `log_level` in [Configuration](CONFIGURATION.md#log-level-log_level)) |
 | `--help, -h` | Output | - | - | Show help |
 
-*`--image` takes precedence over `--flavor` when both specified.
+`--image` takes precedence over `--flavor` when both specified.
+
+---
+
+## Host commands (`nyia <command>`)
+
+These act on the project or the machine, whatever assistant you use. `nyia <command> --help` and
+`nyia help <command>` print the help of one command; a help request never changes anything.
+
+| Command | What it does |
+|---------|--------------|
+| `nyia list [--compact]` | List the assistants and whether each is configured |
+| `nyia status` | Show the Nyia home, the config directory and the images on this machine |
+| `nyia config <view\|list\|dump\|get\|project\|global>` | Show and set settings: see [Configuration](CONFIGURATION.md) |
+| `nyia exclusions <list\|test\|status\|patterns\|lockdown\|audit>` | Hide files from the assistants: see [Mount exclusions](MOUNT_EXCLUSIONS.md) |
+| `nyia workspace <init\|edit\|status>` | This project's multi-repository workspace: see [Workspace](WORKSPACE.md) |
+| `nyia profile <list\|create>` | List or create profiles: see [Profiles](PROFILES.md) |
+| `nyia plans <migrate\|status\|decisions>` | The plan store of this project |
+| `nyia todo [--write]` | Print the plan inventory, or save it to `.nyiakeeper/todo.md` |
+| `nyia git-history <status\|reconcile\|rebuild>` | Review the assistant's commits under a history cutoff |
+| `nyia addon <list\|show\|run>` | Host add-ons: scripts that run on this machine: see [Add-ons](ADDONS.md) |
+| `nyia audit <show\|verify\|status\|stop>` | The audit log: sealed logs of what the host observed and what an outside program reported (`show --stream <keeper\|automate>`): see [Audit log](AUDIT_LOG.md) |
+| `nyia protected-config <assistant>` | Config files of an assistant that are read-only in sessions |
+| `nyia ps`, `nyia web`, `nyia restart <name\|ID>` | List Nyia's running containers and web UIs; restart a plan sentinel |
+| `nyia update [status\|list\|check\|install]`, `nyia rollback` | Update Nyia Keeper, or go back to the previous install |
+| `nyia completions <bash\|zsh>` | Print the shell completion script |
+| `nyia logo` | Print the logo |
+| `nyia help [command]`, `nyia --version`, `-V` | Help, and the installed version |
+
+Global options go before the command: `--path <dir>` (work on another project: exclusions, plans, todo,
+git-history, workspace, addon), `--verbose`, `-v`.
 
 ---
 
@@ -77,7 +113,7 @@ Every plural command/flag also accepts a singular form, and the common flags hav
 
 ### The rule: `nyia <noun> <verb>` or `nyia-<assistant> --flag`
 
-Where a new command goes (Plan 407):
+Where a new command goes:
 
 1. It acts on the project or the host, the same whatever assistant runs → `nyia <noun> <verb>`
    (`nyia workspace edit`, `nyia exclusions list`, `nyia profile create`).
@@ -110,18 +146,9 @@ Control how Nyia Keeper creates and manages Git branches for your work.
 
 | Flag | Description |
 |------|-------------|
-| `--build-custom-image` | Build with user overlay Dockerfiles |
-| `--base-image <image>` | Override base image for overlay build (dev only). Mutually exclusive with `--flavor` |
-| `--no-cache` | Force rebuild without Docker cache (requires `--build`* or `--build-custom-image`) |
-
-*`--build` and `--base-image` are dev-only and not available in runtime distribution.
-
-**`--base-image`**: Override which image the overlay builds on top of. Useful for testing overlays against locally-built flavor images:
-
-```bash
-# Build overlay on a local flavor image:
-nyia-claude --build-custom-image --base-image nyiakeeper/claude-python:dev-feature
-```
+| `--build-custom-image` | Build one image with your personal and project overlay Dockerfiles; asks `[y/N]` for a new or changed one. Start it with `--flavor custom` |
+| `--egress` | Build the egress-hardened variant (with `--build-custom-image`) |
+| `--no-cache` | Force rebuild without Docker cache (with `--build-custom-image`) |
 
 Overlay Dockerfiles must follow this pattern:
 ```dockerfile
@@ -192,10 +219,13 @@ Semantic code search using local embeddings. Requires Ollama.
 | Flag | Description |
 |------|-------------|
 | `--rag` | Enable RAG codebase search (the MCP server is given to the assistant for this session only: no `.mcp.json`, no project or global config file is written) |
-| `--rag-verbose` | Enable verbose debug logging for RAG indexing |
+| `--rag-verbose` | Enable verbose debug logging for RAG indexing (it also turns `--rag` on) |
 
 The embedding model is the config key `rag_model` (default: `nomic-embed-text`), for example
 `nyia config global rag_model=nomic-embed-text`.
+
+The search index is kept on the host, one per project, in `~/.config/nyiakeeper/data/<project hash>/vector-db/`,
+not in the project; an old `.nyiakeeper/vector-db/` is no longer read and you can delete it.
 
 **Requirements**: Ollama must be installed and running locally.
 
@@ -206,12 +236,23 @@ Manage assistant authentication.
 | Flag | Description |
 |------|-------------|
 | `--login` | Authenticate with the assistant's service |
-| `--force` | Bypass authentication checks (use with `--login`) |
-| `--set-api-key` | Set API key for team plan users (OpenCode) |
-| `--mcp-auth [name]` | Authenticate an OAuth-protected **remote MCP server** (OpenCode; **native Linux only** — see below) |
+| `--force` | Bypass the authentication check of `--login` |
+| `--set-api-key` | Set API key for team plan users (Codex) |
+| `--mcp-auth [name]` | Authenticate an OAuth-protected **remote MCP server** (OpenCode and OpenCode V2; **native Linux only** — see below) |
 | `--profile <name>` | Use a named profile: a separate account. Auth-only (the default) keeps your global skills/agents/rules; a persona has its own. See [Profiles](PROFILES.md). |
 
 #### OAuth MCP servers (`--mcp-auth`) — native Linux only
+
+`nyia-opencodev2 --mcp-auth [name]` takes the same gates and is stricter in four ways. The server must be
+defined in your **global** OpenCode config, the protected file `~/.config/nyiakeeper/protected/opencodev2/opencode.json` (edit it on the host; `nyia protected-config opencodev2` lists the protected files; the copy in `~/.config/nyiakeeper/opencodev2/` has no effect once Nyia has made the protected one): the run has no
+project mounted, so it never reads the project's `opencode.json`, and a name found only there is refused
+before the launch with the line to add to the global file. No value of the project's `creds/env` file
+reaches the run. The token is stored in OpenCode V2's own database (`opencode.db` in its data directory,
+`~/.local/share/opencode/` in the container) for this project under the Nyia home, never in the project,
+and Nyia never reads it. V2's callback is on a random loopback port with the path `/callback`, not port
+19876: a redirect URI registered at a provider as a fixed address will not match. Nyia runs `opencode mcp auth --standalone` with an empty state directory of its own (never the project's): it starts no background service and cannot attach to a server another session started or planted. It starts no server and publishes no port.
+`nyia-opencodev2 --setup` does not exist. The text
+below describes `nyia-opencode`.
 
 A *remote* MCP server (`"type": "remote"`) usually authenticates with OAuth, which needs a browser. The
 assistant runs in a container with no browser, so the flow works like this:
@@ -244,7 +285,7 @@ project instead, put it in that project's own `opencode.json` — and `.gitignor
 rather than something the team should get.
 
 The interactive `opencode mcp add` also offers *Current project*: OpenCode then writes the project's
-`.opencode/opencode.json` itself. Nyia no longer keeps anything there (Plan 393): the `codebase-search`
+`.opencode/opencode.json` itself. Nyia no longer keeps anything there: the `codebase-search`
 server is handed to OpenCode for the session only (`OPENCODE_CONFIG_CONTENT`). A launch removes an old
 Nyia `codebase-search` entry from that file when it has exactly Nyia's shape, and keeps your servers.
 
@@ -422,7 +463,7 @@ be issued to you**. Nothing in the flow announces that; you simply get an auth f
 
 | Assistant | Where the client ID goes | Redirect URI it will use |
 |---|---|---|
-| **OpenCode** (`--mcp-auth`) | `"oauth": {"clientId": …, "clientSecret": …}` in `opencode.json` | `http://127.0.0.1:19876/mcp/oauth/callback` — fixed |
+| **OpenCode** (`--mcp-auth`) | `"oauth": {"clientId": …, "clientSecret": …}` in `opencode.json` | `http://127.0.0.1:19876/mcp/oauth/callback` — fixed (V1 only; OpenCode V2 uses `http://127.0.0.1:<random port>/callback`) |
 | **Claude Code** | `claude mcp add --transport http <name> <url> --client-id <id> [--client-secret]` | `http://localhost:<port>/callback` — port is random unless you pin it with `--callback-port` |
 | **Codex** | `codex mcp add <name> --url <url> --oauth-client-id <id>` | `http://127.0.0.1:<port>/callback/<token>` — **both the port and the path segment are random per run** |
 
@@ -433,7 +474,7 @@ and Claude Code's becomes one as soon as you pass `--callback-port`.
 
 ### Using Claude Code or Codex instead of OpenCode
 
-`--mcp-auth` is implemented for OpenCode only — each CLI has its own flow, and each needs its own
+`--mcp-auth` is implemented for OpenCode and OpenCode V2 only — each CLI has its own flow, and each needs its own
 verification before Nyia claims it works. The other two are reachable through the debug shell:
 
 ```bash
@@ -498,7 +539,7 @@ its own. See [Workspace Mode](WORKSPACE.md) for the conf format and the approval
 | Command | Description |
 |---------|-------------|
 | `nyia workspace init [--path <dir>]` | Write the `workspace.conf` template (refuses a conf with settings) |
-| `nyia workspace edit [--path <dir>]` | Edit in your editor, validate, record your approval (needs a terminal) |
+| `nyia workspace edit [--path <dir>]` | Edit in your editor, validate, record your approval; with no change it asks to approve the file as it is (needs a terminal, exit 77 without one) |
 | `nyia workspace status [--path <dir>]` | Show mode, repositories (`ro`/`rw`), `consolidated` and approval. Read-only |
 | `nyia workspace help` | Show the help |
 
@@ -518,8 +559,8 @@ Nyia's running containers, on the host. Not a Docker CLI: for logs, use `docker 
   `nyiakeeper-`. A name match without the labels shows the role `unlabelled` (an older Nyia, or not Nyia).
 - **Role.** `session`, `shell`, `login`, `reviewer`, `screen-plan`, `screen-review`, `sentinel-watch`,
   `sentinel-gate`, `helper`, `unlabelled`, or `?` for an unknown label value. `screen-plan` and
-  `screen-review` are the two screens of a `--reviewer` launch (Plan 439). Since Plan 439 no launch
-  starts a `sentinel-watch` container.
+  `screen-review` are the two screens of a `--reviewer` launch. No launch starts a `sentinel-watch`
+  container.
 - **Health.** Reviewer: `up`, `gone` (the worker exited), `unknown` (no fresh status, or it cannot be read
   safely), `ambiguous` (several peers of one project and reviewer). Sentinel: the Docker state, for example
   `docker:running`; it does not tell whether the model is alive. Screen: `up`, `screening`, `starting`,
@@ -550,7 +591,7 @@ command is `nyia plans` (plural).
 files directly (a plan's `Status:` line, `decisions.md` entries, the read-only `todo.md`); the host regenerates
 `todo.md` automatically at every launch and after every session. The file formats are the contract:
 [PLAN_FILE_CONTRACT.md](PLAN_FILE_CONTRACT.md). Decisions are recorded by appending an entry to a plan's
-`decisions.md` in that format (the former `nyia plans decision add` command was removed in Plan 337).
+`decisions.md` in that format (the former `nyia plans decision add` command no longer exists).
 Built-in skills are Nyia-owned and refreshed on every upgrade — customize through your own skills, a team
 directory or an overlay, never by editing a shipped copy.
 
@@ -569,8 +610,8 @@ View and manage configuration.
 
 | Flag | Description |
 |------|-------------|
-| `--status` | Show current configuration and overlay status |
-| `--setup` | Run interactive setup wizard |
+| `--status` | Show current configuration, and both overlays: whether each file exists, its path, and whether you approved it |
+| `--setup` | `nyia-opencode` only: run the interactive setup wizard |
 | `--path <dir>` | Work on a different project directory |
 
 ### System Operations
@@ -580,10 +621,11 @@ System-level operations.
 | Flag | Description |
 |------|-------------|
 | `--shell` | Open interactive bash shell in container |
-| `--check-requirements` | Verify Docker and system requirements: Git, Docker, project permissions, disk space, and, when codex is in the launch (main assistant or `--reviewer`), whether codex can use its sandbox on this host (Plan 442; see [Configuration](CONFIGURATION.md#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox)). Takes the launch's own `--reviewer`, `--command-mode` and `--codex-sandbox` |
+| `--check-requirements` | Verify Docker and system requirements: Git, Docker, project permissions, disk space, and, when codex is in the launch (main assistant or `--reviewer`), whether codex can use its sandbox on this host (see [Configuration](CONFIGURATION.md#codex-on-hosts-that-restrict-user-namespaces-codex_sandbox)). Takes the launch's own `--reviewer`, `--command-mode` and `--codex-sandbox` |
 | `--disable-exclusions` | Disable mount exclusions (mount everything) |
 | `--hide` | Hide Nyia's footprint for this launch: ignore rules go to `.git/info/exclude`, not `.gitignore` (see [Configuration](CONFIGURATION.md#hiding-nyias-footprint-hide_footprint)) |
-| `--web` | `nyia-claude` only: start T3 Code (web UI) beside the claude terminal session (needs an image with session-config 7). `--command-mode full` and the default network mode are required in this version; loopback only, one-time pairing URL printed by T3 |
+| `--default-models` | `nyia-opencodev2` only: keep OpenCode's own hosted free models for this launch (prompts may go to opencode.ai); a launch line says so (see [Configuration](CONFIGURATION.md#which-models-a-session-gets)) |
+| `--web` | `nyia-claude` and `nyia-opencodev2` only: start T3 Code (web UI) beside the terminal session (needs an image with session-config 7). `--command-mode full` and the default network mode are required in this version; loopback only, one-time pairing URL printed by T3 |
 | `--skip-checks` | Skip startup requirement checks |
 | `--force-old-image` | UNSAFE, this launch only: start an image older than this Nyia needs (its `org.nyia.session-config` label is too low). It prints every guard the image lacks: below 3 the placeholder guard does not run, so placeholder commits are **not** blocked; below 4 workspace members lose their git protection. A command-line flag only: no config file can set it. An image with no valid label is still refused. The real fix is the rebuild command the refusal prints. |
 
@@ -607,10 +649,8 @@ Errors and security notices print at every level. See [Configuration](CONFIGURAT
 | If you use... | You must also use... | Reason |
 |---------------|---------------------|--------|
 | `--create` | `--work-branch` | `--create` specifies what to create |
-| `--no-cache` | `--build`* or `--build-custom-image` | Cache bypass applies to builds |
-| `--base-image` | `--build-custom-image` | Base image override applies to custom builds |
-| `--rag-verbose` | `--rag` | Verbose mode for RAG |
-| `--force` | `--login` | Force applies to login |
+| `--no-cache` | `--build-custom-image` | Cache bypass applies to builds |
+| `--egress` | `--build-custom-image` | The egress variant is a build option |
 
 ### Precedence Rules
 
@@ -619,11 +659,11 @@ Errors and security notices print at every level. See [Configuration](CONFIGURAT
 | `--image` + `--flavor` | `--image` | Custom image overrides flavor |
 | `--work-branch` + `--base-branch` | Both apply | Creates/switches work branch from base |
 
-### Mutually Exclusive
+### Implied
 
-| Flag A | Flag B | Reason |
-|--------|--------|--------|
-| `--base-image` | `--flavor` | Base image override replaces flavor selection |
+| Flag | Also turns on | Reason |
+|------|---------------|--------|
+| `--rag-verbose` | `--rag` | Verbose RAG logging needs RAG |
 
 ### Compatible Combinations
 
@@ -634,8 +674,8 @@ nyia-claude
 # Work branch from specific base
 nyia-claude --work-branch feature/x --create --base-branch develop
 
-# RAG with verbose output (the model is the rag_model config key)
-nyia-claude --rag --verbose
+# RAG with debug logging of the indexing (the model is the rag_model config key)
+nyia-claude --rag --rag-verbose
 
 # Flavor with prompt
 nyia-claude --flavor python
@@ -761,7 +801,7 @@ Manage Nyia Keeper installation updates and rollbacks.
 | `nyia update list` | Show available channels (latest, alpha, beta) and recent releases |
 | `nyia update check` | Manual check for updates, shows release notes if available |
 | `nyia update install [target]` | Install update by channel name (`alpha`, `beta`, `latest`) or version tag |
-| `nyia update rollback` | Rollback to previous version (same as `nyia rollback`) |
+| `nyia update rollback` | Rollback to previous version (same as `nyia rollback`). It changes only the files Nyia installed in `~/.local/bin`; up to beta.27 it deleted the others too, so update before you use it |
 | `nyia update help` | Show update subcommand help |
 
 ### Channel Management
@@ -777,13 +817,6 @@ Switch channels with:
 nyia update install beta      # Switch to beta channel (default)
 nyia update install latest    # Switch to latest (stable) channel
 ```
-
-> **Beta availability (fail-closed by absence):** `beta` is a first-class channel
-> name, but the channel manifest carries no `beta` entry until the first beta
-> release is cut. Until then, `nyia update install beta` prints a clear
-> "beta is not available yet" message and exits non-zero — it **never** silently
-> falls back to the stable (`latest`) channel. `nyia update list` shows `beta`
-> with an availability marker.
 
 ### Backward Compatibility
 
@@ -838,16 +871,21 @@ eval "$(nyia completions zsh)"
 
 | Context | Completions |
 |---------|-------------|
-| `nyia <TAB>` | `config`, `exclusions`, `profile`, `git-history`, `plans`, `todo`, `update`, `list`, `status`, `clean`, `completions`, `rollback`, `logo`, `help` |
+| `nyia <TAB>` | every host command (see the table above), `help`, and the global options |
+| `nyia help <TAB>` | the command names |
 | `nyia config <TAB>` | `view`, `list`, `dump`, `get`, `project`, `global`, `help` |
-| `nyia config project <TAB>` | `--yes`, `log_level=critical`, `log_level=warning`, `log_level=debug` |
-| `nyia exclusions <TAB>` | `list`, `test`, `status`, `patterns`, `lockdown`, `help` |
+| `nyia config project <TAB>` | `--yes` and every config key; after `key=` the values of a key that has a fixed list |
+| `nyia config get <TAB>` | every config key, `--assistant`, `--show-origin` |
+| `nyia plans <TAB>` | `migrate`, `status`, `decisions`, `help` |
+| `nyia todo <TAB>`, `nyia list <TAB>` | `--write`, `--compact` |
+| `nyia exclusions <TAB>` | `list`, `test`, `status`, `patterns`, `lockdown`, `audit`, `help` |
 | `nyia exclusions list <TAB>` | `--recreate`, `--deep`, `--help` |
+| `nyia exclusions audit <TAB>` | `--path`, `--help` |
 | `nyia update <TAB>` | `status`, `list`, `check`, `install`, `rollback`, `help` |
 | `nyia completions <TAB>` | `bash`, `zsh` |
 | `nyia-claude <TAB>` | All runtime flags (`--status`, `--login`, `--shell`, `--rag`, etc.) |
 
-All `nyia-*` assistant commands (`nyia-claude`, `nyia-codex`, `nyia-opencode`, `nyia-vibe`) share the same flag completions.
+All `nyia-*` assistant commands (`nyia-claude`, `nyia-codex`, `nyia-opencode`, `nyia-opencodev2`, `nyia-vibe`) share the flag completions.
 
 ### Subcommand
 
