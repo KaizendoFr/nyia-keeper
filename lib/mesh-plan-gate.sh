@@ -265,7 +265,7 @@ mesh_plan_gate_remedy() {
     if root=$(_mpg_checkout_root); then
         printf 'rebuild it from this checkout: %s' "$(mesh_plan_gate_build_hint "$(mesh_plan_gate_image 2>/dev/null || printf '%s' "$MPG_IMAGE_DEFAULT")")"
     else
-        printf 'run nyia update: the sentinel image released with your nyia version is pulled automatically (or build it from a Nyia Keeper source checkout (docker/sentinel/) and set NYIA_SENTINEL_IMAGE)'
+        printf 'run nyia update: the sentinel image released with your nyia version is pulled automatically'
     fi
 }
 

@@ -4,8 +4,7 @@ Run AI coding agents on your machine — **without handing them your secrets.** 
 your project inside a Docker container, but **sensitive files (`.env`, `*.key`, `id_rsa`, `.ssh/`,
 `.aws/`, `credentials.*`, …) are auto-detected and kept out of its reach** by default, you **share only
 what you choose**, and it's **git-safe by default** (work branches + protected-branch guards). On top of
-that, a repeatable **plan → review → implement → checkpoint** workflow so agents run on a process, not on
-vibes.
+that, a repeatable **plan → review → implement → checkpoint** workflow.
 
 This isn't VM-grade escape isolation — Docker's own Sandboxes do microVMs if that's what you need. Nyia
 is about **controlling what the AI sees and can touch on your machine**, with opinionated safe defaults.
@@ -13,16 +12,16 @@ is about **controlling what the AI sees and can touch on your machine**, with op
 > A personal project, shared as-is. I build it for myself and use it daily — Claude Code day
 > to day (also Codex, opencode, vibe).
 
-<!-- Demo GIFs rendered from docs/demo/*.tape (Plan 311); ship to the public repo via dist/runtime. -->
+<!-- Demo GIFs rendered from docs/demo/*.tape; ship to the public repo via dist/runtime. -->
 ![Nyia Keeper: a project's .env, id_rsa and .aws/ credentials are listed as excluded from the agent's reach while normal files stay readable](docs/demo/nyia-secrets.gif)
 
 ## What you get
 
 - **Your secrets stay yours.** `.env`, keys, `id_rsa`, `.ssh/`, `.aws/`, `credentials.*` and more are
   excluded from the container mount by default and replaced with a read-only placeholder — the agent
-  literally can't read them. Tune it per project (`!.env.example` to keep one visible).
+  can't read them. Tune it per project (`!.env.example` to keep one visible).
 - **Git-safe by default.** Runs inside a Git repo. Nyia asks for a work branch when you launch on a protected branch. It checks once, at launch.
-- **A workflow, not vibes.** `make-a-plan → plan-review → implement → code-review → checkpoint`, with the
+- **A reviewed workflow.** `make-a-plan → plan-review → implement → code-review → checkpoint`, with the
   plan and context kept in the repo, so the next session resumes exactly where the last one stopped.
 
   ![The reviewed workflow ships in the box: nyia-claude --list-skills shows plan-review, implement-plan, code-review, make-a-plan and more](docs/demo/nyia-workflow.gif)

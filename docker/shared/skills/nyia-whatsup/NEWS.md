@@ -2,6 +2,12 @@
 
 What is new for you, newest release first. 3 to 6 lines per release. Full list: `CHANGELOG.md` of the project.
 
+## 0.1.0-beta.31
+
+- **Stronger containers**: a session can no longer gain root's powers inside its container, and it may run at most 4096 processes and threads. A very large parallel build that reaches the limit needs fewer jobs.
+- **Codex has a system call filter again**: as a reviewer, a screen or a normal session. There is nothing to set.
+- **`restrict-local` needs new images** (firewall version 3), because their start script changed: `nyia update` brings them. If you build your own, build them again with `--egress`.
+
 ## 0.1.0-beta.30
 
 - **Security fix, please update**: a cloned or shared project could run a file of its own on your computer when you launched Nyia in it. It no longer can. The same is fixed in `nyia mesh verify`.

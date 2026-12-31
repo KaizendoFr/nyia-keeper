@@ -14,7 +14,7 @@
 
 # Commands that `nyia help <command>` knows. Sentinel exists in a dev checkout only.
 nyia_help_known_commands() {
-    echo "config list status ps web restart clean exclusions workspace addon audit protected-config mesh profile plans todo git-history update rollback completions logo"
+    echo "config list status ps web restart clean exclusions workspace addon herdr audit protected-config mesh profile plans todo git-history update rollback completions logo"
 }
 
 # True when the arguments ask for help: -h or --help before any "--", or "help" first.

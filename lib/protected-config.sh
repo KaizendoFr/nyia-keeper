@@ -815,8 +815,8 @@ nyia_pc_report() {
     done < <(nyia_pc_inventory "$a"; [[ -d "$store" ]] && nyia_pc_referenced "$a" "$store" "$auth" 2>/dev/null)
     rows="$(nyia_pc_tmpfs_rels "$a" | tr '\n' ' ')"
     [[ -n "$rows" ]] && echo "Fresh and empty at each launch (never shared between sessions): $rows"
-    echo "Still writable by sessions (OWNER-6, open): $(nyia_pc_mixed "$a" | tr '\n' ' ')"
-    echo "Sessions, history and memory: per project, in ${home:-~/.config/nyiakeeper}/projects/<id>/$a/ (Plan 418)"
+    echo "Still writable by sessions: $(nyia_pc_mixed "$a" | tr '\n' ' ')"
+    echo "Sessions, history and memory: per project, in ${home:-~/.config/nyiakeeper}/projects/<id>/$a/"
 }
 
 # nyia_pc_install_shipped_agents <assistant> <auth_dir> <shipped agents base> — the image used to copy its

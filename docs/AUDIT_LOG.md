@@ -16,8 +16,8 @@ organisations, not tools.
 - A second volume, `nyiakeeper-audit-automate`, holds only the socket an outside program writes to. A session never
   mounts it either.
 - Two streams. `keeper`: the host (the launcher) sends every record; a session writes nothing. `automate`: an outside
-  program such as nyia-automate sends them. `keeper` is what the host saw, `automate` is what that program said (the
-  format: [AUTOMATE_CONTRACT.md](AUTOMATE_CONTRACT.md), section 11). Each stream has its own key, seal and logs.
+  program such as nyia-automate sends them. `keeper` is what the host saw, `automate` is what that program said.
+  Each stream has its own key, seal and logs.
 - One log file per month and stream (UTC). An older `audit.log` stays the first part of `keeper`. `show`, `verify` and
   `status` join the files by the record numbers, so a clock set back over a month change does no harm. Nothing is
   deleted or compressed.
@@ -90,7 +90,7 @@ stops or its image changes. Replacing it keeps the volume, the history and the s
 
 A read puts its copy and the decrypted text in a temporary Docker volume, removed at the end. So a read needs, for a
 moment, free disk space in Docker's storage of up to twice the size of the log. A large log takes time (about 20 s
-for `verify` and `status` and 60 s for `show` at 200 MB on the test machine), and a launch that starts meanwhile
+for `verify` and `status` and 60 s for `show` at 200 MB), and a launch that starts meanwhile
 waits up to 20 seconds for the audit lock, then treats the audit as not ready.
 
 ## FAILED, or could not run
@@ -152,7 +152,7 @@ is gone.
   by someone who cannot recompute the seal. V1 has no anchor outside the volume. A cut tail is detected only
   while the seal file is intact. The untrusted party here is the AI CLI in the box, which cannot reach the volume.
 - **A project whose own configuration mounts Docker's storage directory can reach the volume.** Project
-  configuration wins (owner rule): Nyia prints one fact line, writes an `audit-exposed` record before the
+  configuration wins: Nyia prints one fact line, writes an `audit-exposed` record before the
   session starts, and, with `--require-audit`, refuses the launch. A mount of the Docker socket (`/run`,
   `/var/run`, `docker.sock`) counts too: through it a container can start its own run on the volume.
 - Only the usual Docker socket paths count as exposure (`/run/docker.sock`, `/var/run/docker.sock`). A rootless

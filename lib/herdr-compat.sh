@@ -12,6 +12,7 @@
 #   nyia_herdr_active                              0 when HERDR_ENV=1 and HERDR_PANE_ID has Herdr's shape
 #   nyia_herdr_agent_name <assistant>              prints the name Herdr knows, or nothing
 #   nyia_herdr_run_client <name> <command...>      runs the client with HERDR_AGENT=<name> for it alone
+#   nyia_herdr_app_dir                             prints the folder of the Herdr app (Plan 519)
 
 # nyia_herdr_active - R1, the one activation rule. LC_ALL=C because a bracket
 # range such as [0-9] can match other digits under a UTF-8 collation.
@@ -19,6 +20,12 @@ nyia_herdr_active() {
     local -x LC_ALL=C
     [[ "${HERDR_ENV:-}" == 1 ]] || return 1
     [[ "${HERDR_PANE_ID:-}" =~ ^w[0-9]{1,4}:p[0-9]{1,4}$ ]]
+}
+
+# nyia_herdr_app_dir - Plan 519 R4: where the Herdr APP (herdr-app, not the terminal program above) keeps
+# its files. The same rule as its own app_dir() (src/mods.rs, 0.1.21): an empty variable counts as unset.
+nyia_herdr_app_dir() {
+    printf '%s\n' "${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/herdr-app}"
 }
 
 # nyia_herdr_agent_name <assistant> - R2: the name Herdr knows. An assistant it does not know gets none.

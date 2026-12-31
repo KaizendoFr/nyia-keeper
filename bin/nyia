@@ -522,6 +522,16 @@ case "${1:-help}" in
         handle_addon_command "$@"
         exit $?
         ;;
+    herdr)
+        # The menu of the Herdr app (Plan 519). Handler lives in the shipped lib, shared with bin/nyia.
+        shift
+        script_dir_real="$(dirname "$(realpath "$0")")"
+        _hdc_lib="$script_dir_real/../lib/herdr-commands.sh"
+        [[ -f "$_hdc_lib" ]] || _hdc_lib="$script_dir_real/../lib/nyiakeeper/herdr-commands.sh"
+        if [[ -f "$_hdc_lib" ]]; then source "$_hdc_lib"; else echo "Error: herdr-commands library not found" >&2; exit 1; fi
+        handle_herdr_command "$@"
+        exit $?
+        ;;
     audit)
         # The audit log (Plan 461): show, verify, status, stop. Handler lives in the shipped lib, shared with bin/nyia.
         shift
@@ -645,6 +655,7 @@ case "${1:-help}" in
         echo "  nyia todo [--write]         # Print the generated plan inventory"
         echo "  nyia git-history <command>  # Review the assistant's commits under a history cutoff"
         echo "  nyia addon <command>        # Host add-ons: list, show, run team and own scripts"
+        echo "  nyia herdr setup            # Add your assistants to the menu of the Herdr app"
         echo "  nyia audit <command>        # The audit log: show, verify, status, stop"
         echo "  nyia protected-config <a>   # Config files of an assistant that are read-only in sessions"
         echo "  nyia update <subcommand>    # Update management"

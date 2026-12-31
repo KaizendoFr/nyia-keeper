@@ -78,7 +78,6 @@ nav:
       - Use Nyia Keeper in Herdr: HERDR.md
       - Share a workspace with your team: SHARE_WORKSPACE.md
       - Output style and accessibility: OUTPUT_STYLE.md
-      - Talk-to-me rules (copy them): TALK_TO_ME_RULES.md
       - Mount Exclusions: MOUNT_EXCLUSIONS.md
       - Flavors & Overlays: USER_GUIDE_FLAVORS_OVERLAYS.md
       - Git History Cutoff: GIT_HISTORY_CUTOFF.md
@@ -107,5 +106,6 @@ exclude_docs: |
   IMAGE_NAMING.md
   flavor-system.md
   AUTOMATE_CONTRACT.md
+  TESTING_E2E.md
   MESH.md
   requirements.txt

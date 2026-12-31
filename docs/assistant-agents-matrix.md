@@ -13,7 +13,7 @@ Nyia provides two optional flags for agent persona management:
 | `--agent <name>` | Select an agent persona for the session |
 | `--list-agents` | List available agent personas (host-side discovery) |
 
-Project-shared agents (`.nyiakeeper/shared/agents/`) are staged per session in the container (Plan 393):
+Project-shared agents (`.nyiakeeper/shared/agents/`) are staged per session in the container:
 Claude gets them through `--add-dir`, OpenCode through `OPENCODE_CONFIG_DIR` (unless you set it); vibe and
 codex get none. Nothing is copied into the project.
 
@@ -101,9 +101,9 @@ If the persona you select from `~/.vibe/agents/` has `[prompt]` and no `instruct
 
 **Agent paths:**
 - Global: `~/.vibe/agents/*.toml` (mounted from host config)
-- Config: the global `~/.vibe/config.toml`. Since Plan 393 Nyia gives vibe a session `VIBE_HOME` in the
+- Config: the global `~/.vibe/config.toml`. Nyia gives vibe a session `VIBE_HOME` in the
   container (links to the global entries; trust, history, worktrees and logs in the project's own folder,
-  `/data/vibe`, Plan 418; old logs stay in `.nyiakeeper/vibe/logs` and can be deleted by hand); a `/config` change is copied back to the global file at exit when nobody else
+  `/data/vibe`; old logs stay in `.nyiakeeper/vibe/logs` and can be deleted by hand); a `/config` change is copied back to the global file at exit when nobody else
   changed it meanwhile (else a `config.toml.conflict-<time>-<pid>` copy). The copy-back cannot tell who made
   a change: an edit the agent makes during the session (through `/config` or by rewriting `config.toml` or
   `.env`) reaches the global vibe dir too, as it did when these files were linked there directly.
@@ -112,7 +112,7 @@ If the persona you select from `~/.vibe/agents/` has `[prompt]` and no `instruct
 
 ---
 
-## Models of the shipped personas and subagents (Plan 454)
+## Models of the shipped personas and subagents
 
 The goal is cost: work that needs no heavy reasoning runs on a cheaper model. Every shipped Claude persona file has a
 `model:` line. The line is only a default: a skill or a call that names a model overrides it.
@@ -129,8 +129,7 @@ The goal is cost: work that needs no heavy reasoning runs on a cheaper model. Ev
 Rules: `haiku` for lookups, rendering and formatting; `sonnet` for reading, gathering, tests, self-check, plan
 implementation and most reviews; `opus` or `fable` only for security, architecture and final arbitration. A floor
 always wins over the tier rule, and a reviewer never runs on the session's own model. The block "Subagent models" in
-the system prompt tells the assistant the same, and a test fails when a security, architecture or tests persona
-lists a lower model. Nyia does not intercept spawn calls: the floors are rules in files plus that test.
+the system prompt tells the assistant the same. Nyia does not intercept spawn calls: the floors are rules in files.
 Leave `CLAUDE_CODE_SUBAGENT_MODEL` unset: whether it overrides a model named in a call is NOT verified, and it could
 defeat a floor.
 

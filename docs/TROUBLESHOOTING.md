@@ -53,7 +53,7 @@ Desktop / WSL2 it refuses with a clear message. Set `network_egress_policy=off` 
 ## restrict-local stops with "cannot resolve allowlist host 'sidecar'"
 
 Under `network_egress_policy=restrict-local` the firewall refuses to start when an allowlist line names a host
-that this machine cannot resolve. Before Plan 442 the installer copied an example with one active line,
+that this machine cannot resolve. An older installer copied an example with one active line,
 `tcp sidecar 2222`, to your global allowlist. A fresh install no longer does: that line is now a comment.
 
 An existing install keeps its file. Look for the line in the three allowlist files (all are merged):
@@ -74,7 +74,9 @@ output shows one of:
 | Message | Cause | Fix |
 |---|---|---|
 | `bwrap: Failed to make / slave: Permission denied` | Docker's default AppArmor profile (no user namespace mounts) | install Nyia's profile once with the two lines that `nyia-codex --check-requirements` prints (a no-clobber copy to `/etc/apparmor.d/`, then a load checked against Nyia's sha256; see CONFIGURATION.md, "Codex on hosts that restrict user namespaces"), then relaunch (`codex_sandbox=auto` uses it) |
-| `bwrap: No permissions to create new namespace` | Docker's default seccomp filter (a custom launch without Nyia's seccomp relaxation) | launch through `nyia-codex`, which relaxes seccomp for Codex's sandbox |
+| `bwrap: No permissions to create new namespace` | Docker's default seccomp filter (a custom launch without Nyia's filter for Codex) | launch through `nyia-codex`, which gives Codex's sandbox the calls it needs |
+| `the system call filter for Codex is missing or cannot be read` | the Nyia install lost `docker/codex/seccomp/nyia-codex.json` | install Nyia Keeper again |
+| `Resource temporarily unavailable` or `can't start new thread` in a very large build | the limit of 4096 processes and threads per container | lower the number of parallel jobs of the build |
 | `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` | AppArmor `unconfined`: the host's `unprivileged_userns` profile drops the capabilities | same as the first row: Nyia's profile |
 
 Or run `--command-mode full` (no Codex sandbox, no prompts; the Nyia container stays around the session).
@@ -84,7 +86,7 @@ warning (`reviewer-command-blocked`).
 
 ## "Codex prerequisite: FAIL" before the launch
 
-Since Plan 442 the requirements check says it before any container starts. It runs when codex is in the launch
+The requirements check says it before any container starts. It runs when codex is in the launch
 (the main assistant, or a `--reviewer`) and codex needs its sandbox. `nyia-<assistant> --check-requirements`, with
 the same `--reviewer`, `--command-mode` and `--codex-sandbox` flags as your launch, shows the same result.
 
@@ -136,9 +138,7 @@ install proceeds with a warning. If you need an exact old version, pin the image
 ## I installed a specific version but got a different one
 
 Up to and including v0.1.0-beta.12, downloading a release's own installer
-(`releases/download/<tag>/install.sh`) ignored that tag and installed the newest release — the
-pipeline's global placeholder substitution rewrote the guard that was meant to detect an
-*unreplaced* placeholder, so the check was always true and the pinned tag was discarded.
+(`releases/download/<tag>/install.sh`) ignored that tag and installed the newest release.
 
 Check what you actually have with `nyia update status`. To install a specific version reliably on
 any build, name it explicitly:
@@ -163,5 +163,5 @@ A timeout or an authentication error does not trigger the fallback either — on
 
 ## `--list-images` says "No images found" but the assistant runs
 
-Fixed in Plan 344: the listing only matched locally built images (`nyiakeeper/<name>`), never the
+Fixed: the listing of an older version only matched locally built images (`nyiakeeper/<name>`), never the
 published ones (`ghcr.io/kaizendofr/nyiakeeper-<name>`). Update to a build that includes the fix.

@@ -113,7 +113,7 @@ never downloads it. For an image on Docker Hub, give the full name: `--image doc
 This creates a project-scoped image named `nyiakeeper/claude-custom-{project}` (e.g., `nyiakeeper/claude-custom-my-app`).
 If only a user overlay exists (no project overlay), the global name `nyiakeeper/claude-custom` is used instead.
 
-**No build context (Plan 388).** Every overlay build gets its Dockerfile on stdin, with no files. So
+**No build context.** Every overlay build gets its Dockerfile on stdin, with no files. So
 `COPY` or `ADD` of a local file fails; Nyia then prints one hint line. Download what you need in a `RUN`
 step instead. `COPY --from=<image>` and `ADD` of a URL still work.
 

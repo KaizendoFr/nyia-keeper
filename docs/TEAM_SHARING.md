@@ -13,7 +13,7 @@ sync however you like (git, Dropbox, NFS, a symlink — your choice). Nyia only 
 `git pull` is where you *see the diff* before new team content reaches your assistants — a deliberate
 human checkpoint.
 
-**Trust model (honest).** Shared team content is a **trust decision**, the same as trusting any shared
+**Trust model.** Shared team content is a **trust decision**, the same as trusting any shared
 codebase you point an AI tool at: a teammate with write access can add content, and no tool can tell you
 in advance whether that content is well-intentioned — this is the git-shared-repo + AI threat model, not
 something specific to Nyia. What Nyia *does* protect against, today, is the **propagation mechanism** being
@@ -73,8 +73,7 @@ global skills directory at launch.
 ### Precedence matrix per assistant
 
 When two copies of a skill share a NAME, each assistant decides which one it shows. Measured on 2026-10-31
-(claude 2.1.289, codex-cli 0.160.1, opencode 1.18.34: Plan 393 spike S1; vibe 3.0.4: Plan 393 follow-up, in a
-real session):
+(claude 2.1.289, codex-cli 0.160.1, opencode 1.18.34, vibe 3.0.4):
 
 | Assistant | Built-in `nyia-*` and team/user copies (global skills dir) | Project-shared (`.nyiakeeper/shared/skills`, staged) | Project's own (`.<cli>/skills`, `.agents/skills`) | Same name in several places |
 |---|---|---|---|---|
@@ -127,8 +126,44 @@ For agents and prompts, Nyia resolves the sources in this order (higher wins):
 4. Global user      (~/.config/nyiakeeper/skills/, etc.)
 ```
 
-Team resources shadow global user resources (no-clobber copy). For SKILLS the assistant itself decides
-between same-name copies: see the precedence matrix above, and prefer distinct names.
+Between the team's version and your own of the same name in `~/.config/nyiakeeper/skills/` or `agents/`, **yours
+wins** (see below). For SKILLS the assistant itself decides between same-name copies in different places: see the
+precedence matrix above, and prefer distinct names.
+
+## Updates: the team folder is the source
+
+Change a skill or persona **in the team folder**. Each computer gets the new version at its next launch, once the
+folder is synced. What an assistant uses is only a copy, and a change made in the copy is overwritten.
+
+Where things are, on each computer (`<nyia>` = `~/.config/nyiakeeper`):
+
+| Shared item | Place | Follows the team folder |
+|---|---|---|
+| Skills | `<nyia>/protected/<assistant>/skills/` | at each launch |
+| Personas (`agents/`, not for Codex) | `<nyia>/protected/<assistant>/agents/` | at each launch |
+| Prompts | no copy: read from the team folder | at each launch |
+| [Add-ons](ADDONS.md) | a private copy that you approved | after you approve the new version |
+
+With a named [profile](PROFILES.md): `<nyia>/protected/profiles/<profile>/<assistant>/`. Sessions see these folders
+read-only.
+
+**To have your own version**, put a skill or persona of the same name in `<nyia>/skills/` or `<nyia>/agents/` (a persona
+profile: in its own folder). It wins. To go back to the team's, remove it there and in the place above.
+
+Nyia warns, by name, when:
+
+| Case | Which one is used |
+|---|---|
+| A team copy differs from the team folder (an update, or a local change) | The team's version replaces it |
+| You have your own version, in your folder or put by hand in the place above | Yours, at each launch with a warning |
+| The team has a skill or persona with the name of a built-in one | The team's, at each launch with a warning |
+
+A persona that is not what Nyia wrote is saved first, in `<nyia>/protected-backup/team-<time>/agents/`, and the warning
+names the file. A changed copy of a skill is not saved.
+
+Limits: a skill or persona removed from the team folder stays on each computer until you delete it there. A copy made by
+a version of Nyia before this rule counts as your own: delete it once to get the team's.
+The same goes for a built-in persona copied by an older Nyia whose text has changed since.
 
 ## Configuration
 
@@ -165,7 +200,7 @@ This shows:
   each file is read from the team directory without following a link, so an item swapped for a link after
   the check (for example by a session, when the team directory sits inside a project you opened in a box)
   is refused too. The team directory's own path, as set in your global `nyia.conf`, is trusted.
-- **Links: what Nyia copies at launch** (Plan 405). This applies to user, team and built-in skills and agents.
+- **Links: what Nyia copies at launch**. This applies to user, team and built-in skills and agents.
 
   | Item | Result |
   |---|---|

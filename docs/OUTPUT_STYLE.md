@@ -1,7 +1,7 @@
 # Output style and accessibility
 
-Nyia tells every assistant to answer in a fixed, short, explicit style. It suits all developers, is
-neurodivergent-compatible, and is restful for everyone.
+Nyia tells every assistant to answer in a fixed, short, explicit style. It was written for readers
+who lose the thread in long answers (ADHD, dyslexia, tired or hurried people).
 
 ## What you get
 
@@ -90,6 +90,26 @@ For a tone or dialect the list does not have, write it in a prompt override file
 | Automated review prompts | They use their own fixed prompts, without this style |
 
 Prompt override files cannot remove the style. It is Nyia's base behaviour, not a security rule.
+
+## Use the same rules in another AI tool
+
+[Download the rules as a plain-text file](talk-to-me-rules.txt) and paste them into one of these places. The file
+holds this style without the parts that need Nyia Keeper, and two more rules: inference labels and "Coming back".
+It is a style we use, not a tested treatment.
+
+| Tool | Where | Source |
+|---|---|---|
+| Claude Code, always on | Save as a custom output style: `~/.claude/output-styles/talk-to-me.md` (user) or `.claude/output-styles/talk-to-me.md` (project), with frontmatter `name`, `description`, `keep-coding-instructions: true`. Then run `/output-style talk-to-me` or pick it in `/config`. Restart Claude Code after creating the file. | https://code.claude.com/docs/en/output-styles |
+| Claude Code, per project | Paste into `CLAUDE.md` (project) or `~/.claude/CLAUDE.md` (user). | https://code.claude.com/docs/en/memory |
+| Claude.ai | Settings, then "Your Claude" (older layout: "Account"), field "Instructions" (profile preferences, applies to all chats). | https://support.claude.com/en/articles/10185728-understanding-claude-s-personalization-features |
+| ChatGPT | Web and desktop: Settings, Personalization, "Custom Instructions" box. Mobile: Settings, Customize ChatGPT. | https://help.openai.com/en/articles/8096356-custom-instructions-for-chatgpt |
+| Codex CLI | Paste into `~/.codex/AGENTS.md` (global) or `AGENTS.md` in the repo root (project). Closer files override earlier ones. Default limit: 32 KiB combined. | https://developers.openai.com/codex/guides/agents-md (redirects to learn.chatgpt.com/docs/agent-configuration/agents-md) |
+
+
+Tip: if the full text feels too long, start with the "Rules" section alone.
+
+The text of that file is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): copy, adapt and
+share it, also commercially, with credit to Nyia Keeper. The rest of Nyia Keeper keeps its own licence.
 
 ## Limits
 

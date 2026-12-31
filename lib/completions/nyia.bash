@@ -17,7 +17,7 @@ _nyia() {
     _init_completion || return
 
     # Top-level subcommands
-    local commands="config exclusions workspace addon audit protected-config profile git-history plans todo update list status ps web restart clean completions rollback logo help"
+    local commands="config exclusions workspace addon herdr audit protected-config profile git-history plans todo update list status ps web restart clean completions rollback logo help"
 
     # Global flags
     local global_flags="--help --verbose --version -V --path"
@@ -108,6 +108,10 @@ _nyia() {
             elif [[ "$cword" -eq 3 && ( "${words[2]}" == run || "${words[2]}" == show ) ]]; then
                 COMPREPLY=($(compgen -W "$(nyia addon list 2>/dev/null | cut -f1 | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$')" -- "$cur"))
             fi
+            ;;
+        herdr)
+            # Plan 519: the menu of the Herdr app
+            [[ "$cword" -eq 2 ]] && COMPREPLY=($(compgen -W "setup help" -- "$cur"))
             ;;
         audit)
             # Plan 461: the audit log

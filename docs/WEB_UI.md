@@ -101,6 +101,6 @@ Measured limits of OpenCode V2 in the web UI:
 - The first message of a chat is sent to the model to write the title.
 - A model provider that your own project config defines behaves as in a plain `nyia-opencodev2` launch: Nyia
   turns off only the built-in hosted provider, and does not ask for approval of providers your project defines.
-- Network: host networking restricts nothing outbound. The check made on the VM is a measurement of sampled
-  flows (start, pairing, project add, one browser chat turn, one CLI thread), not a guarantee. It showed no
-  destination beyond what a plain launch also contacts; the offline run and the normal-network run are reported separately.
+- Network: host networking restricts nothing outbound. In sampled runs (start, pairing, project
+  add, one browser chat turn, one CLI thread) it contacted no destination beyond those of a plain launch. That is
+  a measurement, not a guarantee.

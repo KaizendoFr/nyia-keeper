@@ -1079,5 +1079,5 @@ nyia_pt_overlay_hint() {
     local -x LC_ALL=C
     grep -Eiq '^[[:space:]]*(COPY|ADD)[[:space:]]' "$1" 2>/dev/null || return 0
     grep -Ei '^[[:space:]]*(COPY|ADD)[[:space:]]' "$1" | grep -Eiv -- '--from=|[[:space:]](https?|git)://' | grep -q . || return 0
-    echo "Nyia Keeper: overlays are built without a build context (Plan 388): COPY/ADD of local files is not supported; download in a RUN step instead (COPY --from=<image> and remote ADD URLs still work)" >&2
+    echo "Nyia Keeper: overlays are built without a build context: COPY/ADD of local files is not supported; download in a RUN step instead (COPY --from=<image> and remote ADD URLs still work)" >&2
 }

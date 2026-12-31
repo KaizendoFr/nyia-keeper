@@ -58,8 +58,4 @@ separate knob from the box above: off by default (turning it on for everyone wou
 run), and currently Linux-only.
 
 → [Network Egress](NETWORK_EGRESS.md)
-
-## In one line
-
-A box for powerful AI CLIs, whose contents you curate, that forces you to keep everything in git.
 Everything else Nyia does is in service of those three.

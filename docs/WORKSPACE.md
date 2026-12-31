@@ -252,12 +252,12 @@ No state is moved or merged.
   workspace (an `rw+local` member that is itself a workspace root, for example). Its inner members get no
   protection from the outer launch.
 
-**Known gap, for every mask** (owner decision): Nyia checks each hidden path on the host, then Docker mounts
+**Known gap, for every mask**: Nyia checks each hidden path on the host, then Docker mounts
 it a few milliseconds later. A session already running with write access to the repo (a local session of
 that repo, or another workspace that mounts it rw) could swap the path in that window. Measured with
 Docker 29 and runc 1.4: a link there is resolved inside the container, so it gains nothing outside the box's
 own mounts; the post-session check names a replaced `.nyiakeeper`. Such a session can already write the
-repo's files directly; the approval of every widening value (Plan 388) is the defence for that.
+repo's files directly; the approval of every widening value is the defence for that.
 
 ### Branch Naming
 
@@ -280,7 +280,7 @@ Built-in security exclusions (`.env`, `.key`, `.pem`, etc.) are applied to all m
 ### History
 
 A workspace has its own history. It does not see the history of its member projects. Open a project alone
-to see its history. The workspace's history is keyed by the workspace root (Plan 418). A member's old vibe
+to see its history. The workspace's history is keyed by the workspace root. A member's old vibe
 session logs (`.nyiakeeper/vibe/logs`, `.vibe/logs`) are hidden from the workspace box; you can delete
 them by hand.
 
@@ -298,7 +298,7 @@ them by hand.
 ## Limitations
 
 ### `rw+local` members: what the end-of-session check does not see
-These are known limits, recorded on purpose (owner decision 2026-12-04):
+These are known limits:
 - **A detached session.** After a detach (`ctrl-p ctrl-q`) the container keeps running and keeps its
   record. A new workspace launch of the same root clears the records it finds, that one included, so a
   file the detached session writes after that is not reported.

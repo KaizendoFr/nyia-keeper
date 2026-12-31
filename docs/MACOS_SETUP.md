@@ -79,9 +79,6 @@ export PATH="$HOME/.local/bin:$PATH"
    docker info
    ```
 
-> **Note**: Maintainer packaging scripts (`preprocess-runtime.sh`, `release.sh`, etc.)
-> are Linux-only workflow tools and are not needed on macOS end-user systems.
-
 ## First Run
 
 ```bash
@@ -123,8 +120,7 @@ to reach the CLI's callback, which OpenCode binds to the loopback (`127.0.0.1`) 
 host networking, Docker's port forwarding reaches the container's bridge address rather than its
 loopback, so the code never arrives — and MCP OAuth has no device-code flow to fall back on.
 
-Nyia tells you this rather than failing obscurely. A port relay would fix it; it is unbuilt because
-today's users are on Linux. **If you need it, please open an issue.** MCP servers that need no auth, and
+Nyia tells you this rather than failing obscurely. **If you need it, please open an issue.** MCP servers that need no auth, and
 local (`stdio`) MCP servers such as Nyia's own codebase search, work normally.
 
 ### File Permissions

@@ -13,10 +13,9 @@ in the VM's setup.
 
 | # | What | Status |
 |---|---|---|
-| A0 | The templates: syntax (`bash -n`, `shellcheck`), each default present, the helper's verbs | tested (BATS, `tests/bats/test_test_vm_skill.bats`) |
-| A1 | The firewall rules the script generates | the exact rule set is compared in BATS, and loaded in a scratch network namespace when `nft` exists (skipped otherwise). A manual namespace check on an earlier version of the rules left no transcript; it counts as nothing until the real run (A2) |
-| A2 | A real `vagrant up`, with the checks of the run sequence | done once, 2026-12-25: libvirt (`vagrant-libvirt` 0.12.2, Vagrant 2.4.9), box `alvistack/ubuntu-24.04` 20260108.1.1, on Ubuntu 26.04. That computer was itself a VM. The run found three defects in `provision.sh`; they are fixed, and the checks pass on a new VM and after a reboot |
-| A3 | macOS | not yet |
+| A0 | The templates and the firewall rules the script generates | tested automatically |
+| A1 | A real `vagrant up`, with the checks of the run sequence | done once, 2026-12-25: libvirt (`vagrant-libvirt` 0.12.2, Vagrant 2.4.9), box `alvistack/ubuntu-24.04` 20260108.1.1, on Ubuntu 26.04. The checks pass on a new VM and after a reboot |
+| A2 | macOS | not yet |
 
 VirtualBox and other boxes are not tested: expect small fixes there, and tell us what they were.
 

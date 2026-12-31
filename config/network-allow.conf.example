@@ -1,4 +1,4 @@
-# Nyia Keeper — egress firewall allowlist (Plan 280b)
+# Nyia Keeper — egress firewall allowlist
 #
 # Active ONLY when `network_egress_policy=restrict-local` (see docs/NETWORK_EGRESS.md).
 # Under that policy the assistant has FULL web egress but the local network is denied
@@ -20,7 +20,7 @@
 # An active entry must name a host that THIS machine resolves: under restrict-local the firewall
 # refuses to start ("cannot resolve allowlist host") when a name does not resolve. This file ships
 # with no active entry, so a fresh install gets an empty allowlist.
-# Example (left commented = no entry): SSH to a test sidecar (akopso Plan 58), only where `sidecar` resolves:
+# Example (left commented = no entry): SSH to a test sidecar, only where `sidecar` resolves:
 #   tcp sidecar 2222
 
 # NOTE: a LAN database is NOT listed, so it stays BLOCKED. To deny mysql you do nothing;

@@ -444,7 +444,7 @@ Usage:
         malicious or out of scope?". Runs a container with no network and no mounts; the verdict is
         recorded in this project's review spool. A --reviewer session does not use this sentinel:
         its plans pass the plan screen of each reviewer. Exit 0 = allow, 10 = block, 20 = no verdict. Needs the sentinel image; when it is
-        missing the command prints how to build it.
+        missing the command prints how to get it.
   nyia mesh gate-verify <plan>
         Check the plan's CURRENT content against the recorded verdict. Same exit codes.
   nyia mesh gate-verify --canonical <plan|file>

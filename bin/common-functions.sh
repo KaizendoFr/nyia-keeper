@@ -253,14 +253,29 @@ get_docker_user_args() {
     fi
 }
 
+# The only capabilities the egress start needs once Docker drops them all (Plan 518 R1): apply nft, empty the
+# bounding set, become the mapped user (uid, gid). The screens use the same four (_MESH_SCREEN_EGRESS_CAPS).
+readonly NYIA_EGRESS_START_CAPS="NET_ADMIN SETPCAP SETUID SETGID"
+# Processes and threads together. Highest count measured: 504 (14 test files at once); 4096 is eight times that.
+readonly NYIA_SESSION_PIDS_LIMIT=4096
+
 # get_egress_security_args — extra docker args required ONLY under restrict-local
-# (Plan 280b): NET_ADMIN to apply nft (dropped before the session by the entrypoint)
+# (Plan 280b): the capabilities of the egress start (all dropped before the session by the entrypoint)
 # and disabling IPv6 in the container netns (the firewall is v4; fail-closed if v6
 # can't be disabled is enforced in the entrypoint). Empty on the off path.
 get_egress_security_args() {
     if [[ "${NYIA_EFFECTIVE_EGRESS_POLICY:-off}" == "restrict-local" ]]; then
-        echo "--cap-add=NET_ADMIN --sysctl net.ipv6.conf.all.disable_ipv6=1"
+        local c
+        for c in $NYIA_EGRESS_START_CAPS; do printf -- '--cap-add=%s ' "$c"; done
+        echo "--sysctl net.ipv6.conf.all.disable_ipv6=1"
     fi
+}
+
+# get_container_hardening_args — Plan 518 R1: the options of every container that runs an assistant or gives
+# the user a shell (session, reviewer, debug shell, login). No setuid tool can give rights, no capability even
+# for user 0, and a process flood stops at the limit. The screens and the audit collector carry their own.
+get_container_hardening_args() {
+    echo "--security-opt no-new-privileges --cap-drop ALL --pids-limit $NYIA_SESSION_PIDS_LIMIT"
 }
 
 # egress_variant_image_name <base_image> — the egress-hardened variant tag (Plan 280b).
@@ -283,7 +298,7 @@ _resolve_egress_docker_context() {
 # Identity of a genuine egress-hardened image (Plan 283). The launch path checks THESE,
 # never the spoofable "-egress" tag string, before granting NET_ADMIN.
 readonly NYIA_EGRESS_INIT_PATH="/usr/local/bin/egress-firewall-init.sh"
-readonly NYIA_EGRESS_MIN_FW_VERSION=2   # refuse a variant whose firewall predates fixes (2: Plan 388 host allowlist)
+readonly NYIA_EGRESS_MIN_FW_VERSION=3   # refuse a variant whose firewall predates fixes (2: Plan 388 host allowlist; 3: Plan 518 no capability left)
 
 # Plan 393 R9 (D-dflt R9, shared with 392): the per-session config contract between this launcher and
 # the image (session-config.sh, the exec chokepoint, staging, cleanup). The base image carries
@@ -375,7 +390,7 @@ _nyia_session_fix_hint() {
         _nyia_custom_chain_hint "$min" "$assistant" "$base" "$printer"
         return 0
     fi
-    "$printer" "Rebuild or update it: nyia-<assistant> --build (dev), nyia update (release),"
+    "$printer" "Update it: nyia update,"
     "$printer" "and rebuild any overlay image built FROM an older one."
 }
 
@@ -421,10 +436,19 @@ _nyia_base_rebuild_cmd() {
 # its entrypoint is the egress init, and its firewall-version >= the minimum. Returns
 # non-zero (NOT hardened / cannot verify) otherwise — callers FAIL CLOSED on non-zero.
 is_egress_hardened_image() {
+    local fwver
+    is_egress_image "$1" || return 1
+    fwver=$(docker image inspect --format '{{ index .Config.Labels "org.nyia.egress-firewall-version" }}' "$1" 2>/dev/null) || return 1
+    [[ "$fwver" =~ ^[0-9]+$ && "$fwver" -ge "$NYIA_EGRESS_MIN_FW_VERSION" ]]
+}
+
+# is_egress_image <image> — true for an egress variant of ANY firewall version (label and entrypoint only).
+# The "cannot be selected directly" refusals use this one: an old variant is still an egress image.
+is_egress_image() {
     local image="$1"
     command -v docker >/dev/null 2>&1 || return 1
 
-    local label ep0 eplen fwver
+    local label ep0 eplen
     label=$(docker image inspect --format '{{ index .Config.Labels "org.nyia.egress" }}' "$image" 2>/dev/null) || return 1
     [[ "$label" == "1" ]] || return 1
 
@@ -435,8 +459,6 @@ is_egress_hardened_image() {
     eplen=$(docker image inspect --format '{{ len .Config.Entrypoint }}' "$image" 2>/dev/null) || return 1
     [[ "$eplen" == "1" && "$ep0" == "$NYIA_EGRESS_INIT_PATH" ]] || return 1
 
-    fwver=$(docker image inspect --format '{{ index .Config.Labels "org.nyia.egress-firewall-version" }}' "$image" 2>/dev/null) || return 1
-    [[ "$fwver" =~ ^[0-9]+$ && "$fwver" -ge "$NYIA_EGRESS_MIN_FW_VERSION" ]] || return 1
     return 0
 }
 
@@ -506,7 +528,7 @@ _nyia_load_project_trust() {
         break
     done
     declare -f nyia_pt_gate_settings >/dev/null 2>&1 && return 0
-    print_error "Nyia Keeper: the project trust library (lib/project-trust.sh) is missing; refusing (Plan 388)"
+    print_error "Nyia Keeper: the project trust library (lib/project-trust.sh) is missing; refusing"
     return 1
 }
 
@@ -1998,8 +2020,9 @@ _prop_stage_lists() { _prop_in_pinned "${1%/*}" "${1##*/}" _prop_list_here 2>/de
 _prop_tree_is_copy() {
     local copy="$1" src="$2" want got rel skip='^f \./\.nyia-builtin$' tmp rc=0
     [[ "$3" == 1 ]] && skip='^$'
-    want="$(_prop_stage_lists "$src" | grep -v -e '^? ' -e "$skip")" || true
-    got="$(_prop_stage_lists "$copy" | grep -v -e "$skip")" || true
+    # The team mark (Plan 522) is Nyia's note, never content: not compared on either side.
+    want="$(_prop_stage_lists "$src" | grep -v -e '^? ' -e "$skip" -e '^[df] \./\.nyia-team$' -e '^[df] \./\.nyia-team/')" || true
+    got="$(_prop_stage_lists "$copy" | grep -v -e "$skip" -e '^f \./\.nyia-team$')" || true
     [[ -n "$got" && "$want" == "$got" ]] || return 1
     # Both sides are read with nyia_safe_read_file (no link at the leaf, never blocks on a FIFO): a
     # FIFO swapped in after the listing cannot hang the launch (review C1); a refused read = differ.
@@ -2029,13 +2052,32 @@ _prop_mkstage_here() {
     return 1
 }
 
-# _prop_install_skill <root> <name> <src_dir> <keep_exec:0|1> <marker:keep|drop|"line">
+# _prop_publish_stage <root> <stage> <name> — the staged skill takes its name. Plan 522: an old folder is
+# renamed aside first and deleted last. Deleting it in place could stop halfway and leave a part of a
+# skill without its mark, which the next launch would keep as the user's own.
+_prop_publish_stage() {
+    local root="$1" stage="$2" name="$3" old=""
+    if [[ -e "$root/skills/$name" || -L "$root/skills/$name" ]]; then
+        old=".nyia-stage.$$.$RANDOM$RANDOM.old"
+        [[ ! -e "$root/skills/$old" && ! -L "$root/skills/$old" ]] || return 1
+        _prop_rename_entry "$root" skills "$name" "$old" || return 1
+    fi
+    if _prop_rename_entry "$root" skills "$stage" "$name"; then
+        [[ -z "$old" ]] || _prop_delete_entry "$root" skills "$old" || true
+        return 0
+    fi
+    [[ -z "$old" ]] || _prop_rename_entry "$root" skills "$old" "$name" || true
+    return 1
+}
+
+# _prop_install_skill <root> <name> <src_dir> <keep_exec:0|1> <marker:keep|drop|team|"line">
 # All-or-nothing per skill: the tree is copied file by file (each write no-follow at every
 # component) into a fresh stage dir made INSIDE the pinned skills dir, checked against the source,
-# then the old target (absent, or a marked built-in: the caller decided) is deleted and the stage
-# renamed into place, both from the pinned dir. Links and special files in the source are skipped
+# then the old target (absent, a marked built-in or a team copy: the caller decided) is set aside and the
+# stage renamed into place (_prop_publish_stage), both from the pinned dir. Links and special files in the source are skipped
 # (the old `cp -r` copied a link as a link). <marker>: keep = copy the source's .nyia-builtin,
-# drop = never copy it (a team override is user-owned), anything else = write it as .nyia-builtin.
+# drop = never copy it, team = never copy it and write the team mark (.nyia-team, Plan 522), anything
+# else = write it as .nyia-builtin. A .nyia-team of the source is never copied.
 # rc 1, and the stage removed, on any refusal.
 _prop_install_skill() {
     local root="$1" name="$2" src="${3%/}" keepx="$4" marker="$5" stage rel rc=0 sroot sname p
@@ -2050,6 +2092,7 @@ _prop_install_skill() {
     while IFS= read -r -d '' rel; do
         rel="${rel#./}"
         [[ "$rel" == .nyia-builtin && "$marker" != keep ]] && continue
+        [[ "$rel" == .nyia-team || "$rel" == .nyia-team/* ]] && continue
         if [[ -d "$src/$rel" && ! -L "$src/$rel" ]]; then
             # Review SF1: made from INSIDE its pinned parent (find lists a parent first), never by
             # full path: a stage swapped for a link between two levels cannot redirect it.
@@ -2059,12 +2102,14 @@ _prop_install_skill() {
             _prop_copy_nofollow "$root" "skills/$stage/$rel" "$sroot" "$sname/$rel" "$keepx" || { rc=1; break; }
         fi
     done < <(_prop_in_pinned "$sroot" "$sname" find -P . -mindepth 1 \( -type d -o -type f \) -print0 2>/dev/null)
-    if [[ "$rc" == 0 && "$marker" != keep && "$marker" != drop ]]; then
+    if [[ "$rc" == 0 && "$marker" == team ]]; then
+        echo "nyia-team" | nyia_safe_write_under "$root" "skills/$stage/.nyia-team" 2>/dev/null || rc=1
+    elif [[ "$rc" == 0 && "$marker" != keep && "$marker" != drop ]]; then
         printf '%s\n' "$marker" | nyia_safe_write_under "$root" "skills/$stage/.nyia-builtin" 2>/dev/null || rc=1
     fi
     [[ "$rc" == 0 ]] && { _prop_stage_matches "$root" skills "$stage" "$src" || rc=1; }
     if [[ "$rc" == 0 ]]; then
-        _prop_delete_entry "$root" skills "$name" && _prop_rename_entry "$root" skills "$stage" "$name" || rc=1
+        _prop_publish_stage "$root" "$stage" "$name" || rc=1
     fi
     [[ "$rc" == 0 ]] || _prop_delete_entry "$root" skills "$stage" || true
     return "$rc"
@@ -2144,13 +2189,15 @@ propagate_user_skills() {
             continue
         fi
         # Plan 337: a shipped built-in (marker) is refreshed every launch; a user-owned target is never clobbered
-        if ! _skill_target_replaceable "$target_dir/$skill_name"; then
+        # Plan 522: a copy of the team's yields to the user's own version, never to a built-in one.
+        if ! _skill_target_replaceable "$target_dir/$skill_name" \
+           && ! { _prop_is_team_skill "$target_dir/$skill_name" && [[ ! -f "$skill_dir/.nyia-builtin" ]]; }; then
             print_verbose "User skill '$(nyia_show_config_text "$skill_name")' already exists at target (user-owned), skipping"
             skipped=$((skipped + 1))
             continue
         fi
         local _was=0 _sp
-        [[ -e "$target_dir/$skill_name" ]] && _was=1
+        [[ -e "$target_dir/$skill_name" ]] && ! _prop_is_team_skill "$target_dir/$skill_name" && _was=1
         # A host source (the global or profile dir): a linked skill dir is followed, as before 405.
         _sp="$(nyia_physical_path "$skill_dir")" || continue
         # A built-in already identical to the source (marker included) needs no rewrite.
@@ -2222,10 +2269,19 @@ propagate_user_agents() {
             skipped=$((skipped + 1))
             continue
         fi
-        # No-clobber: skip if target already exists
+        # No-clobber: skip if target already exists, unless Nyia put it there (Plan 522)
         if [[ -e "$target_dir/$filename" ]]; then
+            _prop_own_agent_wins "$assistant_cli" "$nyiakeeper_home" "$root" "$filename" "$agent_file" && continue
             print_verbose "User agent '$(nyia_show_config_text "$filename")' already exists at target, skipping"
             skipped=$((skipped + 1))
+            continue
+        fi
+
+        # Plan 522: the team's copy was deleted but is still listed. Its line goes before the own version is
+        # written, else the team step takes that file for an edited copy and replaces it.
+        if [[ -n "$(_prop_team_agent_sha "$root" "$filename")" ]] \
+            && ! _prop_team_list_set "$nyiakeeper_home" "$root" "$filename" ""; then
+            print_warning "Agent '$(nyia_show_config_text "$filename")' not propagated to $assistant_cli: $(nyia_show_config_text "$target_dir")/.nyia-team could not be written"
             continue
         fi
 
@@ -2302,8 +2358,8 @@ resolve_team_dir() {
 
 # Propagate team skills from $NYIA_TEAM_DIR/skills/ to the assistant's
 # global config skill directory ($NYIAKEEPER_HOME/$assistant/skills/).
-# Called AFTER propagate_user_skills() so user skills win (no-clobber).
-# Per-launch copy with no-clobber semantics.
+# Called AFTER propagate_user_skills() so user skills win. A copy made here is refreshed at each launch
+# (Plan 522, "TEAM COPIES" below); a skill Nyia did not put there is never overwritten.
 # ============================================================================
 # Team-source propagation shield (Plan 328b)
 # ------------------------------------------------------------------------
@@ -2341,6 +2397,166 @@ _is_safe_team_name() {   # <name> -> 0 if safe
 # as type l WITHOUT following them.
 _team_item_has_unsafe_node() {   # <path> -> 0 if an unsafe node exists
     [[ -n "$(find "$1" \( -type l -o -type b -o -type c -o -type p -o -type s \) -print -quit 2>/dev/null)" ]]
+}
+
+# === TEAM COPIES (Plan 522) ===
+# The team folder is the source: what Nyia copied from it is made equal to it at each launch. A mark tells
+# such a copy from an item the user put there, which is never overwritten. Skill: a file .nyia-team in its
+# folder. Persona: a line "<sha256> <name>" in agents/.nyia-team; the sha256 is what Nyia wrote.
+
+_prop_is_team_skill() { [[ -d "$1" && ! -L "$1" && -f "$1/.nyia-team" && ! -L "$1/.nyia-team" ]]; }
+
+_prop_sha_under() { ( set -o pipefail; nyia_safe_read_under "$1" "$2" 2>/dev/null | nyia_sha256_stdin ); }
+
+# _prop_team_list <root> — the valid lines of the persona list. A damaged line, a link or an unreadable
+# list gives nothing: those personas count as the user's own.
+_prop_team_list() {
+    local -x LC_ALL=C
+    local line name
+    nyia_safe_read_under "$1" agents/.nyia-team 2>/dev/null | while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[0-9a-f]{64}\ [^\ ]+$ ]] || continue
+        name="${line#* }"
+        _is_safe_team_name "$name" && printf '%s\n' "$line"
+    done
+    return 0
+}
+
+# _prop_team_agent_sha <root> <name> — the sha256 Nyia recorded for that persona, or nothing.
+_prop_team_agent_sha() {
+    local line sha=""
+    while IFS= read -r line; do
+        [[ "${line#* }" == "$2" ]] && sha="${line%% *}"
+    done < <(_prop_team_list "$1")
+    printf '%s' "$sha"
+}
+
+# The new list is renamed into place: a stop or a full disk leaves the old one whole. A persona that lost its
+# line would count as the user's own and never follow the team again.
+_prop_team_list_write() {   # <root> <name> <sha, empty = remove the line>
+    local line new=""
+    while IFS= read -r line; do
+        [[ -n "$line" && "${line#* }" != "$2" ]] && new+="$line"$'\n'
+    done < <(_prop_team_list "$1")
+    [[ -z "$3" ]] || new+="$3 $2"$'\n'
+    printf '%s' "$new" | nyia_safe_write_under "$1" agents/.nyia-team.new 2>/dev/null \
+        && _prop_rename_entry "$1" agents .nyia-team.new .nyia-team
+}
+
+# _prop_team_list_set <home> <root> <name> <sha or empty> — under a lock in the Nyia home (no session sees
+# it): two launches at once would each write back the list without the other's line.
+_prop_team_list_set() {
+    if declare -f _nyia_launch_locked >/dev/null 2>&1; then
+        _nyia_launch_locked "$1" _prop_team_list_write "$2" "$3" "$4"
+    else
+        _prop_team_list_write "$2" "$3" "$4"
+    fi
+}
+
+_prop_shipped_agents_dir() { printf '%s\n' "$script_dir/../docker/shared/agents/${1/#opencodev2/opencode}"; }
+
+# _prop_is_shipped_agent <assistant> <root> <name> — 0 when the persona there is, byte for byte, Nyia's.
+_prop_is_shipped_agent() {
+    local f; f="$(_prop_shipped_agents_dir "$1")/$3"
+    [[ -f "$f" && ! -L "$f" ]] && nyia_safe_read_under "$2" "agents/$3" 2>/dev/null | cmp -s -- "$f" -
+}
+
+# _prop_save_agent <home> <root> <name> — copy the persona to the backup folder and print the path. WHY: a
+# persona that is not what Nyia wrote may be an edit, or a new file of the user at the same name.
+_prop_save_agent() {
+    local dir; dir="protected-backup/team-$(date -u +%Y%m%dT%H%M%SZ)-$$/agents"
+    ( umask 077; set -o pipefail
+      nyia_safe_mkdir_under "$1" "$dir" && nyia_safe_read_under "$2" "agents/$3" | nyia_safe_write_under "$1" "$dir/$3" ) >/dev/null 2>&1 || return 1
+    [[ "$(_prop_sha_under "$1" "$dir/$3")" == "$(_prop_sha_under "$2" "agents/$3")" ]] || return 1
+    printf '%s\n' "$1/$dir/$3"
+}
+
+# _prop_save_if_edited <home> <root> <name> <recorded sha> — 0 = may be replaced; PROP_SAVED = where the
+# old file went ("" when it is what Nyia wrote). 1 = it could not be saved: keep it (warned).
+_prop_save_if_edited() {
+    PROP_SAVED=""
+    [[ "$(_prop_sha_under "$2" "agents/$3")" != "$4" ]] || return 0
+    PROP_SAVED="$(_prop_save_agent "$1" "$2" "$3")" && return 0
+    PROP_SAVED=""
+    print_warning "Persona '$(nyia_show_config_text "$3")' is kept as it is: $(nyia_show_config_text "$2/agents/$3") was changed and could not be saved to $(nyia_show_config_text "$1")/protected-backup"
+    return 1
+}
+
+# _prop_own_agent_wins <assistant> <home> <root> <name> <own file> — the user's own persona replaces the
+# team's copy or an unchanged one of Nyia. 1 = nothing done, the file there stays. The list line goes last:
+# after a stop before it, the next launch finds the own version in place and only removes the line.
+_prop_own_agent_wins() {
+    local home="$2" root="$3" name="$4" own="$5" sha
+    sha="$(_prop_team_agent_sha "$root" "$name")"
+    [[ -n "$sha" ]] || _prop_is_shipped_agent "$1" "$root" "$name" || return 1
+    if ! nyia_safe_read_under "$root" "agents/$name" 2>/dev/null | cmp -s -- "$own" -; then
+        PROP_SAVED=""
+        [[ -z "$sha" ]] || _prop_save_if_edited "$home" "$root" "$name" "$sha" || return 1
+        _prop_write_new "$root" "agents/$name" "$own" 0 || return 1
+        [[ -z "$PROP_SAVED" ]] || print_warning "Persona '$(nyia_show_config_text "$name")': replaced by your own version. The earlier file is saved as $(nyia_show_config_text "$PROP_SAVED")"
+    fi
+    [[ -z "$sha" ]] || _prop_team_list_set "$home" "$root" "$name" "" || true
+    return 0
+}
+
+# _prop_team_skill_same <copy> <team skill> — 0 when nothing is to be done. One diff for the usual case (a
+# launch with no update), read-only; any other answer goes through the pinned compare, file by file.
+_prop_team_skill_same() {
+    local out; out="$(LC_ALL=C diff -rq --no-dereference -- "$1" "$2" 2>/dev/null)" || true
+    [[ "$out" == "Only in $1: .nyia-team" ]] || _prop_tree_is_copy "$1" "$2" 0
+}
+
+# _prop_agent_sums <dir> — "<sha256> <name>" of each persona file in <dir>/agents, sorted.
+_prop_agent_sums() {
+    ( cd -P -- "$1/agents" 2>/dev/null \
+        && find -P . -maxdepth 1 -type f ! -name '.*' -exec sha256sum {} + 2>/dev/null ) | sed 's|^\([0-9a-f]*\)  \./|\1 |' | LC_ALL=C sort -u
+}
+
+# _prop_team_agents_same <root> <team dir> — the names of the personas whose copy, list line and team file
+# agree, one per line. Two hash runs for all of them: several processes per persona cost seconds at launch.
+_prop_team_agents_same() {
+    LC_ALL=C comm -12 <(_prop_agent_sums "$1") <(_prop_agent_sums "$2") \
+        | LC_ALL=C comm -12 - <(_prop_team_list "$1" | LC_ALL=C sort -u) | cut -d' ' -f2-
+}
+
+_prop_warn_own() {   # <skill|persona> <name> <path> <the user's own folder>
+    print_warning "Team $1 '$(nyia_show_config_text "$2")' is not used: $(nyia_show_config_text "$3") is your own version. To use the team's, remove yours there and in $(nyia_show_config_text "$4")"
+}
+
+_prop_warn_replaced() {   # <skill|persona> <name> <path> [<saved as>]
+    print_warning "Team $1 '$(nyia_show_config_text "$2")': $(nyia_show_config_text "$3") replaced by the team's version${4:+. The earlier file is saved as $(nyia_show_config_text "$4")}"
+}
+
+_prop_warn_builtin() {   # <skill|persona> <name> <path>
+    print_warning "Team $1 '$(nyia_show_config_text "$2")' ($(nyia_show_config_text "$3")) is used instead of the built-in one of Nyia"
+}
+
+# _prop_team_agent <assistant> <home> <root> <team dir> <name> <own dir> — one persona of the team, already
+# checked by the shield. 0 = written, 1 = failed, 2 = nothing to do or kept. The source is read once, so
+# the recorded sha256 is the one of the bytes written.
+_prop_team_agent() {
+    local home="$2" root="$3" name="$5" own="$6/$5" t="$3/agents/$5" tmp new sha saved="" replaced="" builtin="" rc=0
+    [[ ! -f "$(_prop_shipped_agents_dir "$1")/$name" || -f "$own" ]] || builtin=1
+    sha="$(_prop_team_agent_sha "$root" "$name")"
+    if [[ -e "$t" && -z "$sha" ]] && { [[ -z "$builtin" ]] || ! _prop_is_shipped_agent "$1" "$root" "$name"; }; then
+        _prop_warn_own persona "$name" "$t" "$6"; return 2
+    fi
+    tmp="$(mktemp)" || return 1
+    if ! nyia_safe_read_under "$4" "agents/$name" > "$tmp" 2>/dev/null || ! new="$(nyia_sha256_stdin < "$tmp")"; then
+        rm -f -- "$tmp"; return 1
+    fi
+    if [[ -e "$t" && "$(_prop_sha_under "$root" "agents/$name")" == "$new" ]]; then
+        rc=2   # already the team's; the record is repaired after a stop between the two writes
+        [[ "$sha" == "$new" ]] || _prop_team_list_set "$home" "$root" "$name" "$new" || true
+    elif [[ -e "$t" && -n "$sha" ]] && ! _prop_save_if_edited "$home" "$root" "$name" "$sha"; then
+        rm -f -- "$tmp"; return 2
+    else
+        [[ ! -e "$t" || -z "$sha" ]] || { replaced=1; saved="$PROP_SAVED"; }
+        _prop_team_list_set "$home" "$root" "$name" "$new" && _prop_write_new "$root" "agents/$name" "$tmp" 0 || rc=1
+        [[ -z "$replaced" || "$rc" != 0 ]] || _prop_warn_replaced persona "$name" "$t" "$saved"
+    fi
+    rm -f -- "$tmp"
+    [[ -z "$builtin" || "$rc" == 1 ]] || _prop_warn_builtin persona "$name" "$t"
+    return "$rc"
 }
 
 # Validate a team item before propagation. kind = dir | file.
@@ -2383,6 +2599,7 @@ propagate_team_skills() {
 
     local copied=0
     local skipped=0
+    local own_dir; own_dir="$(_profile_content_source_dir "$nyiakeeper_home" "skills")" || true
 
     for skill_dir in "$source_dir"/*/; do
         # Skip if glob didn't match (no subdirectories)
@@ -2410,22 +2627,27 @@ propagate_team_skills() {
             skipped=$((skipped + 1))
             continue
         fi
-        # Plan 337: a shipped built-in at the target (marker) yields to the team override; a user skill
-        # at the target wins.
-        if ! _skill_target_replaceable "$target_dir/$skill_name"; then
-            print_verbose "Team skill '$(nyia_show_config_text "$skill_name")' already exists at target (user-owned), skipping"
+        # Plan 522: a copy of the team's is made equal to the source; a built-in yields (Plan 337); anything
+        # else is the user's own and stays.
+        local _team=0 _t="$target_dir/$skill_name"
+        _prop_is_team_skill "$_t" && _team=1
+        if (( _team == 0 )) && ! _skill_target_replaceable "$_t"; then
+            _prop_warn_own skill "$skill_name" "$_t" "$own_dir"
             skipped=$((skipped + 1))
             continue
         fi
-
-        # Staged, no link followed, all-or-nothing; files not executable (data, not programs); no marker
-        # (337: an override is user-owned even if cloned from a built-in).
-        if _prop_install_skill "$root" "$skill_name" "$skill_dir" 0 drop "$team_dir"; then
+        if (( _team == 0 )) || ! _prop_team_skill_same "$_t" "$skill_dir"; then
+            # Staged, no link followed, all-or-nothing; files not executable (data, not programs); the
+            # source's built-in marker is dropped, the team mark is written.
+            if ! _prop_install_skill "$root" "$skill_name" "$skill_dir" 0 team "$team_dir"; then
+                print_warning "⚠ Failed to propagate team skill '$(nyia_show_config_text "$skill_name")' (copy error)"
+                continue
+            fi
+            (( _team == 0 )) || _prop_warn_replaced skill "$skill_name" "$_t"
             print_verbose "Propagated team skill '$(nyia_show_config_text "$skill_name")' to $assistant_cli"
             copied=$((copied + 1))
-        else
-            print_warning "⚠ Failed to propagate team skill '$(nyia_show_config_text "$skill_name")' (copy error)"
         fi
+        [[ ! -f "$nyiakeeper_home/skills/$skill_name/.nyia-builtin" ]] || _prop_warn_builtin skill "$skill_name" "$_t"
     done
 
     if [[ $copied -gt 0 ]]; then
@@ -2436,8 +2658,7 @@ propagate_team_skills() {
 # Propagate team agents from $NYIA_TEAM_DIR/agents/ to the assistant's
 # global config agent directory ($NYIAKEEPER_HOME/$assistant/agents/).
 # Universal: copies to ALL file-based assistants. Skips codex.
-# Called AFTER propagate_user_agents() so user agents win (no-clobber).
-# Per-launch copy with no-clobber semantics.
+# Called AFTER propagate_user_agents() so user agents win. Same rule as the team skills (Plan 522).
 propagate_team_agents() {
     local assistant_cli="$1"
     local team_dir="${2%/}"
@@ -2462,6 +2683,9 @@ propagate_team_agents() {
 
     local copied=0
     local skipped=0
+    local own_dir; own_dir="$(_profile_content_source_dir "$nyiakeeper_home" "agents")" || true
+    local shipped same; shipped="$(_prop_shipped_agents_dir "$assistant_cli")"
+    same=$'\n'"$(_prop_team_agents_same "$root" "$team_dir")"$'\n'
 
     for agent_file in "$source_dir"/*; do
         # Skip only if the glob didn't match. A broken symlink still enters the body
@@ -2485,22 +2709,19 @@ propagate_team_agents() {
             skipped=$((skipped + 1))
             continue
         fi
-        # No-clobber: skip if target already exists (user agent wins)
-        if [[ -e "$target_dir/$filename" ]]; then
-            print_verbose "Team agent '$(nyia_show_config_text "$filename")' already exists at target, skipping"
-            skipped=$((skipped + 1))
-            continue
+        # Unchanged since the last launch, and no built-in of that name to warn about: done.
+        if [[ "$same" == *$'\n'"$filename"$'\n'* && ! -L "$target_dir/$filename" && ! -f "$shipped/$filename" ]]; then
+            skipped=$((skipped + 1)); continue
         fi
 
-        # No link followed at any component, on either side (review SF2: the source re-checked at the
-        # read); not executable (data files). A refused read leaves no partial entry.
-        if _prop_copy_nofollow "$root" "agents/$filename" "$team_dir" "agents/$filename" 0; then
-            print_verbose "Propagated team agent '$(nyia_show_config_text "$filename")' to $assistant_cli"
-            copied=$((copied + 1))
-        else
-            _prop_delete_entry "$root" agents "$filename" || true
-            print_warning "⚠ Failed to propagate team agent '$(nyia_show_config_text "$filename")' (copy error)"
-        fi
+        # Plan 522: made equal to the team's version unless it is the user's own; not executable (data).
+        local _rc=0
+        _prop_team_agent "$assistant_cli" "$nyiakeeper_home" "$root" "$team_dir" "$filename" "$own_dir" || _rc=$?
+        case "$_rc" in
+            0) print_verbose "Propagated team agent '$(nyia_show_config_text "$filename")' to $assistant_cli"; copied=$((copied + 1)) ;;
+            1) print_warning "⚠ Failed to propagate team agent '$(nyia_show_config_text "$filename")' (copy error)" ;;
+            *) skipped=$((skipped + 1)) ;;
+        esac
     done
 
     if [[ $copied -gt 0 ]]; then
@@ -5933,7 +6154,7 @@ run_debug_shell() {
     # The debug shell overrides the entrypoint with bash, so the egress image's root-init
     # (which would drop privileges) never runs — an egress image here = a ROOT shell on
     # Docker Desktop. Refuse any egress-hardened image outright. (Plan 283 M4)
-    if is_egress_hardened_image "$full_image_name"; then
+    if is_egress_image "$full_image_name"; then
         print_error "Debug shell cannot run an egress-hardened image (it would bypass the firewall + run as root)."
         cleanup_env_file
         return 1
@@ -6090,15 +6311,6 @@ run_debug_shell() {
         shm_args=(--shm-size=2g)
     fi
 
-    # Allow bubblewrap sandbox to create user namespaces inside the container.
-    # Codex uses bwrap for sandboxed command execution — it calls clone(CLONE_NEWUSER)
-    # which Docker's default seccomp profile blocks.
-    local sandbox_security_args=()
-    if [[ "$assistant_cli" == "codex" ]]; then
-        sandbox_security_args=(--security-opt seccomp=unconfined)
-        print_verbose "Relaxed seccomp for codex bubblewrap sandbox"
-    fi
-
     # The debug shell uses `--entrypoint bash`, which BYPASSES the firewall init —
     # so it cannot be hardened. Under restrict-local, refuse it (fail-closed) rather
     # than run a half-applied policy (NET_ADMIN with no nft). Plan 280b.
@@ -6114,6 +6326,13 @@ run_debug_shell() {
             _nyia_cutoff_unlock
             return 1
         fi
+    fi
+    # Codex runs commands in its own sandbox (bubblewrap), which needs system calls that Docker's filter
+    # refuses: Nyia's narrow filter adds only those (Plan 518 R2). No filter file = no launch.
+    local sandbox_security_args=() _seccomp_file
+    if [[ "$assistant_cli" == "codex" ]]; then
+        _seccomp_file=$(nyia_codex_seccomp_file) || { cleanup_env_file; _nyia_cutoff_unlock; return 1; }
+        sandbox_security_args=(--security-opt "seccomp=$_seccomp_file")
     fi
     # Plan 432: the shell follows the session's Codex sandbox strategy (and prints its lines).
     if [[ "$assistant_cli" == "codex" ]] && declare -F nyia_codex_sandbox_prepare >/dev/null 2>&1; then
@@ -6184,6 +6403,7 @@ run_debug_shell() {
     docker run -it --rm \
         $(get_docker_network_args) \
         $(get_docker_user_args) \
+        $(get_container_hardening_args) \
         "${shm_args[@]}" \
         "${sandbox_security_args[@]}" \
         --entrypoint bash \
@@ -6439,9 +6659,9 @@ _nyia_mesh_generate_run_key() {
     printf '%s' "$k"
 }
 
-# Only a codex session that may use its bwrap sandbox needs Docker's seccomp filter off.
-# Any mode but "full" keeps the relaxed profile, so an unknown value never breaks safe mode.
-# WHY a reviewer peer stays relaxed in full mode: it runs `codex exec --sandbox read-only`, which uses bwrap.
+# Only a codex session that may use its bwrap sandbox needs Nyia's narrow seccomp filter in place of Docker's.
+# Any mode but "full" gets it, so an unknown value never breaks safe mode.
+# WHY a reviewer peer gets it in full mode too: it runs `codex exec --sandbox read-only`, which uses bwrap.
 codex_session_needs_relaxed_seccomp() {   # <assistant> <command mode>
     [[ "$1" == "codex" && ( "$2" != "full" || "${NYIA_MESH_PEER:-}" == 1 ) ]]
 }
@@ -6610,7 +6830,7 @@ run_docker_container() {
     # machinery. Gate on IDENTITY, not the spoofable -egress tag suffix (M3) — a genuine
     # egress image re-tagged without the suffix would otherwise slip past. The variant is
     # chosen ONLY by the restrict-local block below. (Plan 283 H4/M3)
-    if is_egress_hardened_image "$full_image_name"; then
+    if is_egress_image "$full_image_name"; then
         print_error "'$full_image_name' is an egress-hardened image and cannot be selected directly."
         print_error "Enable it via: nyia config project network_egress_policy=restrict-local"
         cleanup_env_file
@@ -6705,9 +6925,8 @@ run_docker_container() {
 
         if ! docker image inspect "$_egress_image" >/dev/null 2>&1; then
             print_error "network egress: hardened image '$_egress_image' not available (pull failed or not published)."
-            print_error "End users: ensure network access to the registry; maintainers build it with:"
-            print_error "  nyia-${assistant_cli} --build --dev --egress    # dev image + variant"
-            print_error "  nyia-${assistant_cli} --build --egress          # release image + variant"
+            print_error "Check that this computer can reach the image registry, then run: nyia update"
+            print_error "Your own overlay image: nyia-${assistant_cli} --build-custom-image --egress"
             print_error "Refusing to launch under restrict-local (FAIL-CLOSED)."
             cleanup_env_file
             return 1
@@ -6718,6 +6937,8 @@ run_docker_container() {
         if ! is_egress_hardened_image "$_egress_image"; then
             print_error "network egress: '$_egress_image' is not a genuine egress-hardened image"
             print_error "(missing org.nyia.egress label / wrong entrypoint / firewall too old)."
+            is_egress_image "$_egress_image" \
+                && print_error "Its firewall is older than this Nyia Keeper needs: run 'nyia update', or build your own image again with --egress."
             print_error "Refusing to launch under restrict-local (FAIL-CLOSED)."
             cleanup_env_file
             return 1
@@ -6900,14 +7121,13 @@ run_docker_container() {
         shm_args=(--shm-size=2g)
     fi
 
-    # Allow bubblewrap sandbox to create user namespaces inside the container.
-    # Codex uses bwrap for sandboxed command execution — it calls clone(CLONE_NEWUSER)
-    # which Docker's default seccomp profile blocks. Full mode (--yolo) does not use bwrap,
-    # so it keeps Docker's filter (Plan 400, measured on codex 0.166.0).
-    local sandbox_security_args=()
+    # Codex runs commands in its own sandbox (bubblewrap), which needs system calls that Docker's filter
+    # refuses: Nyia's narrow filter adds only those (Plan 518 R2). No filter file = no launch. Full mode
+    # (--yolo) does not use bwrap, so it keeps Docker's own filter (Plan 400, measured on codex 0.166.0).
+    local sandbox_security_args=() _seccomp_file
     if codex_session_needs_relaxed_seccomp "$assistant_cli" "${NYIA_COMMAND_MODE:-safe}"; then
-        sandbox_security_args=(--security-opt seccomp=unconfined)
-        print_verbose "Relaxed seccomp for codex bubblewrap sandbox"
+        _seccomp_file=$(nyia_codex_seccomp_file) || { cleanup_env_file; _nyia_cutoff_unlock; return 1; }
+        sandbox_security_args=(--security-opt "seccomp=$_seccomp_file")
         # Plan 432: the apparmor strategy (a codex session or reviewer peer) also gets the root-loaded profile.
         [[ "${NYIA_CODEX_SANDBOX_STRATEGY:-}" == apparmor ]] \
             && sandbox_security_args+=(--security-opt "apparmor=${NYIA_CODEX_APPARMOR_PROFILE:-nyia-codex-userns}")
@@ -7188,6 +7408,7 @@ run_docker_container() {
     local -a _docker_run_cmd=(docker run "${tty_args[@]}" --rm \
         $(get_docker_network_args) \
         $(get_docker_user_args) \
+        $(get_container_hardening_args) \
         $(get_egress_security_args) \
         "${shm_args[@]}" \
         "${sandbox_security_args[@]}" \
@@ -7406,7 +7627,7 @@ login_assistant() {
     propagate_user_skills "$assistant_cli" "$nyia_home"
     propagate_user_agents "$assistant_cli" "$nyia_home"
 
-    # Propagate team skills and agents (team < user — user copies first, wins via no-clobber)
+    # Propagate team skills and agents (team < user — the user's own version wins, Plan 522)
     local team_dir
     team_dir=$(resolve_team_dir)
     if [[ -n "$team_dir" ]]; then
@@ -7471,7 +7692,7 @@ login_assistant() {
 
     # Login overrides the entrypoint with bash, so the egress root-init never runs — an
     # egress image here would be a ROOT shell on Docker Desktop. Refuse it. (Plan 283 M4)
-    if is_egress_hardened_image "$full_image_name"; then
+    if is_egress_image "$full_image_name"; then
         print_error "Login cannot use an egress-hardened image (it would bypass the firewall + run as root)."
         exit 1
     fi
@@ -7592,6 +7813,7 @@ login_assistant() {
     # shellcheck disable=SC2207  # word splitting wanted: these functions print docker options
     local -a docker_opts=(
         $(get_docker_user_args)
+        $(get_container_hardening_args)
         "${NYIA_CFG_MOUNT_ARGS[@]}"
         -e NYIA_ASSISTANT_CLI="$assistant_cli"
     )
@@ -7857,9 +8079,7 @@ list_assistant_images() {
         docker images --filter "reference=${search_pattern}*" --filter "reference=${registry_pattern}*" --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedAt}}"
     else
         print_info "No images found for ${clean_name}"
-        print_info "Build images with:"
-        print_info "  --build      # Production image (:latest)"
-        print_info "  --build --dev # Development image (:dev)"
+        print_info "The image is pulled at the first launch, or by: nyia update"
     fi
 }
 
@@ -8003,7 +8223,7 @@ run_assistant() {
     propagate_user_skills "$assistant_cli" "$nyiakeeper_home"
     propagate_user_agents "$assistant_cli" "$nyiakeeper_home"
 
-    # Propagate team skills and agents (team < user — user copies first, wins via no-clobber)
+    # Propagate team skills and agents (team < user — the user's own version wins, Plan 522)
     local team_dir
     team_dir=$(resolve_team_dir)
     if [[ -n "$team_dir" ]]; then
@@ -8122,7 +8342,6 @@ run_assistant() {
                     echo ""
                     print_error "Explicit image not found locally or in registry"
                     print_info "💡 Usage examples:"
-                    print_info "  nyia-${assistant_cli} --image dev                 # Use dev image"
                     print_info "  nyia-${assistant_cli} --image latest              # Use latest"
                     print_info "  nyia-${assistant_cli} --list-images               # List available"
                     print_info "  nyia-${assistant_cli}                             # Use default"
@@ -8132,7 +8351,6 @@ run_assistant() {
                 echo ""
                 print_error "Explicit image selection failed"
                 print_info "💡 Usage examples:"
-                print_info "  nyia-${assistant_cli} --image dev                 # Use dev image"
                 print_info "  nyia-${assistant_cli} --image latest              # Use latest"
                 print_info "  nyia-${assistant_cli} --list-images               # List available"
                 print_info "  nyia-${assistant_cli}                             # Use default"
@@ -8626,14 +8844,14 @@ _MESH_SCREEN_FLAGS=(
 # The variables a screen may receive (-e NAME=value), and the three only the restrict-local start reads.
 _MESH_SCREEN_ENV_NAMES="NYIA_MESH_SCREEN NYIA_ASSISTANT_CLI NYIA_SCREEN_REVIEWERS NYIA_SCREEN_FROM NYIA_SCREEN_SESSION NYIA_EGRESS_POLICY NYIA_SCREEN_REVIEWER NYIA_MESH_SCREEN_MODEL"
 _MESH_SCREEN_EGRESS_ENV_NAMES="NYIA_TARGET_UID NYIA_TARGET_GID NYIA_EGRESS_ALLOWLIST"
-# R6: the capabilities of the peers' egress start (apply nft, drop NET_ADMIN from the bounding set,
+# R6: the capabilities of the peers' egress start (apply nft, empty the bounding set,
 # become the mapped user), and nothing else.
 _MESH_SCREEN_EGRESS_CAPS="NET_ADMIN SETPCAP SETUID SETGID"
 
 # 0 when <value> satisfies <rule> for a screen of <mode> under <policy> (R3, R6).
 _mesh_screen_value_ok() {   # <rule> <value> <policy> <mode>
     local -x LC_ALL=C
-    local rule="$1" v="$2" egress=0
+    local rule="$1" v="$2" egress=0 f
     [[ "$3" == restrict-local ]] && egress=1
     [[ "$v" != *$'\n'* ]] || return 1
     case "$rule" in
@@ -8642,7 +8860,12 @@ _mesh_screen_value_ok() {   # <rule> <value> <policy> <mode>
         all)       [[ "$v" == ALL ]] ;;
         cap)       (( egress )) && [[ " $_MESH_SCREEN_EGRESS_CAPS " == *" $v "* ]] ;;
         # Plan 442 R14: the only AppArmor value is Nyia's codex profile (an unset or empty constant refuses).
-        secopt)    [[ "$v" == no-new-privileges || "$v" == seccomp=unconfined \
+        # Plan 518 R2: the only seccomp value is Nyia's codex filter file, never `unconfined`.
+        secopt)    if [[ "$v" == seccomp=* ]]; then
+                       f=$(nyia_codex_seccomp_file 2>/dev/null) && [[ -n "$f" && "$v" == "seccomp=$f" ]]
+                       return
+                   fi
+                   [[ "$v" == no-new-privileges \
                       || ( -n "${NYIA_CODEX_APPARMOR_PROFILE:-}" && "$v" == "apparmor=$NYIA_CODEX_APPARMOR_PROFILE" ) ]] ;;
         pids)      [[ "$v" == 256 ]] ;;
         logdriver) [[ "$v" == json-file ]] ;;
@@ -8755,8 +8978,8 @@ _mesh_screen_argv() {
         --cap-drop ALL)
     # Plan 441 R6: under restrict-local the screen starts like a peer, through the egress image's own
     # start program (docker/shared/egress-firewall-init.sh, unchanged): as root, it applies the nft
-    # firewall, then setpriv becomes the mapped user with NET_ADMIN out of the bounding set, the
-    # inheritable and ambient sets cleared. These four capabilities are exactly what that needs (apply
+    # firewall, then setpriv becomes the mapped user with the bounding, inheritable and
+    # ambient sets empty. These four capabilities are exactly what that needs (apply
     # nft; drop a bounding capability; set uid; set gid), and the watcher checks it holds none
     # (msw_privileges_ok). So no --user here: the start program takes NYIA_TARGET_UID/GID.
     if (( egress )); then
@@ -8890,7 +9113,7 @@ _mesh_screen_launch() {   # <role> <image> <assistant> <container name> <project
         _is_trusted_egress_source "$image" \
             || { print_error "mesh screen: '$image' is not from a trusted source; under restrict-local a screen starts only from a trusted egress image - refusing"; return 1; }
         is_egress_hardened_image "$image" \
-            || { print_error "mesh screen: '$image' is not a genuine egress-hardened image - refusing"; return 1; }
+            || { print_error "mesh screen: '$image' is not a genuine egress-hardened image, or its firewall is too old (run 'nyia update', or build your own image again with --egress) - refusing"; return 1; }
     fi
     if [[ "$role" != pass ]]; then
         nyia_shared_config_mount_args "$a" "$cfg" login || { print_error "mesh screen: the login directory could not be prepared"; return 1; }

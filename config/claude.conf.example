@@ -29,7 +29,7 @@ API_KEY_ENV=""             # No API key needed for Claude
 # Unset: the value of `nyia config global rag_model=...` applies (default nomic-embed-text).
 # NYIA_RAG_MODEL="nomic-embed-text"
 
-# === DISPLAY METADATA (Plan 35 — shown by `nyia list`) ===
+# === DISPLAY METADATA (shown by `nyia list`) ===
 ASSISTANT_DISPLAY_NAME="Claude"
 ASSISTANT_FULL_NAME="Claude Code"
 ASSISTANT_DESCRIPTION="Anthropic's agentic coding CLI for the terminal, powered by Claude models"

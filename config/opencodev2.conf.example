@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Nyia Keeper OpenCode V2 Configuration Example (Plan 448)
+# Nyia Keeper OpenCode V2 Configuration Example
 # Copy this file to opencodev2.conf and customize as needed.
 # OpenCode 2.x runs as its own assistant beside OpenCode V1 (nyia-opencode): its own image, config
 # dir (~/.config/nyiakeeper/opencodev2) and per-project state. Nothing is shared with V1.
@@ -61,7 +61,7 @@ OLLAMA_AUTO_SETUP="true"      # false = keep ~/.config/nyiakeeper/opencodev2/con
 # NYIA_RAG_MODEL="nomic-embed-text"
 
 
-# === DISPLAY METADATA (Plan 35 — shown by `nyia list`) ===
+# === DISPLAY METADATA (shown by `nyia list`) ===
 ASSISTANT_DISPLAY_NAME="OpenCode V2"
 ASSISTANT_FULL_NAME="OpenCode 2.x"
 ASSISTANT_DESCRIPTION="OpenCode 2.x, beside OpenCode V1 until V2 is stable (hosted free models off by default)"

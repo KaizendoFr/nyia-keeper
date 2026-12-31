@@ -4,7 +4,7 @@
 names the next action, and says stop when too much is open. It works the same way with every assistant Nyia runs, in
 the terminal and in the [web UI](WEB_UI.md), because everything is in plain text files.
 
-Its name is Al-Fred, from Batman's butler Alfred, and Fred, a colleague whose way of organising work inspired the role. It says its name when you first start (before `cos/settings.md` exists) and when you ask who it is, never as a signature. To change it, run `/nyia-cos-setup` and answer `S8 Jarvis`: 1 to 30 letters, digits, spaces, hyphens or apostrophes.
+Its name is Al-Fred, from Batman's butler Alfred. It says its name when you first start (before `cos/settings.md` exists) and when you ask who it is, never as a signature. To change it, run `/nyia-cos-setup` and answer `S8 Jarvis`: 1 to 30 letters, digits, spaces, hyphens or apostrophes.
 
 ## Start
 
@@ -122,7 +122,7 @@ The chief of staff can show, every day, what is still open for you in your other
 Set it up once, on the host:
 1. Put the projects in the workspace list of the chief-of-staff folder, with mode `ro` (`nyia workspace edit`). `ro+local` is refused, and plain `ro` is enough: a project that is a read-only member can still be opened alone, with its own state.
 2. The workspace may be consolidated (`consolidated=true`) or not. In a consolidated workspace the box hides each member's `.nyiakeeper` (read-only placeholder), and that does not change. At launch, Nyia Keeper makes a read-only copy of a few files of each `ro` member and shows it to the chief of staff only, at `/nyia/members/<name>/` (see "The copy" below). In a workspace that is not consolidated, the members keep their own `.nyiakeeper` and the chief of staff reads it as before.
-3. Rebuild the assistant images. The chief of staff calls a small helper, `nyia-cos-member-notes`, which is part of the image. The rules for using it are in the skill `/nyia-cos-members`, which holds everything that is specific to Nyia Keeper.
+3. Run `nyia update`, so the assistant image is the one of your version. The chief of staff calls a small helper, `nyia-cos-member-notes`, which is part of the image. The rules for using it are in the skill `/nyia-cos-members`, which holds everything that is specific to Nyia Keeper.
 
 What it reads, for each `ro` member, through that helper only:
 - `.nyiakeeper/todo.md`, its tasks section (the hand-written `.nyiakeeper/tasks.md`);
@@ -142,7 +142,7 @@ Where a non-plan todo goes: in that project's `.nyiakeeper/tasks.md`. The chief 
 Example block (one source not read, one item already taken over):
 ```
 api-spec (todo.md of 2027-03-02)
-- Test the new export on the VM (from Plan 12)
+- Test the new export on the VM
 - Ask Lea about the budget line (next session notes)
 - Publish the release notes: taken over as T7
 Not read: .nyiakeeper/codex/context.md: has a second hard link

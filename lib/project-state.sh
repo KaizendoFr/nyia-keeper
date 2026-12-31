@@ -406,7 +406,7 @@ nyia_ps_phase_a() {
     rels="$( { nyia_pc_project_rels "$a" | sed 's/^[a-z] //'; nyia_ps_mask_names "$a"; } )"
     [[ -n "$rels" ]] || return 0
     if _nyia_ps_busy --legacy-only "$home" "$auth"; then
-        _nyia_ps_note "Plan 418: another Nyia session uses $auth: moving its shared history is deferred"
+        _nyia_ps_note "Project history: another Nyia session uses $auth: moving its shared history is deferred"
         return 1
     fi
     if ! backup="$(_nyia_ps_progress_field "$prog" backup)"; then
@@ -446,7 +446,7 @@ nyia_ps_phase_a() {
     (( n == 0 )) && out+="complete"$'\t'"$(date -u +%Y%m%dT%H%M%SZ)"$'\n'
     printf '%s' "$out" | _nyia_ps_progress_write "$home" "$drel" || { _nyia_ps_warn "cannot update $home/migration-backup/.418-$drel (retried at the next launch)"; return 1; }
     (( n == 0 )) || { _nyia_ps_warn "$n shared $a path(s) could not be moved into $backup (retried at the next launch; this project starts with empty $a history)"; return 1; }
-    _nyia_ps_note "Plan 418: shared $a history moved to $backup"
+    _nyia_ps_note "Project history: shared $a history moved to $backup"
     return 0
 }
 
@@ -521,7 +521,7 @@ for raw in sys.stdin.buffer:
 # _nyia_ps_stage_file <src_root> <src_rel> <stage> <dst_rel> — one regular file with ONE link (a link, a
 # hard link, a FIFO in the backup is never copied) into the staging tree, no-follow.
 _nyia_ps_stage_file() {
-    [[ -f "$1/$2" && ! -L "$1/$2" ]] && _nyia_single_link "$1/$2" || { _nyia_ps_note "Plan 418: not imported (a link or a hard link): $1/$2"; return 0; }
+    [[ -f "$1/$2" && ! -L "$1/$2" ]] && _nyia_single_link "$1/$2" || { _nyia_ps_note "Project history: not imported (a link or a hard link): $1/$2"; return 0; }
     [[ "$4" == */* ]] && { ( umask 077; nyia_safe_mkdir_under "$3" "${4%/*}" ) >/dev/null 2>&1 || return 1; }
     _nyia_copy_one_file "$1" "$2" "$3" "$4" 2>/dev/null
 }
@@ -576,12 +576,12 @@ _nyia_ps_install_stage() {
         rel="${rel#./}"
         [[ "$rel" == .nyia-418-merged/* ]] && continue
         if [[ -e "$root/$rel" || -L "$root/$rel" ]]; then
-            _nyia_ps_note "Plan 418: kept the existing $root/$rel (the backup copy stays in the backup)"
+            _nyia_ps_note "Project history: kept the existing $root/$rel (the backup copy stays in the backup)"
             continue
         fi
         if [[ "$rel" == */* ]]; then
             if ! nyia_safe_mkdir_under "$root" "${rel%/*}" >/dev/null 2>&1; then
-                _nyia_ps_note "Plan 418: kept the existing entry on the way to $root/$rel"
+                _nyia_ps_note "Project history: kept the existing entry on the way to $root/$rel"
                 continue
             fi
         fi
@@ -669,7 +669,7 @@ nyia_ps_phase_b() {
     backup="$(_nyia_ps_progress_field "$prog" backup)" || return 1
     [[ "$backup" == "$home/migration-backup/"?* && -d "$backup" && ! -L "$backup" ]] || return 1
     if _nyia_ps_busy "$root/$a"; then
-        _nyia_ps_note "Plan 418: a session of this project uses its $a folder: the history import is deferred"
+        _nyia_ps_note "Project history: a session of this project uses its $a folder: the history import is deferred"
         return 1
     fi
     cpath="$(get_canonical_container_path "$project")" || return 1
@@ -687,8 +687,8 @@ nyia_ps_phase_b() {
     _nyia_ps_unstage "$root/$a"
     case "$rc" in
         0) _nyia_ps_state_set "$root" "b:$drel" "imported $(date -u +%Y%m%dT%H%M%SZ)" || return 1
-           _nyia_ps_note "Plan 418: this project's $a history imported from $backup" ;;
-        2) _nyia_ps_note "Plan 418: no jq or python3 on the host: this project's $a history import is pending (retried at the next launch)"
+           _nyia_ps_note "Project history: this project's $a history imported from $backup" ;;
+        2) _nyia_ps_note "Project history: no jq or python3 on the host: this project's $a history import is pending (retried at the next launch)"
            return 1 ;;
         *) _nyia_ps_warn "this project's $a history could not be imported from $backup (the backup is intact; retried at the next launch)"
            return 1 ;;
@@ -732,7 +732,7 @@ _nyia_ps_lock_file() {
 nyia_ps_migrate() {
     local a="$1" auth="${2%/}" home="${3%/}" root="$4" project="$5" drel pfd
     [[ "${NYIA_PS_NO_MIGRATION:-}" == 1 ]] && return 0
-    _nyia_ps_lock_file "$root" .nyia-state.lock || { _nyia_ps_note "Plan 418: the project lock is busy: migration deferred"; return 0; }
+    _nyia_ps_lock_file "$root" .nyia-state.lock || { _nyia_ps_note "Project history: the project lock is busy: migration deferred"; return 0; }
     pfd="$_NYIA_PS_LOCK_FD"
     if [[ "$a" == vibe ]]; then
         nyia_ps_vibe_import "$root" "${NYIA_PS_LEGACY_DATA_DIR:-}" || true

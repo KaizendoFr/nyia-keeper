@@ -97,7 +97,7 @@ work this way today. Each reads three `nyia.conf` files, and a flag typed on the
   launch. The value of one file is never replaced by the next file's. `flavor` is **not** read from
   `<assistant>.conf`, from the private config file, or from the environment.
 - Not applied: with `--image`, and in a `--reviewer` peer (its flavor is `--reviewer-flavor`).
-- It is applied before the command line is checked, so `--build`, `--build-custom-image`, `--login` and
+- It is applied before the command line is checked, so `--build-custom-image`, `--login` and
   `--status` see the configured flavor like a typed one. `--status` shows the image it selects and prints no
   `Flavor:` line.
 - The flavor key needs no approval: a flavor only changes which tools the image holds; mounts and policy stay.
@@ -160,7 +160,7 @@ says so with a red line when the session starts and again when it ends, each wit
 | Value | What the codex container gets |
 |---|---|
 | `auto` (default) | `apparmor` when Nyia's profile is loaded; otherwise `bwrap` |
-| `bwrap` | `seccomp=unconfined` only. Codex's sandbox then works only on a host where Docker does not use AppArmor: Docker's own profile forbids the mounts it needs, also when the setting above is `0` |
+| `bwrap` | Nyia's system call filter for Codex (see "Seccomp" below) only. Codex's sandbox then works only on a host where Docker does not use AppArmor: Docker's own profile forbids the mounts it needs, also when the setting above is `0` |
 | `apparmor` | also `--security-opt apparmor=nyia-codex-userns`. The launch stops, with the exact `sudo` lines, when the profile is not loaded |
 
 Fix once (needs root; Nyia never runs `sudo` for you). `nyia-codex --check-requirements` prints these two
@@ -175,8 +175,7 @@ Line 1 copies the profile into `/etc/apparmor.d/`, which the system loads at eve
 file already there. Line 2 loads it now, and only when the copy in `/etc/apparmor.d/` has the sha256 of Nyia's
 profile (Nyia stores it, and refuses to print line 1 when its own file was modified). If line 2 reports
 `FAILED`, the file in `/etc/apparmor.d/` is not Nyia's profile: remove or replace it yourself. A profile loaded
-with `apparmor_parser -r` from another path is gone after a reboot. In a dev checkout, Nyia adds a line: the file
-is in your checkout, which AI sessions can edit, so check `git diff` and `git log` on it first. With the profile loaded, `auto` picks it up by itself and the launch says
+with `apparmor_parser -r` from another path is gone after a reboot. With the profile loaded, `auto` picks it up by itself and the launch says
 `Codex sandbox: apparmor (source: default, auto: Nyia's AppArmor profile is loaded)`.
 
 Tiers: `--codex-sandbox` > `NYIA_CODEX_SANDBOX` in the launch environment > global `codex.conf` > global
@@ -233,10 +232,10 @@ AppArmor is the Linux security module that Ubuntu uses to confine programs. Load
   container's own user namespace still cannot mount anything, also as user 0 (measured:
   `mount: /mnt: permission denied`). Any process of the container can create a NEW user namespace, and inside
   it that process holds the capability: that is what codex's sandbox does.
-- **What such a new namespace can mount: measured** (on the test VM: Ubuntu 26.04, kernel 7.0,
+- **What such a new namespace can mount: measured** (on Ubuntu 26.04, kernel 7.0,
   Docker 29.1.3, the profile loaded). Measured in two codex containers that Nyia started under
   `restrict-local`: a codex plan screen (all capabilities dropped, read-only root, `no-new-privileges`) and a
-  codex reviewer (Docker's default capabilities, writable root). Both run without the seccomp filter and with
+  codex reviewer (Docker's default capabilities, writable root). At that time both ran without a seccomp filter. Both had
   `nyia-codex-userns`; the probe ran as the container's user 1000. The results were the same in both:
   - a memory file system (tmpfs) mount in the container's own namespaces fails: `must be superuser to use
     mount`; as user 0 in the screen it fails too (`permission denied`);
@@ -256,10 +255,12 @@ AppArmor is the Linux security module that Ubuntu uses to confine programs. Load
   reach. A kernel bug in those paths could be reached from a codex container.
 - **What it does not change.** Containers that do not ask for this profile by name are not affected, and the
   programs of your host are not affected. The Ubuntu setting stays on.
-- **Seccomp.** Codex containers that use codex's sandbox (a session not in `full` mode, a codex reviewer, the codex
-  screens) run without Docker's default seccomp filter (the list of system calls a container may use), with or
-  without the profile; so does a codex debug shell (`--shell`), in every mode. A codex session in `full` mode keeps
-  Docker's filter. This is true: codex's sandbox needs those calls.
+- **Seccomp.** Seccomp is the list of system calls a container may use. Codex containers that use codex's sandbox (a
+  session not in `full` mode, a codex reviewer, the codex screens) run with Nyia's own list instead of Docker's, with or
+  without the profile; so does a codex debug shell (`--shell`), in every mode. Nyia's list is Docker's default list plus
+  the five calls that build codex's sandbox: `clone`, `mount`, `pivot_root`, `umount2` and `unshare`. The file is
+  `docker/codex/seccomp/nyia-codex.json` in the install; when it is missing or cannot be read, the launch stops. A codex
+  session in `full` mode keeps Docker's list.
 - **How long it lasts.** A profile loaded with `apparmor_parser -r` from another path stays until the next reboot;
   the two lines above copy it to `/etc/apparmor.d/` first, so it is loaded at every boot. To remove it now: `sudo apparmor_parser -R <the same file>`; and delete the
   copy in `/etc/apparmor.d/` if you made one.
@@ -357,7 +358,7 @@ reports problems (add `--verbose` for the full picture).
 - The `info/exclude` block is managed (rewritten when an assistant is added or the mode changes). To
   override a line in it, add your own rule **after** the block: later rules win within one file.
 
-### What `local` does, and its honest limits
+### What `local` does, and its limits
 - `.gitignore` outranks `info/exclude`, so hiding only works once Nyia's rules are out of `.gitignore`.
   The first `local` launch writes the `info/exclude` block, checks it, then removes Nyia's marked block and
   the bare `.nyiakeeper` lines from `.gitignore`, and tells you to **commit `.gitignore`**. If git does not
@@ -416,7 +417,6 @@ Not everything is a `nyia config` key. These files are plain text; you create an
 | Files hidden from the assistants | `.nyiakeeper/exclusions.conf` | [Mount exclusions](MOUNT_EXCLUSIONS.md) |
 | The repositories of a workspace | `.nyiakeeper/workspace.conf` (`nyia workspace init` writes a template) | [Workspace](WORKSPACE.md) |
 | Network addresses a restricted container may reach | `~/.config/nyiakeeper/config/network-allow.conf`, `.nyiakeeper/network-allow.conf`, `.nyiakeeper/private/network-allow.conf` | [Network egress](NETWORK_EGRESS.md) |
-| Skills an unattended run may start | `~/.config/nyiakeeper/run-skills.conf` | The automate contract (not part of these pages) |
 | Your own Docker image layers | `~/.config/nyiakeeper/<assistant>/overlay/Dockerfile`, `.nyiakeeper/<assistant>/overlay/Dockerfile` | [Flavors and overlays](USER_GUIDE_FLAVORS_OVERLAYS.md) |
 | Settings the CLI does not write | `.nyiakeeper/private/config/nyia.conf`, `.nyiakeeper/shared/config/nyia.conf` | "Scope precedence" above |
 
@@ -574,7 +574,7 @@ copy, at every place the dir appears in the box (`/nyia-global`, `~/.<cli>`, `~/
 also `~/.openai`, `~/.config/openai`). A session cannot change them, so it cannot plant code that another
 project's session runs.
 
-| Assistant | Read-only in sessions | Still writable (OWNER-6, open) |
+| Assistant | Read-only in sessions | Still writable |
 |---|---|---|
 | claude | `settings.json`, `CLAUDE.md`, `hooks/`, `rules/`, `agents/`, `skills/`, `commands/`, `output-styles/`, `workflows/`, `plugins/` (all of it) | `.claude.json` |
 | codex | `.env`, `AGENTS.md`, `AGENTS.override.md`, `hooks.json`, `environments.toml`, `rules/`, `skills/`, `prompts/`, `agents/`, `plugins/` | `config.toml` |
@@ -676,8 +676,7 @@ Practical notes:
 ## OpenCode V2 (`nyia-opencodev2`)
 
 OpenCode 2.x is a separate assistant beside OpenCode V1, with its own image, config dir
-(`~/.config/nyiakeeper/opencodev2/`) and per-project state. It is part of the release: the
-image is pulled on first launch, or built from a checkout with `bin/nyia-opencodev2 --build`.
+(`~/.config/nyiakeeper/opencodev2/`) and per-project state. The image is pulled on first launch.
 
 ### Which models a session gets
 

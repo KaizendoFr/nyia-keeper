@@ -53,7 +53,7 @@ services stay reachable. The bridge is created on demand; if it cannot be create
 
 `detect_ollama_host()` resolves `host.docker.internal` first (provided via
 host-gateway), then `172.17.0.1`, so ollama-backed RAG continues to work on the
-bridge. A preset `OLLAMA_HOST` (`host[:port]` in the global `opencode.conf`, Plan 340) is
+bridge. A preset `OLLAMA_HOST` (`host[:port]` in the global `opencode.conf`) is
 probed *before* auto-detection: under `restrict-local` the ollama exception covers
 **`host-gateway:11434` only, and only when RAG is on** — a LAN address (`192.168.x.x`) is
 dropped unless you add it to `network-allow.conf`, while a **public** Ollama URL is
@@ -67,18 +67,15 @@ local network is the target of restriction.
 The enforcement is an **in-container nftables firewall**, shipped as an opt-in **egress-hardened image
 variant** (tag suffix `-egress`).
 
-**End users don't build anything.** Under restrict-local, nyia **pulls the published
+Under restrict-local, nyia **pulls the published
 `-egress` variant automatically** and launches it instead of the default image. It then
 verifies the pulled image is a genuine hardened variant (by a baked-in label + entrypoint,
 not the tag name) before granting it any extra privilege. If the variant can't be obtained
 or isn't genuine, the launch is **refused** (fail-closed) with a clear message.
 
-Maintainers/CI publish the variants; to build one locally use the dev build command (it
-layers egress on top of the assistant image):
+If you use your own overlay image, build its variant yourself:
 
 ```bash
-nyia-claude --build --dev --egress             # dev image + its -egress variant
-nyia-claude --build --egress                   # release image + its -egress variant
 nyia-claude --build-custom-image --egress      # egress-hardened version of YOUR overlay
 ```
 
@@ -109,7 +106,7 @@ tcp sidecar 2222      # allow SSH to the test sidecar
 # a LAN database is NOT listed -> it stays blocked
 ```
 
-Plan 388: a session can write the two project lists. So each project entry that the global list does
+A session can write the two project lists. So each project entry that the global list does
 not have is used only when you approved that file on this host (asked once, in a terminal, at launch).
 Not approved, or no terminal: the entry is left out, with one notice line. The host builds the final
 list and passes it to the firewall (`NYIA_EGRESS_ALLOWLIST`); the egress image no longer reads the
@@ -126,7 +123,7 @@ is compiled at container start.
 ### Capability lifecycle (why the session can't tamper)
 
 The hardened variant starts as **root**, applies the nft ruleset, verifies IPv6 is
-disabled, then **drops `NET_ADMIN`** (effective + bounding set) and `setpriv`s down to
+disabled, then **drops every capability** (bounding set included) and `setpriv`s down to
 your mapped uid:gid before running the assistant. The entrypoint then **self-checks**
 that `NET_ADMIN` is gone and **refuses to run otherwise**. So you edit the policy
 between sessions; the AI-driven session cannot change the rules. The debug shell

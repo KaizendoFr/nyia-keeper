@@ -1226,6 +1226,13 @@ _nyia_gb_prepare() {
     _nyia_gb_hooks_single_link "$g"
 }
 
+# _nyia_gb_mountable <host path> <dest> — no comma in either. WHY: a comma starts a new field of --mount and
+# Docker keeps the last value of a repeated field, so a path named in a worktree's .git file (a session can
+# write it) could mount any folder of the host (MEASURED). Such a path never mounted as meant.
+_nyia_gb_mountable() {
+    [[ "$1$2" != *,* ]] || { _nyia_gb_refuse "$(nyia_show_config_text "$1") has a comma in its path, which Docker reads as another mount option. Rename the folder. If you do not know this path, check the .git files of your worktrees."; return 1; }
+}
+
 # _nyia_gb_ro_binds <gitdir> <dest> — --mount, not -v: it fails when a source is missing instead of
 # creating it. Mount points cannot be renamed or replaced from inside (373 N11).
 _nyia_gb_ro_binds() {
@@ -1238,6 +1245,7 @@ _nyia_gb_ro_binds() {
 
 # _nyia_gb_bind_dir <gitdir> <dest> — .git bound onto itself, so it cannot be renamed away.
 _nyia_gb_bind_dir() {
+    _nyia_gb_mountable "$1" "$2" || return 1
     _nyia_gb_prepare "$1" || return 1
     _volume_args_drop_destination "$2"
     VOLUME_ARGS+=(--mount "type=bind,source=$1,destination=$2")
@@ -1261,6 +1269,51 @@ _nyia_gb_hidden() {
     declare -f _volume_dest_hidden >/dev/null 2>&1 && _volume_dest_hidden "$1"
 }
 
+# === Plan 519: .herdr READ-ONLY IN THE BOX ===
+# WHY: the Herdr app offers the extensions of .herdr/mods in a repository's main checkout. After one click
+# they run on the host with the user's rights, so a session must not be able to write them.
+
+# _nyia_gb_herdr_wanted <repo> — R4: the project has .herdr, or the app's folder is on this host. When the
+# rule cannot be loaded the answer is yes: protecting costs an empty folder, not protecting costs the host.
+_nyia_gb_herdr_wanted() {
+    [[ -e "$1/.herdr" || -L "$1/.herdr" ]] && return 0
+    declare -f nyia_herdr_app_dir >/dev/null 2>&1 \
+        || source "$(dirname "${BASH_SOURCE[0]}")/herdr-compat.sh" 2>/dev/null || true
+    declare -f nyia_herdr_app_dir >/dev/null 2>&1 || return 0
+    [[ -d "$(nyia_herdr_app_dir)" ]]
+}
+
+# _nyia_gb_herdr_prepare <repo> — R5, R6: a real .herdr folder, and below .herdr/mods no link and no file
+# with a second name: through either, a session could change bytes that the app reads.
+_nyia_gb_herdr_prepare() {
+    local h="$1/.herdr" m="$1/.herdr/mods" bad sh sr
+    sh="$(nyia_show_config_text "$h")"; sr="$(nyia_show_config_text "$1")"   # a path may come from a .git file
+    [[ -e "$h" || -L "$h" ]] || nyia_safe_mkdir_under "$1" .herdr 2>/dev/null || true
+    [[ -d "$h" && ! -L "$h" ]] || { _nyia_gb_refuse "$sh is not a real directory, or cannot be created. The Herdr app runs extensions from it on this computer. Remove the link or file at that name, or make $sr writable."; return 1; }
+    [[ -e "$m" || -L "$m" ]] || return 0
+    [[ -d "$m" && ! -L "$m" ]] || { _nyia_gb_refuse "$sh/mods is a link or not a directory. Check it, then remove it."; return 1; }
+    bad="$(find "$m" \( -type l -o -type f -links +1 \) -print 2>/dev/null)" \
+        || { _nyia_gb_refuse "$sh/mods cannot be read completely. Fix its permissions, or remove it."; return 1; }
+    [[ -z "$bad" ]] || { _nyia_gb_refuse "$(nyia_show_config_text "${bad%%$'\n'*}") is a link or has a second hard link, a name that a session can write through. Check it, then replace it with a plain file or remove it."; return 1; }
+}
+
+# _nyia_gb_herdr_protect <repo> <physical> — R3, R8: .herdr bound read-only onto itself at every view
+# through an rw mount. A bind, not a placeholder: a committed .herdr stays readable.
+_nyia_gb_herdr_protect() {
+    local i dest prepared=""
+    _nyia_gb_herdr_wanted "$1" || return 0
+    for i in "${!rw_p[@]}"; do
+        _nyia_gb_rw_alias "$2" "$i" || continue
+        dest="$REPLY/.herdr"
+        _nyia_gb_hidden "$dest" && continue
+        _nyia_gb_mountable "$1" "$dest" || return 1
+        [[ -n "$prepared" ]] || _nyia_gb_herdr_prepare "$1" || return 1
+        prepared=1
+        _volume_args_drop_destination "$dest"
+        VOLUME_ARGS+=(--mount "type=bind,source=$1/.herdr,destination=$dest,readonly")
+    done
+}
+
 # _nyia_gb_worktree_common <repo> — a verified worktree: its common .git gets the same binds at
 # each place a mount shows it. Outside every mount the box cannot reach it, so nothing to bind.
 _nyia_gb_worktree_common() {
@@ -1269,6 +1322,8 @@ _nyia_gb_worktree_common() {
     common="${NYIA_HG_COMMON:-}"
     [[ -n "$common" && "${NYIA_HG_KIND:-}" != skip && "$common" != "$1/.git" ]] || return 0
     common="$(nyia_physical_path "$common")" || return 0
+    # Plan 519 R7: the Herdr app reads the main checkout, also from a linked worktree.
+    [[ "$common" != */.git ]] || _nyia_gb_herdr_protect "${common%/.git}" "${common%/.git}" || return 1
     for i in "${!rw_p[@]}"; do
         _nyia_gb_rw_alias "$common" "$i" || continue
         dest="$REPLY"
@@ -1283,6 +1338,7 @@ _nyia_gb_protect_repo() {
     local h="$1/.git" i dest
     [[ -e "$h" || -L "$h" ]] || return 0
     [[ -d "$h" || -f "$h" ]] && [[ ! -L "$h" ]] || { _nyia_gb_refuse "$h is a link or not a file or directory. Restore the real .git."; return 1; }
+    _nyia_gb_herdr_protect "$1" "$2" || return 1
     for i in "${!rw_p[@]}"; do
         _nyia_gb_rw_alias "$2" "$i" || continue
         dest="$REPLY/.git"
@@ -1290,6 +1346,7 @@ _nyia_gb_protect_repo() {
         if [[ -d "$h" ]]; then
             _nyia_gb_bind_dir "$h" "$dest" || return 1
         else
+            _nyia_gb_mountable "$h" "$dest" || return 1
             _control_file_guard "$h" "$1" || { VOLUME_ARGS=(); return 1; }
             _volume_args_drop_destination "$dest"
             VOLUME_ARGS+=(--mount "type=bind,source=$h,destination=$dest,readonly")

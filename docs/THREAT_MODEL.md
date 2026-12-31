@@ -1,6 +1,6 @@
 # Security model & its edges
 
-The honest version: what Nyia protects **by default**, where the edges are, and how you can **verify
+What Nyia protects **by default**, where the edges are, and how you can **verify
 it yourself**. The canonical policy and how to report a vulnerability live in
 [`SECURITY.md`](https://github.com/KaizendoFr/nyia-keeper/blob/main/SECURITY.md).
 
@@ -30,6 +30,10 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   - The launcher does not export `creds/env` values, so host programs it starts do not inherit them.
   - Limit: the assistant config directory is shared by all your projects, so its stored logins are too.
 
+- **No way up to root inside the box.** A session, a reviewer, the debug shell and a login run as your user, with
+  `no-new-privileges` and no capability, so `su` or `mount` gives no right outside the box. A box holds at most 4096 processes and
+  threads. Limit: a flaw in the kernel can bypass this; only a VM adds a second wall.
+
 - **What the next session mounts.** `workspace.conf` is read-only in the container, and a new or changed
   conf needs your confirmation with its real paths shown ([Workspace](WORKSPACE.md)). The bind protects the
   mounted file. A conf recreated after an ancestor directory rename, or shipped by a clone, is caught by the
@@ -52,7 +56,7 @@ layer on top. See [How Nyia compares](COMPARISON.md).
 
 ## The edges (know these)
 
-- **Project settings cannot weaken the next session without you (Plan 388).** A session can write its
+- **Project settings cannot weaken the next session without you.** A session can write its
   project's files. A project value that gives the next session more (command mode `full`, egress `off`,
   an allowlist entry, an older history cutoff, a `!` line or removed line in `exclusions.conf`, the
   project overlay) is used only after you approved it in a terminal; the approval is a record on the
@@ -63,7 +67,7 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   A project's own `restrict-local` or `command_mode=safe` that a session deletes is noticed too: the next launch
   asks, or refuses without a terminal.
 
-- **The chief-of-staff role sees a copy of each read-only member's todo, plans and notes (Plan 496).** In a
+- **The chief-of-staff role sees a copy of each read-only member's todo, plans and notes.** In a
   consolidated workspace every member's `.nyiakeeper` is hidden. For this one role the host also copies a
   closed set of files of each `ro` member (`todo.md`, `<assistant>/context.md`, the `plan.md` of at most 20 open
   plans, 256 KiB a file, 1 MiB a member) into a private folder and mounts it read-only at `/nyia/members/<id>/`.
@@ -74,14 +78,13 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   the text it reads is data. It is a snapshot of the launch. Other roles get nothing. A reviewer container
   attached to such a session gets no copy either.
 
-- **Codex's inner sandbox on restricted hosts (Plan 432).** With `kernel.apparmor_restrict_unprivileged_userns=1`
+- **Codex's inner sandbox on restricted hosts.** With `kernel.apparmor_restrict_unprivileged_userns=1`
   Codex's bubblewrap cannot start, so safe-mode Codex runs no command (red lines at start and close). The opt-in
   profile `nyia-codex-userns` (root-loaded, `auto` uses it when present) is Docker's default profile plus
   `userns`, `mount` and `pivot_root`: the container may create a user namespace and mount inside it. Container-level
   mounts still fail (no `CAP_SYS_ADMIN`; measured). What it adds to the kernel surface is user namespaces, as on any
   host without that sysctl. A project file cannot select it. Nyia attaches it to three kinds of codex
-  containers: the codex session, a codex reviewer and the codex screens, which all follow one setting
-  (Plan 442).
+  containers: the codex session, a codex reviewer and the codex screens, which all follow one setting.
 
 - **Exclusion ≠ history redaction.** A secret already committed is recoverable from git history
   unless you enable [Git History Cutoff](GIT_HISTORY_CUTOFF.md).
@@ -91,21 +94,20 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   half only: public web egress stays open, so it does not stop exfiltration.
 - **One assistant config dir is shared by every project.** `~/.config/nyiakeeper/<assistant>/` (or
   `profiles/<p>/<assistant>/`) is mounted read-write in every session of every project: login data and
-  the CLI's own state are shared. Conversation history and memory are per project since Plan 418
-  ([CONFIGURATION.md](CONFIGURATION.md#per-project-history-and-memory)). Since Plan 389 the files and dirs the CLI
+  the CLI's own state are shared. Conversation history and memory are per project
+  ([CONFIGURATION.md](CONFIGURATION.md#per-project-history-and-memory)). The files and dirs the CLI
   runs or reads as instructions at start (hooks, `settings.json`, `CLAUDE.md`, `AGENTS.md`, skills,
   agents, plugins, MCP-bearing configs: the list is in [CONFIGURATION.md](CONFIGURATION.md#protected-assistant-config))
   are read-only in sessions, at every path the dir is mounted at; you edit them on the host. Limits:
-  - Still writable by sessions (open owner decision, OWNER-6): files that mix login/state with
+  - Still writable by sessions: files that mix login/state with
     executing settings: Claude `.claude.json` (its `mcpServers` run commands), Codex `config.toml`,
     Vibe `config.toml` and `.env`, OpenCode `config.json`. A session of one project can still add an MCP
     command there that another project's session starts.
   - CLI-written state that is sent as instructions: Claude's auto memory
-    (`projects/<path>/memory/`) and Codex's `memories_1.sqlite` (open, OWNER-7).
+    (`projects/<path>/memory/`) and Codex's `memories_1.sqlite`.
   - The list was measured on claude 2.1.316, codex-cli 0.166.0, opencode 1.19.5, vibe 3.0.4. Another
     version launches with the known paths protected and one warning; a new path of that version is
-    writable until Nyia's list is updated (the config-surface check of the E2E run, `tests/e2e/run-all.sh`,
-    fails when it sees one; it is not part of `nyia --build`).
+    writable until Nyia's list is updated.
   - The shell snapshots and session env files a running CLI sources (Claude `shell-snapshots/`,
     `session-env/`; Codex `shell_snapshots/`) are fresh for each launch, never shared.
 - **Exclusions are patterns, not magic.** They can't know a custom-named secret is sensitive — you
@@ -175,6 +177,8 @@ layer on top. See [How Nyia compares](COMPARISON.md).
   - Git aliases in a repository config are shown in one line at launch, and never stop it. Git runs one only
     when you type that name. A repository alias overrides yours of the same name. Example: `alias.st` in
     `.git/config` runs on your `git st`, not on `git status`.
+  - A repository seen through a parent folder that the session can write (a workspace member inside the root, for
+    example) can be replaced as a whole. See the first limit under "Extensions of the Herdr app" below.
   - A running container started before this version keeps its old write access until it stops.
   - A hooks path or hook link pointing at project files stays writable, and the approval covers the path, not
     those files. Example: husky's `.husky/`. Review what a session changed there before you commit on the host.
@@ -197,6 +201,21 @@ layer on top. See [How Nyia compares](COMPARISON.md).
       but git run inside it obeys it. Example: `sub/.git/config`, with a host editor open on `sub/`. `git init`
       in a project with no `.git` is the same until the next launch shows it.
 
+- **Extensions of the Herdr app.** The Herdr app offers the mods in `.herdr/mods/` of a repository's main checkout.
+  Once you accept one, it runs on your host as you. So in every repository that a session can write, `.herdr` is
+  read-only, as `.git/config` is. It applies when the app's folder exists on the host
+  (`HERDR_APP_HOME`, else `herdr-app` in `XDG_CONFIG_HOME` or `~/.config`), or when the repository has a `.herdr`.
+  A missing `.herdr` is then created empty. A link, or a file with a second hard link, in `.herdr/mods` stops the launch.
+  - Weaker where a repository is seen through a parent folder that the session can write: a workspace member inside the
+    root, or a main checkout below a mounted folder. The session cannot write its `.herdr`, but it can rename the whole
+    repository folder and make a new one at the old name, with its own `.git` and `.herdr` (measured). The same holds for
+    `.git/config`. A repository you launch in directly does not have this limit. Fix: keep members
+    outside the root, and add a main checkout itself as a member instead of the folder above it.
+  - Not covered: a repository nested in the project that is not a workspace member, whether it is there at launch or made
+    in the session (`git init sub`), and a project that has no `.git` at launch.
+    Herdr offers their mods when a terminal on the host is in that folder.
+  - Not judged: what is in `.herdr/mods` already, for example written by a session before this version, or before you
+    installed Herdr. Read a mod before you accept it.
 - **Agents and skills copied into the assistant's config dir.** At each launch Nyia copies your agents and
   skills (`~/.config/nyiakeeper/agents`, `skills`) and the team's into `~/.config/nyiakeeper/<assistant>/`,
   which the box can write. The box cannot make that copy write anywhere else:
@@ -217,13 +236,13 @@ layer on top. See [How Nyia compares](COMPARISON.md).
     link after the check is refused, not read. The team directory's own path is trusted.
   - Your own sources (`~/.config/nyiakeeper/agents`, `skills`) are host files the box cannot reach; a linked
     skill or agent there is followed, as before.
-  - Add-ons (Plan 458, [ADDONS.md](ADDONS.md)) are host scripts, so they are the one team payload that
+  - Add-ons ([ADDONS.md](ADDONS.md)) are host scripts, so they are the one team payload that
     executes. They are off by default; own and team add-ons run only after you approved their exact bytes at a
     terminal, from a private copy made in one no-follow read. The launcher refuses any mount that equals,
     contains or lies inside `~/.config/nyiakeeper/addons/` or `addon-trust/` (and a source that lies below a
     writable mount with a changed path). No sandbox: an approved add-on has your rights.
 
-- **Daily backup of the assistant's config dir** (Plan 411). The first launch of a day copies the config
+- **Daily backup of the assistant's config dir**. The first launch of a day copies the config
   dir's top-level files (`.credentials.json` included) into `~/.config/nyiakeeper/<assistant>/.backups/<date>/`
   and keeps the newest 7. The box can write `.backups`. The backup cannot write, read or delete anywhere else:
 
@@ -274,7 +293,7 @@ safe. On-device content review of shared skills/prompts (a guard model) is plann
 introduce a hardlink to a host file; and a sub-microsecond validate→copy race on a locally-writable team
 dir, which already implies local code execution.)*
 
-## Deliberate strengths (not accidents)
+## What a launch enforces
 
 - **Fail-closed.** If a protection can't be applied — the egress firewall can't be built, a shallow-git
   history cutoff can't be prepared — the launch is **refused**, not silently downgraded.
@@ -284,7 +303,7 @@ dir, which already implies local code execution.)*
 
 ## Verify it yourself
 
-Don't take the claims on faith — check them on your own machine:
+Check it on your own machine:
 
 ```bash
 nyia exclusions list            # what will be hidden from the agent in this project
@@ -292,6 +311,4 @@ nyia exclusions test            # the Docker mounts a launch would use
 ```
 
 After launch, excluded files show a `FILE EXCLUDED FOR SECURITY` placeholder inside the container,
-while normal files stay readable. An end-to-end suite on real Docker exists (secret-exclusion and
-MCP-handshake smokes, [TESTING_E2E.md](TESTING_E2E.md)); it is run by hand. No release workflow runs it
-yet, so a release is not gated by it.
+while normal files stay readable.

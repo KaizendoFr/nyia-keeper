@@ -269,13 +269,13 @@ get_global_args() {
 # Get description for assistant arguments
 get_assistant_arg_desc() {
     case "$1" in
-        "--egress") echo "Build the egress-hardened variant (use with --build or --build-custom-image)" ;;
+        "--egress") echo "Build the egress-hardened variant (use with --build-custom-image)" ;;
         "--image") echo "Select specific Docker image (tag or repo:tag)" ;;
         "--profile") echo "Use a named profile: a separate account that keeps your content (auth-only); personas get their own" ;;
         "--role") echo "Role of this session: dev (default), devops, sysadmin, dba, general, chief-of-staff or your own role file (docs/ROLES.md)" ;;
         "--flavor") echo "Select assistant flavor/variant (e.g., node, python, rust). Default from config: nyia config project|global flavor=<name>; this flag wins. custom and <flavor>-custom pick a local image and are never pulled" ;;
         "--list-flavors") echo "List available flavors for this assistant" ;;
-        "--no-cache") echo "Force Docker rebuild without cache (use with --build or --build-custom-image)" ;;
+        "--no-cache") echo "Force Docker rebuild without cache (use with --build-custom-image)" ;;
         "--status") echo "Show assistant status, configs, and overlays (path, approval)" ;;
         "--list-images") echo "List all available Docker images for this assistant" ;;
         "--base-branch") echo "Specify Git base branch to work from" ;;
@@ -326,6 +326,7 @@ get_dispatcher_arg_desc() {
         "exclusions") echo "Manage mount exclusions for security" ;;
         "workspace") echo "This project's multi-repository workspace (init, edit, status)" ;;
         "addon") echo "Host add-ons: list, show and run scripts on this machine" ;;
+        "herdr") echo "Add your assistants to the menu of the Herdr app (setup)" ;;
         "audit") echo "The audit log: show, verify, status, stop (one sealed log of what the host observed)" ;;
         "protected-config") echo "Config files of an assistant that are read-only in sessions" ;;
         "mesh") echo "Internal review plumbing used by auto-review (not listed in help)" ;;
@@ -343,7 +344,7 @@ get_dispatcher_arg_desc() {
 
 # Get all dispatcher arguments (for iteration)
 get_dispatcher_args() {
-    echo "config list status ps web restart exclusions workspace addon audit protected-config profile plans todo git-history update rollback completions logo"
+    echo "config list status ps web restart exclusions workspace addon herdr audit protected-config profile plans todo git-history update rollback completions logo"
 }
 
 # === HELP SYSTEM ===
@@ -655,7 +656,7 @@ parse_dispatcher_args() {
             exclusion)  COMMAND="exclusions";  shift; REMAINING_ARGS=("$@"); return 0 ;;   # singular aliases → canonical (334)
             plan)       COMMAND="plans";       shift; REMAINING_ARGS=("$@"); return 0 ;;
             completion) COMMAND="completions"; shift; REMAINING_ARGS=("$@"); return 0 ;;
-            config|list|status|ps|web|restart|clean|exclusions|workspace|addon|audit|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
+            config|list|status|ps|web|restart|clean|exclusions|workspace|addon|herdr|audit|protected-config|mesh|profile|plans|todo|git-history|git-shallow|update|rollback|completions|logo|help)
                 COMMAND="$1"
                 shift
                 REMAINING_ARGS=("$@")
@@ -1242,7 +1243,8 @@ _validate_run_skill_args() {
     [[ "$LOGIN_ONLY" == "true" ]] && _rs_conflict="--login"
     [[ "$SET_API_KEY" == "true" ]] && _rs_conflict="--set-api-key"
     [[ "$SETUP_MODE" == "true" ]] && _rs_conflict="--setup"
-    [[ "${BUILD_IMAGE:-false}" == "true" || "${BUILD_CUSTOM_IMAGE:-false}" == "true" ]] && _rs_conflict="--build"
+    [[ "${BUILD_IMAGE:-false}" == "true" ]] && _rs_conflict="--build"
+    [[ "${BUILD_CUSTOM_IMAGE:-false}" == "true" ]] && _rs_conflict="--build-custom-image"
     [[ "${DRY_RUN:-false}" == "true" ]] && _rs_conflict="--dry-run"
     [[ "${NYIA_FORCE_OLD_IMAGE_CLI:-}" == "true" ]] && _rs_conflict="--force-old-image"
     [[ "$SHOW_HELP" == "true" || "$SHOW_STATUS" == "true" || "$SHOW_VERSION" == "true" || "$LIST_IMAGES" == "true" \
@@ -1400,7 +1402,7 @@ validate_args() {
     # silent no-op is the wrong failure mode. Warn, naming the run-time enforcement path.
     # (Plan 283 S1 — outside @DEV_BUILD so runtime users see it too.)
     if [[ "${BUILD_EGRESS:-}" == "true" && "${BUILD_IMAGE:-false}" != "true" && "${BUILD_CUSTOM_IMAGE:-false}" != "true" ]]; then
-        echo "Warning: --egress has no effect without --build or --build-custom-image." >&2
+        echo "Warning: --egress has no effect without --build-custom-image." >&2
         echo "  To enforce egress at run time: nyia config project network_egress_policy=restrict-local" >&2
     fi
 

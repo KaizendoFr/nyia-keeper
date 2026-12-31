@@ -22,6 +22,7 @@ _nyia() {
         'exclusions:Manage mount exclusions for security'
         'workspace:Multi-repository workspace of this project (init, edit, status)'
         'addon:Host add-ons: list, show and run team and own scripts'
+        'herdr:Add your assistants to the menu of the Herdr app (setup)'
         'audit:The audit log: show, verify, status, stop'
         'protected-config:Config files of an assistant that are read-only in sessions'
         'profile:Manage per-assistant auth profiles'
@@ -137,6 +138,10 @@ _nyia() {
             elif (( CURRENT == 4 )) && [[ "${words[3]}" == run || "${words[3]}" == show ]]; then
                 compadd -- ${(f)"$(nyia addon list 2>/dev/null | cut -f1 | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$')"}
             fi
+            ;;
+        herdr)
+            # Plan 519: the menu of the Herdr app
+            (( CURRENT == 3 )) && compadd -- setup help
             ;;
         audit)
             # Plan 461: the audit log

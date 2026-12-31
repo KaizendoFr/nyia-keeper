@@ -3,8 +3,8 @@
 #
 # Egress firewall root-init (Plan 280b) — runs as ROOT at the start of the
 # egress-hardened image variant ONLY. It compiles the user's allowlist into an
-# nftables ruleset, applies it, verifies IPv6 is disabled, then drops NET_ADMIN
-# (effective + bounding) and execs the normal entrypoint as the mapped user via
+# nftables ruleset, applies it, verifies IPv6 is disabled, then drops every
+# capability (bounding set included) and execs the normal entrypoint as the mapped user via
 # setpriv. After this point the session cannot alter the firewall.
 #
 # FAIL-CLOSED everywhere: any error before the cap-drop aborts the container so it
@@ -90,13 +90,13 @@ RULESET="$(printf '%s' "$ALLOW_RESOLVED" \
     | render_nft_ruleset "$RESOLVERS" "$HOST_GW" "${NYIA_EGRESS_RAG:-false}")"
 echo "$RULESET" | nft -f - || _fatal "nft failed to apply the egress ruleset"
 
-# Drop NET_ADMIN and reuid/regid to the mapped user, then exec. After this the process
-# (and the whole session) has no NET_ADMIN and cannot edit nft. We also clear the
+# Drop every capability and reuid/regid to the mapped user, then exec. After this the process
+# (and the whole session) holds none and cannot edit nft. We also clear the
 # inheritable + ambient cap sets and set no-new-privs so the drop is robust even if a
 # future image adds file capabilities to a binary on the exec path.
 # The session's HOME: the image runs as root, and setpriv keeps the environment (VM 2026-11-03 D1).
 HOME="$(egress_target_home "$NYIA_TARGET_UID")" || true; export HOME
 exec setpriv \
     --reuid "$NYIA_TARGET_UID" --regid "$NYIA_TARGET_GID" --clear-groups \
-    --bounding-set=-net_admin --inh-caps=-all --ambient-caps=-all --no-new-privs \
+    --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
     "$REAL_ENTRYPOINT" "$@"

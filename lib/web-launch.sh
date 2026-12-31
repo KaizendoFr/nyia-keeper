@@ -150,7 +150,7 @@ nyia_web_image_ok() {
     local image="$1" label
     label=$(_nyia_image_session_label "$image")
     _nyia_session_label_ok "$label" "$NYIA_WEB_SESSION_CONFIG_REQUIRED" && return 0
-    _nyia_web_err "--web: image '$image' is too old (session-config ${label:-none}, need >= $NYIA_WEB_SESSION_CONFIG_REQUIRED): it would start without the web UI. Rebuild or update the image (nyia-<assistant> --build, or nyia update)"
+    _nyia_web_err "--web: image '$image' is too old (session-config ${label:-none}, need >= $NYIA_WEB_SESSION_CONFIG_REQUIRED): it would start without the web UI. Update the image: nyia update"
     return 1
 }
 

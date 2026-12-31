@@ -110,7 +110,7 @@ write that section yourself: it is rebuilt from `decisions.md` every time.
 - Any session can write a `decided-by: user` entry. Nothing proves that you wrote it. Read the entries
   before you rely on them.
 - If the assistant cannot find the plan's `decisions.md`, the "Owner decisions" section says there are no
-  owner decisions, without a warning.
+  your decisions, without a warning.
 - A hand-written section that only looks like "Owner decisions" (other capitals, extra spaces, inside a
   code block) is not replaced.
 - Run one autoreview per plan at a time. Two at once are not supported.

@@ -59,7 +59,7 @@ OLLAMA_AUTO_SETUP="true"      # false = keep ~/.config/nyiakeeper/opencode/confi
 # NYIA_RAG_MODEL="nomic-embed-text"
 
 
-# === DISPLAY METADATA (Plan 35 — shown by `nyia list`) ===
+# === DISPLAY METADATA (shown by `nyia list`) ===
 ASSISTANT_DISPLAY_NAME="OpenCode"
 ASSISTANT_FULL_NAME="OpenCode"
 ASSISTANT_DESCRIPTION="Open-source, model-agnostic terminal AI coding agent (any cloud provider or local Ollama models)"

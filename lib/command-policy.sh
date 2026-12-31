@@ -922,7 +922,7 @@ build_assistant_mode_args() {
 # === CODEX SANDBOX STRATEGY (Plan 432) ===
 # On hosts with kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 24.04 and later) Codex's own
 # sandbox (bubblewrap) cannot start inside Docker, so in safe mode Codex runs NO command. Two strategies:
-#   bwrap    = today: seccomp=unconfined, Docker's default AppArmor profile (works on open hosts only);
+#   bwrap    = Nyia's narrow seccomp filter (Plan 518) and Docker's default AppArmor profile (works on open hosts only);
 #   apparmor = also --security-opt apparmor=nyia-codex-userns, a root-loaded profile (docker-default plus
 #              userns and mounts in the sandbox's own namespace): Codex's sandbox works again.
 #   auto     = apparmor when the profile is loaded (loading it = the user's opt-in with sudo), else bwrap.
@@ -1104,6 +1104,22 @@ nyia_codex_profile_path() {
         [[ -n "$lib" && -f "$c" ]] && { realpath "$c" 2>/dev/null || echo "$c"; return 0; }
     done
     echo "$HOME/.local/docker/codex/apparmor/$NYIA_CODEX_APPARMOR_PROFILE"
+}
+
+# nyia_codex_seccomp_file — Plan 518 R2: prints the path of Nyia's system call filter for the codex containers
+# that use codex's own sandbox (Docker's default list plus five calls: docker/codex/seccomp/README.md).
+# From the install (or the dev checkout) only, never from the project. Missing, not a regular file or not
+# readable: 1, with the reason and the fix. There is no fallback: a launch never runs without a filter.
+nyia_codex_seccomp_file() {
+    local lib c f=""
+    lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || lib=""
+    for c in "$lib/../docker/codex/seccomp/nyia-codex.json" "$lib/../../docker/codex/seccomp/nyia-codex.json"; do
+        [[ -n "$lib" && ( -e "$c" || -L "$c" ) ]] && { f=$(realpath "$c" 2>/dev/null) || f="$c"; break; }
+    done
+    [[ -n "$f" && -f "$f" && -r "$f" ]] && { printf '%s\n' "$f"; return 0; }
+    echo "Nyia Keeper: the system call filter for Codex is missing or cannot be read: ${f:-$HOME/.local/docker/codex/seccomp/nyia-codex.json}" >&2
+    echo "  Nothing was launched. Install Nyia Keeper again to restore it." >&2
+    return 1
 }
 
 # Plan 460 R4b: the sha256 of the shipped profile file. A bats drift guard fails when the file changes

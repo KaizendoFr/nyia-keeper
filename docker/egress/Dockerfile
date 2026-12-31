@@ -4,7 +4,7 @@
 #
 # A thin layer applied OVER an existing Nyia assistant image. It adds the in-container
 # nftables egress firewall and a root-capable init that applies the firewall, then
-# drops NET_ADMIN and reuid/regids to the mapped user before running the assistant.
+# drops every capability and reuid/regids to the mapped user before running the assistant.
 #
 # This image is launched by nyia ONLY when `network_egress_policy=restrict-local`.
 # Default images and normal usage are completely unaffected.
@@ -47,7 +47,8 @@ RUN chmod 755 /usr/local/bin/egress-firewall-init.sh
 # predates a security fix. Bump egress-firewall-version whenever the firewall logic changes.
 # 2 (Plan 388): the allowlist comes from the host (NYIA_EGRESS_ALLOWLIST), never from project files.
 LABEL org.nyia.egress="1"
-LABEL org.nyia.egress-firewall-version="2"
+# 3 (Plan 518): the session keeps no capability, not even in the bounding set.
+LABEL org.nyia.egress-firewall-version="3"
 
 # Must start as root so the init can apply nft; it drops privileges before the session.
 USER root

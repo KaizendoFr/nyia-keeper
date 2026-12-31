@@ -188,7 +188,6 @@ safe defense-in-depth and prevents the raw credential file from being read insid
 `exclusions.conf` (a `!` re-include does not un-stub it). Files that Nyia genuinely reads
 in-container — `.nyiakeeper/private/network-allow.conf` (egress firewall) and
 `.nyiakeeper/cli-runner-access/id-runner` (sidecar SSH key) — are deliberately **not** stubbed.
-_(Plan 314.)_
 
 ## Control files
 
@@ -211,7 +210,7 @@ A launch is **refused** (with a message that says what to fix) when, on the host
 - a file name contains a newline, another control character, `,` or `:` directly at the project root. The same name deeper in the tree is hidden by replacing its parent directory. Rename or delete it.
 - the scan could not read part of the tree and found no unreadable directory that explains it (for example, a directory changed during the scan). Run the launch again.
 
-### Changes to `exclusions.conf` need your approval (Plan 388)
+### Changes to `exclusions.conf` need your approval
 
 A `git checkout` of a session's commit, or a session of an outer project, can change a conf. So Nyia
 keeps the last approved content on the host (outside the project) and compares at each launch:

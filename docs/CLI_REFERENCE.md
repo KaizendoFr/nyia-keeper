@@ -71,6 +71,7 @@ These act on the project or the machine, whatever assistant you use. `nyia <comm
 | `nyia todo [--write]` | Print the plan inventory, or save it to `.nyiakeeper/todo.md` |
 | `nyia git-history <status\|reconcile\|rebuild>` | Review the assistant's commits under a history cutoff |
 | `nyia addon <list\|show\|run>` | Host add-ons: scripts that run on this machine: see [Add-ons](ADDONS.md) |
+| `nyia herdr setup` | Add your assistants to the `+` menu of the Herdr app: see [Herdr](HERDR.md) |
 | `nyia audit <show\|verify\|status\|stop>` | The audit log: sealed logs of what the host observed and what an outside program reported (`show --stream <keeper\|automate>`): see [Audit log](AUDIT_LOG.md) |
 | `nyia protected-config <assistant>` | Config files of an assistant that are read-only in sessions |
 | `nyia ps`, `nyia web`, `nyia restart <name\|ID>` | List Nyia's running containers and web UIs; restart a plan sentinel |
@@ -325,7 +326,7 @@ review applies, which is the point of putting it somewhere visible.
 dynamic client registration**, so an authorization server that does not advertise a
 `registration_endpoint` fails with *"Incompatible auth server: does not support dynamic client
 registration"*. DCR is **optional** in the MCP spec, so a perfectly compliant server can hit this.
-**It is not a dead end** — give OpenCode a pre-registered client instead and the DCR path is never
+Give OpenCode a pre-registered client instead and the DCR path is never
 taken:
 
 ```json
@@ -344,8 +345,8 @@ taken:
 **Try any value first — you may not need anything from the vendor.** Plenty of MCP servers never
 validate the client id, because the server is *itself* the OAuth client to an upstream identity
 provider and merely brokers the flow. In that design `"clientId": "opencode"` is enough, and the
-server's own registered client is what talks to the real IdP. **This is not theoretical — it is the
-path verified end to end against a real third-party OAuth MCP server**, including the token exchange,
+server's own registered client is what talks to the real IdP. **This path was tested end to end
+against a real third-party OAuth MCP server**, including the token exchange,
 with an arbitrary client id and no vendor involvement. Check before asking anyone for
 credentials — it is two requests against public discovery metadata:
 
@@ -389,7 +390,7 @@ server, so each one maps to a definite cause rather than a guess:
 | `Unexpected status: needs_auth` | The browser **did** come back, and then **connecting** to the MCP endpoint raised an OAuth/401 error. In OpenCode this status is set on the *connection* path, not by the callback handler — so `state` validated and the token exchange did not throw. The credential exists and the resource server will not accept it. | Run `opencode mcp debug <name>` in the box: it prints the endpoint's status code **and the first 500 bytes of its response body**, which is the only thing that says why. Then suspect the token's audience/`resource`, its scope, or your account's entitlement on the server — not the flow and not the callback. |
 | It sits on `Waiting for authorization…` and never stops | Nothing reached the callback. **There is no timeout on this wait** — it will hold indefinitely. | The browser never completed, or it is not on the machine running Docker. Ctrl-C and retry. |
 
-The last two rows are the ones worth internalising: because the wait never times out, a run that
+Because the wait never times out, a run that
 *ends by itself* proves the callback was delivered. That rules out the whole class of
 "my browser could not reach the container" causes, which is otherwise the first thing to suspect.
 
@@ -430,7 +431,7 @@ Read `registration_endpoint` and `token_endpoint_auth_methods_supported` from th
 `/token` answers `{"error":"invalid_client"}`, those two statements contradict each other and that
 contradiction is the thing to take to whoever runs the server.
 
-**Confirm it persisted — the check that actually matters.** Authenticating proves the flow works; it
+**Confirm it persisted.** Authenticating proves the flow works; it
 does not prove the credential survives. Run `opencode mcp auth list` in a **fresh** session (exit, then
 launch again) and look for the tick rather than re-reading the output of the session that just
 authenticated. Persistence comes from Nyia pointing OpenCode's XDG data tree at the mounted global
@@ -444,8 +445,7 @@ forwarding reaches the container's bridge address rather than its loopback — s
 deliver the authorization code. MCP OAuth also has no device-code flow, so the workaround used for
 `codex --login` does not apply. `--mcp-auth` therefore refuses on those platforms with an explanation.
 
-This is a scope decision, not a technical dead end: a port relay would solve it. **If you need macOS or
-Windows support, please open an issue** and it can be built.
+**If you need macOS or Windows support, please open an issue.**
 
 ### Ask the server's operator for these three things, before you start
 
@@ -500,7 +500,7 @@ entrypoint that installs the egress firewall. The refusal is deliberate — perm
 shell, so it can read oddly if you only typed `--mcp-auth`. Authenticate with the policy off for that
 project, then turn it back on; the stored credential persists.
 
-**What the server can see — read this before authenticating one.** A remote MCP server is a *third
+**What the server can see.** A remote MCP server is a *third
 party in your session*. When the assistant calls one of its tools, the call carries whatever the model
 puts in the arguments — which in practice can include file contents, paths and excerpts of your
 conversation. Nyia cannot scope that: it does not sit between the assistant and the server, and it has
